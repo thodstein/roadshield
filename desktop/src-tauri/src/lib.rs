@@ -1,9 +1,14 @@
 pub mod config;
+pub mod diagnostics;
+pub mod failover;
 pub mod health;
 pub mod pac;
 pub mod service;
+pub mod sync;
+pub mod warp;
 
 use config::ProfileInput;
+use diagnostics::{IpDnsAuditResult, LiveDomainSniffer, SniffedDomain};
 use health::HealthItem;
 use pac::PacConfig;
 use serde::Serialize;
@@ -198,6 +203,88 @@ async fn ping_service() -> Result<String, String> {
         .map_err(|e| format!("RoadShieldCoreService недоступна: {e}"))
 }
 
+#[tauri::command]
+async fn scan_warp_endpoints(quarantined: Option<Vec<String>>) -> Result<warp::ScanResult, String> {
+    let quarantine: std::collections::HashSet<String> = quarantined.unwrap_or_default().into_iter().collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let candidates = warp::expand_candidates();
+        warp::scan_endpoints(
+            &candidates,
+            &quarantine,
+            warp::DEFAULT_BUDGET_MS,
+            warp::DEFAULT_MAX_RTT_MS,
+            warp::DEFAULT_TOP_N,
+            64,
+            warp::udp_probe,
+        )
+    })
+    .await
+    .map_err(|e| format!("scanner failed: {e}"))
+}
+
+#[tauri::command]
+fn regenerate_amnezia_preset() -> warp::AmneziaPreset {
+    warp::AmneziaPreset::generate()
+}
+
+#[tauri::command]
+async fn run_ip_dns_audit(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<IpDnsAuditResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::run_audit(proxy_user.as_deref(), proxy_pass.as_deref())
+    })
+    .await
+    .map_err(|e| format!("audit failed: {e}"))
+}
+
+#[tauri::command]
+async fn fetch_sniffer(clash_secret: String) -> Result<Vec<SniffedDomain>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        LiveDomainSniffer::fetch_from_clash_api(&clash_secret, now)
+    })
+    .await
+    .map_err(|e| format!("sniffer failed: {e}"))?
+}
+
+#[tauri::command]
+async fn check_claude_safety(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<serde_json::Value, String> {
+    let (safe, indicator, warning) = tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::check_claude_safety(proxy_user.as_deref(), proxy_pass.as_deref())
+    })
+    .await
+    .map_err(|e| format!("claude safety failed: {e}"))??;
+    Ok(serde_json::json!({ "safe": safe, "indicator": indicator, "warning": warning }))
+}
+
+#[tauri::command]
+async fn update_srs(
+    proxy_user: Option<String>,
+    proxy_pass: Option<String>,
+    target_dir: String,
+) -> Result<diagnostics::SrsUpdateResult, String> {
+    let manifest: diagnostics::SrsManifest =
+        serde_json::from_str(include_str!("../../../app/src/main/assets/srs-manifest.json"))
+            .map_err(|e| format!("manifest parse failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let dir = std::path::PathBuf::from(target_dir);
+        diagnostics::update_srs(
+            &dir,
+            &manifest.artifacts,
+            |url| diagnostics::fetch_srs_through_tunnel(proxy_user.as_deref(), proxy_pass.as_deref(), url),
+            now,
+        )
+    })
+    .await
+    .map_err(|e| format!("srs update failed: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -218,7 +305,13 @@ pub fn run() {
             get_pac_preview,
             get_windows_proxy_command,
             check_health,
-            ping_service
+            ping_service,
+            scan_warp_endpoints,
+            regenerate_amnezia_preset,
+            run_ip_dns_audit,
+            fetch_sniffer,
+            check_claude_safety,
+            update_srs
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");
