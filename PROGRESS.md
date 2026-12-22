@@ -6,6 +6,7 @@
 
 - **Репозиторий:** https://github.com/thodstein/roadshield (private), ветка `main`.
 - **CI:** `.github/workflows/ci.yml` (push/PR: gates + vpn-toolkit self-test, Worker typecheck, Android unit tests + debug/release APK, desktop при наличии `desktop/src-tauri/Cargo.toml`); `.github/workflows/build.yml` (сборка по кнопке через `workflow_dispatch`, артефакты `roadshield-apk-<run>`).
+- **Статус CI (проверено):** CI на `main` — ✅ success (run `51187120316`, все 4 job'а: gates, Worker, Android, Desktop skip); ручной запуск Build (manual) через `workflow_dispatch` — ✅ success (run `51189018555`), артефакты `roadshield-apk-1` (debug + release unsigned). В CI-артефактах: `roadshield-debug-apk` 12.6 МБ, `roadshield-release-apk-unsigned` 1.8 МБ.
 - **Дата обновления:** 2026-12-23.
 - **Главный внешний блокер:** нативный `libbox.aar` (sing-box с AmneziaWG, сборка Go/gomobile) не собран и не подключён — без него реальный VPN-туннель на устройстве не поднимается (адаптер `LibboxSingBoxCore` честно сообщает «libbox.aar не подключён»). Также отсутствуют встроенные `.srs`-файлы правил (генератор ссылается на `./rules/rs-*.srs`) и release-keystore для подписи APK.
 
@@ -47,7 +48,7 @@
 ## Журнал
 
 - **2026-12-22** — установлена агентская инфраструктура: `.opencode/agents` (12), `.opencode/commands` (14), `.opencode/skills` (11), плагин `vpn-toolkit`; разложены эталоны и требования; созданы `AGENTS.md`, `README.md`, `docs/AGENTS-MEMORY.md`, `scripts/setup-dev-env.ps1`.
-- **2026-12-23** — реализован Этап 1 (код всех модулей `:core-network`, `:core-warp`, `:core-health`, `:core-storage`, `:app`), юнит-тесты, генераторы по эталонам, CI/build workflows, репозиторий GitHub `thodstein/roadshield`; сборки debug/release PASS; `libbox.aar` и `.srs` остаются внешними блокерами.
+- **2026-12-23** — реализован Этап 1 (код всех модулей `:core-network`, `:core-warp`, `:core-health`, `:core-storage`, `:app`), юнит-тесты, генераторы по эталонам, CI/build workflows, репозиторий GitHub `thodstein/roadshield`; сборки debug/release PASS; CI и сборка по кнопке на GitHub — зелёные (runs `51187120316`, `51189018555`); `libbox.aar` и `.srs` остаются внешними блокерами.
 
 ## Следующий шаг
 
