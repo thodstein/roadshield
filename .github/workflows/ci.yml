@@ -75,22 +75,36 @@ jobs:
 
   desktop:
     name: Desktop (Tauri v2, Stage 2)
-    if: ${{ hashFiles('desktop/src-tauri/Cargo.toml') != '' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Detect desktop module
+        id: detect
+        shell: bash
+        run: |
+          if [ -f desktop/src-tauri/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "desktop/ is not present yet (Stage 2) — skipping"
+          fi
       - uses: actions/setup-node@v4
+        if: steps.detect.outputs.present == 'true'
         with:
           node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.detect.outputs.present == 'true'
       - name: Frontend build
-        if: ${{ hashFiles('desktop/package.json') != '' }}
+        if: steps.detect.outputs.present == 'true' && hashFiles('desktop/package.json') != ''
         working-directory: desktop
+        shell: bash
         run: |
           npm install --no-audit --no-fund
           npm run build
       - name: Cargo check & test
+        if: steps.detect.outputs.present == 'true'
         working-directory: desktop/src-tauri
+        shell: bash
         run: |
           cargo check
           cargo test
