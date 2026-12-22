@@ -1,0 +1,225 @@
+pub mod config;
+pub mod health;
+pub mod pac;
+pub mod service;
+
+use config::ProfileInput;
+use health::HealthItem;
+use pac::PacConfig;
+use serde::Serialize;
+use service::PipeService;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Instant;
+use tauri::State;
+
+#[derive(Default)]
+pub struct SidecarState {
+    child: Mutex<Option<Child>>,
+    active_channel: Mutex<String>,
+    started_at: Mutex<Option<Instant>>,
+}
+
+#[derive(Serialize)]
+pub struct TunnelStatus {
+    running: bool,
+    active_channel: String,
+    core_path: Option<String>,
+    config_path: Option<String>,
+    service_pipe: String,
+    uptime_seconds: u64,
+}
+
+fn find_sidecar() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("ROADSHIELD_SINGBOX_PATH") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for relative in ["binaries/sing-box.exe", "sing-box.exe"] {
+        let candidate = exe_dir.join(relative);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn config_path() -> Option<PathBuf> {
+    std::env::var("ROADSHIELD_CONFIG_PATH")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+#[tauri::command]
+fn get_status(state: State<'_, SidecarState>) -> TunnelStatus {
+    let mut guard = state.child.lock().expect("sidecar lock");
+    let running = match guard.as_mut() {
+        Some(child) => match child.try_wait() {
+            Ok(Some(_)) => {
+                *guard = None;
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        },
+        None => false,
+    };
+    let uptime = state
+        .started_at
+        .lock()
+        .ok()
+        .and_then(|started| *started)
+        .filter(|_| running)
+        .map(|t| t.elapsed().as_secs())
+        .unwrap_or(0);
+    TunnelStatus {
+        running,
+        active_channel: if running {
+            state
+                .active_channel
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or_else(|_| "WARP + AmneziaWG → Cloudflare Worker".into())
+        } else {
+            "Не подключено".into()
+        },
+        core_path: find_sidecar().map(|p| p.display().to_string()),
+        config_path: config_path().map(|p| p.display().to_string()),
+        service_pipe: service::DEFAULT_PIPE_NAME.to_string(),
+        uptime_seconds: uptime,
+    }
+}
+
+fn stop_locked(guard: &mut Option<Child>, state: &SidecarState) -> Result<(), String> {
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Ok(mut channel) = state.active_channel.lock() {
+        channel.clear();
+    }
+    if let Ok(mut started) = state.started_at.lock() {
+        *started = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_tunnel(state: State<'_, SidecarState>) -> Result<String, String> {
+    let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
+    if let Some(child) = guard.as_mut() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            stop_locked(&mut guard, &state)?;
+            return Ok("Туннель остановлен".into());
+        }
+        *guard = None;
+    }
+    let sidecar = find_sidecar().ok_or_else(|| {
+        "sing-box.exe sidecar не найден: добавьте desktop/src-tauri/binaries/sing-box.exe (Windows amd64, AmneziaWG-сборка)".to_string()
+    })?;
+    let cfg = config_path().ok_or_else(|| {
+        "Не найден конфиг sing-box: задайте ROADSHIELD_CONFIG_PATH (профиль/настройки подключаются в вехе 2.2)".to_string()
+    })?;
+    let child = Command::new(&sidecar)
+        .arg("run")
+        .arg("-c")
+        .arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить sing-box.exe: {e}"))?;
+    *guard = Some(child);
+    if let Ok(mut channel) = state.active_channel.lock() {
+        *channel = "WARP + AmneziaWG → Cloudflare Worker".into();
+    }
+    if let Ok(mut started) = state.started_at.lock() {
+        *started = Some(Instant::now());
+    }
+    Ok("Туннель запущен: sing-box.exe".into())
+}
+
+#[tauri::command]
+fn fix_connection(state: State<'_, SidecarState>) -> Result<String, String> {
+    {
+        let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
+        stop_locked(&mut guard, &state)?;
+    }
+    let message = toggle_tunnel(state)?;
+    Ok(format!("Соединение перезапущено: {message}"))
+}
+
+#[tauri::command]
+fn get_config_preview(profile: Option<ProfileInput>) -> Result<String, String> {
+    config::generate_config(&profile.unwrap_or_default())
+}
+
+#[tauri::command]
+fn get_pac_preview(pac_config: Option<PacConfig>) -> Result<String, String> {
+    pac::generate_pac(&pac_config.unwrap_or_default())
+}
+
+#[tauri::command]
+fn get_windows_proxy_command(
+    phone_ip: Option<String>,
+    proxy_port: Option<u16>,
+    pac_port: Option<u16>,
+    user: Option<String>,
+    pass: Option<String>,
+) -> String {
+    pac::windows_proxy_command(
+        phone_ip.as_deref().unwrap_or("192.168.43.1"),
+        proxy_port.unwrap_or(10808),
+        pac_port.unwrap_or(10809),
+        user.as_deref().unwrap_or("rsuser"),
+        pass.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+async fn check_health(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<Vec<HealthItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        health::check_services(proxy_user.as_deref(), proxy_pass.as_deref())
+    })
+    .await
+    .map_err(|e| format!("health check failed: {e}"))
+}
+
+#[tauri::command]
+async fn ping_service() -> Result<String, String> {
+    let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
+    pipe.request("PING")
+        .await
+        .map_err(|e| format!("RoadShieldCoreService недоступна: {e}"))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(SidecarState::default())
+        .setup(|_app| {
+            #[cfg(windows)]
+            {
+                let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
+                tauri::async_runtime::spawn(async move { pipe.run().await });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            toggle_tunnel,
+            fix_connection,
+            get_config_preview,
+            get_pac_preview,
+            get_windows_proxy_command,
+            check_health,
+            ping_service
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running RoadShield Desktop");
+}
