@@ -103,4 +103,11 @@
 - **Факт (Worker):** `parseVlessHeader` проверяет `portRemote` 1..65535, `addressIndex >= byteLength` и `domainLength > 0` для domain-адреса, `Number.isFinite(rawDataIndex)`; обработчик ошибок возвращает нейтральный `500 "Internal error"`. `npm run typecheck` PASS.
 - **Принятое исключение:** X25519 реализован на `BigInteger` (RFC 7748) ради API 29; он не constant-time и не должен использоваться для shared secret с недоверенными ключами (в приложении — только генерация ключей WARP). `hotspotEnabled=true` по умолчанию сохранён ради семантического равенства эталону (mixed inbound с обязательной авторизацией и случайным 20-символьным паролем).
 - **Проверка/доказательство:** `.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease` → BUILD SUCCESSFUL (86 тестов, 0 failures); `node scripts/vpn-gates.mjs` PASS (91 файл); `node scripts/test-vpn-toolkit.mjs` 51/51 PASS; `cd worker; npm run typecheck` PASS.
-- **Последствие:** изменения этого шага (правила `.srs`, security-фиксы, документация) не закоммичены — коммит/push только по явной просьбе пользователя.
+- **Последствие:** изменения этого шага (правила `.srs`, security-фиксы, документация) закоммичены и запушены (`5eee942`), CI на GitHub зелёный (run `51193382900`).
+
+## 2026-12-23 — Опциональная подпись release APK
+
+- **Факт:** `app/build.gradle.kts` создаёт `signingConfigs.release` только если заданы ВСЕ env-переменные `ROADSHIELD_KEYSTORE_PATH`, `ROADSHIELD_KEYSTORE_PASSWORD`, `ROADSHIELD_KEY_ALIAS`, `ROADSHIELD_KEY_PASSWORD` и файл keystore существует; тогда `assembleRelease` даёт `app-release.apk`, иначе `app-release-unsigned.apk`. Проверено локально без env: `:app:assembleRelease` → BUILD SUCCESSFUL, `app-release-unsigned.apk` 3.87 МБ.
+- **Факт:** workflows `ci.yml`/`build.yml` декодируют `secrets.ROADSHIELD_KEYSTORE_BASE64` в `$RUNNER_TEMP/roadshield-release.jks` через `$GITHUB_ENV` (пусто → unsigned-сборка, шаг не падает); артефакты публикуются как `roadshield-release-apk` (glob `app/build/outputs/apk/release/*.apk`) и `roadshield-apk-<run>` (включая `roadshield-release.apk` при подписи).
+- **Грабли:** в GitHub Actions нельзя проверять `secrets.*` напрямую в `if:` — использовать `env: KEYSTORE_BASE64: ${{ secrets... }}` и `if [ -n "$KEYSTORE_BASE64" ]` в shell-шаге; YAML валидировать `npx --yes js-yaml`.
+- **Последствие:** для подписанных релизов пользователю нужно создать keystore и добавить 4 GitHub Secrets; без них CI остаётся зелёным и отдаёт unsigned APK.

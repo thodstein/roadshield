@@ -52,7 +52,21 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew.bat assembleRelease
 ```
 
-Артефакты: `app/build/outputs/apk/debug/app-debug.apk` (debug, подписан debug-ключом) и `app/build/outputs/apk/release/app-release-unsigned.apk` (R8 + shrinkResources, ~4 МБ; для публикации подписать своим release-keystore).
+Артефакты: `app/build/outputs/apk/debug/app-debug.apk` (debug, подписан debug-ключом) и `app/build/outputs/apk/release/app-release.apk` (подписанный) либо `app-release-unsigned.apk` (R8 + shrinkResources, ~4 МБ), если release-keystore не задан.
+
+### Подпись release APK
+
+Сборка поддерживает опциональную подпись через переменные окружения (в репозиторий секреты не попадают):
+
+```powershell
+$env:ROADSHIELD_KEYSTORE_PATH = 'D:\keys\roadshield-release.jks'
+$env:ROADSHIELD_KEYSTORE_PASSWORD = '<пароль хранилища>'
+$env:ROADSHIELD_KEY_ALIAS = 'roadshield'
+$env:ROADSHIELD_KEY_PASSWORD = '<пароль ключа>'
+.\gradlew.bat assembleRelease
+```
+
+Для CI добавьте GitHub Secrets: `ROADSHIELD_KEYSTORE_BASE64` (base64 от `.jks`), `ROADSHIELD_KEYSTORE_PASSWORD`, `ROADSHIELD_KEY_ALIAS`, `ROADSHIELD_KEY_PASSWORD` — workflows декодируют keystore и подпишут `app-release.apk`; без секретов собирается unsigned-вариант.
 
 ### CI и сборка по кнопке
 
