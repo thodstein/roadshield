@@ -28,7 +28,7 @@ class RshieldDecryptionException(
  */
 object RshieldCrypto {
     const val VERSION: Int = 1
-    const val DEFAULT_ITERATIONS: Int = 120_000
+    const val DEFAULT_ITERATIONS: Int = 600_000
     const val MIN_ITERATIONS: Int = 10_000
     const val SALT_BYTES: Int = 16
     const val NONCE_BYTES: Int = 12

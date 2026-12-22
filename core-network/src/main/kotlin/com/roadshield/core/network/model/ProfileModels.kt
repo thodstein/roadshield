@@ -116,8 +116,12 @@ data class WorkerConfig(
         if (server.isBlank()) problems += "Worker server is empty"
         if (serverPort != 443) problems += "Worker must use TCP/443"
         if (uuid.isBlank()) problems += "Worker UUID is empty"
+        if (uuid.any { it.isWhitespace() }) problems += "Worker UUID must not contain whitespace"
         if (domain.isBlank()) problems += "Worker domain is empty"
         if (proxyIp.isBlank()) problems += "Worker ProxyIP is empty"
+        if (server.any { it.isWhitespace() || it in "/?#" }) problems += "Worker server must be a hostname or IP without path/query"
+        if (domain.any { it.isWhitespace() || it in "/?#" }) problems += "Worker domain must be a hostname without path/query"
+        if (proxyIp.any { it.isWhitespace() || it in "/?#&" }) problems += "Worker ProxyIP must be host[:port] without query characters"
         return problems
     }
 }
@@ -128,6 +132,13 @@ data class SmartDnsConfig(
 ) {
     val dohUrl: String
         get() = "https://$dohHost/dns-query"
+
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (dohHost.isBlank()) problems += "Smart DNS host is empty"
+        if (dohHost.any { it.isWhitespace() || it in "/?#&" }) problems += "Smart DNS host must be a hostname without path/query"
+        return problems
+    }
 }
 
 @Serializable
@@ -186,7 +197,7 @@ data class RoadShieldProfile(
         problems += warp.validate()
         problems += worker.validate()
         problems += hotspot.validate()
-        if (smartDns.dohHost.isBlank()) problems += "Smart DNS host is empty"
+        problems += smartDns.validate()
         if (routingMode == RoutingMode.FULL_TUNNEL) {
             // FULL_TUNNEL routes everything not private via primary-auto-out; no extra constraint.
         }

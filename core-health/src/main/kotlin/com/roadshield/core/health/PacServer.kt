@@ -11,6 +11,7 @@ import java.net.SocketException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
@@ -28,6 +29,7 @@ class PacServer(
     private var serverSocket: ServerSocket? = null
     private var executor: ExecutorService? = null
     private var acceptThread: Thread? = null
+    private val pendingSlots = Semaphore(maxRequests * 4, true)
 
     @Volatile
     private var running: Boolean = false
@@ -70,7 +72,22 @@ class PacServer(
                 } catch (_: Exception) {
                     continue
                 }
-            runCatching { pool.submit { handleClient(client) } }.onFailure { runCatching { client.close() } }
+            if (!pendingSlots.tryAcquire()) {
+                runCatching { client.close() }
+                continue
+            }
+            runCatching {
+                pool.submit {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        pendingSlots.release()
+                    }
+                }
+            }.onFailure {
+                pendingSlots.release()
+                runCatching { client.close() }
+            }
         }
     }
 

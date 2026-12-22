@@ -24,6 +24,21 @@ class LogMaskerTest {
     }
 
     @Test
+    fun `masks bearer basic auth tokens and proxy word credentials`() {
+        val bearer = LogMasker.mask("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")
+        assertFalse(bearer.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertTrue(bearer.contains("Bearer [REDACTED]"))
+        val basic = LogMasker.mask("Proxy-Authorization: Basic dXNlcjpwYXNz")
+        assertFalse(basic.contains("dXNlcjpwYXNz"))
+        assertTrue(basic.contains("Basic [REDACTED]"))
+        val proxyWord = LogMasker.mask("route via Proxy rsuser:topSecret@192.168.43.1")
+        assertFalse(proxyWord.contains("topSecret"))
+        assertTrue(proxyWord.contains("Proxy ***:***@192.168.43.1"))
+        val socks = LogMasker.mask("ALL_PROXY=socks5h://rsuser:topSecret@192.168.43.1:10808")
+        assertFalse(socks.contains("topSecret"))
+    }
+
+    @Test
     fun `masks pem private key blocks and json secrets`() {
         val pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----"
         assertEquals("[REDACTED_PEM]", LogMasker.mask(pem))

@@ -116,6 +116,9 @@ class RoadShieldRepository(
     private val _lastSrsUpdate = MutableStateFlow(0L)
     val lastSrsUpdate: StateFlow<Long> = _lastSrsUpdate
 
+    private val _biometricLockEnabled = MutableStateFlow(false)
+    val biometricLockEnabled: StateFlow<Boolean> = _biometricLockEnabled
+
     val connectionState: StateFlow<ConnectionState> = VpnRuntime.state
     val activeChannel: StateFlow<String> = VpnRuntime.activeChannel
     val lastError: StateFlow<String?> = VpnRuntime.lastError
@@ -188,6 +191,12 @@ class RoadShieldRepository(
         if (profilesJson != null) networkProfiles.importJson(profilesJson)
         _networkProfileRecords.value = networkProfiles.activeRecords()
         _lastSrsUpdate.value = runCatching { settingsStore.lastSrsUpdateEpochMs.first() }.getOrDefault(0L)
+        _biometricLockEnabled.value = runCatching { settingsStore.biometricLockEnabled.first() }.getOrDefault(false)
+    }
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        _biometricLockEnabled.value = enabled
+        scope.launch { runCatching { settingsStore.saveBiometricLockEnabled(enabled) } }
     }
 
     private fun injectSecrets(decoded: RoadShieldProfile): RoadShieldProfile {
@@ -207,6 +216,9 @@ class RoadShieldRepository(
                 ),
             worker = decoded.worker.copy(uuid = workerUuid),
             hotspot = decoded.hotspot.copy(password = hotspotPassword),
+            clashApiSecret =
+                secretStore.get(SecretKeys.CLASH_API_SECRET)
+                    ?: decoded.clashApiSecret.ifBlank { SecureRandomGenerator.randomSecret() },
         )
     }
 
@@ -215,6 +227,7 @@ class RoadShieldRepository(
             warp = profile.warp.copy(privateKey = ""),
             worker = profile.worker.copy(uuid = ""),
             hotspot = profile.hotspot.copy(password = ""),
+            clashApiSecret = "",
         )
 
     private suspend fun persist() {
@@ -303,13 +316,23 @@ class RoadShieldRepository(
                 _message.value = "Ошибка генерации конфигурации: ${err.message}"
                 return
             }
+        val rulesAvailable = RuleSetAssets.ensureBundledRules(context)
+        if (rulesAvailable == 0) {
+            log("rules: bundled .srs rule sets are missing")
+        }
         val configDir = File(context.filesDir, "singbox").apply { mkdirs() }
         val configFile = File(configDir, "config.json")
+        // Persisted only for the immediate hand-off to VpnService, which deletes it right after reading.
         configFile.writeText(configJson)
+        runCatching {
+            configFile.setReadable(false, false)
+            configFile.setReadable(true, true)
+        }
         logBuffer.append("sing-box config generated (${configJson.length} bytes)")
         recordCurrentNetworkProfile(current)
         VpnRuntime.setState(ConnectionState.CONNECTING)
-        val profileJson = json.encodeToString(RoadShieldProfile.serializer(), current)
+        // Only non-secret fields are needed by the service (split tunneling, hotspot/PAC settings).
+        val profileJson = json.encodeToString(RoadShieldProfile.serializer(), sanitize(current))
         runCatching {
             ContextCompat.startForegroundService(
                 context,
@@ -719,21 +742,26 @@ class RoadShieldRepository(
             _message.value = "Пароль бэкапа должен быть не короче 8 символов"
             return
         }
+        val passwordChars = password.toCharArray()
         scope.launch {
-            runCatching {
-                val payload = json.encodeToString(RoadShieldProfile.serializer(), _profile.value)
-                val container =
-                    com.roadshield.core.storage.RshieldBackupService
-                        .export(payload, password.toCharArray())
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(container) }
-                        ?: error("Не удалось открыть файл для записи")
+            try {
+                runCatching {
+                    val payload = json.encodeToString(RoadShieldProfile.serializer(), _profile.value)
+                    val container =
+                        com.roadshield.core.storage.RshieldBackupService
+                            .export(payload, passwordChars)
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(container) }
+                            ?: error("Не удалось открыть файл для записи")
+                    }
+                }.onSuccess {
+                    _message.value = "Бэкап .rshield экспортирован"
+                    log("backup: exported .rshield")
+                }.onFailure {
+                    _message.value = "Ошибка экспорта: ${it.message}"
                 }
-            }.onSuccess {
-                _message.value = "Бэкап .rshield экспортирован"
-                log("backup: exported .rshield")
-            }.onFailure {
-                _message.value = "Ошибка экспорта: ${it.message}"
+            } finally {
+                passwordChars.fill('\u0000')
             }
         }
     }
@@ -746,6 +774,7 @@ class RoadShieldRepository(
             _message.value = "Введите пароль бэкапа"
             return
         }
+        val passwordChars = password.toCharArray()
         scope.launch {
             _busy.value = true
             try {
@@ -757,8 +786,12 @@ class RoadShieldRepository(
                         }
                     val payload =
                         com.roadshield.core.storage.RshieldBackupService
-                            .import(bytes, password.toCharArray())
+                            .import(bytes, passwordChars)
                     val imported = json.decodeFromString(RoadShieldProfile.serializer(), payload)
+                    val problems = imported.validate()
+                    if (problems.isNotEmpty()) {
+                        error("Некорректный профиль: ${problems.first()}")
+                    }
                     _profile.value = imported
                     persist()
                 }.onSuccess {
@@ -768,21 +801,72 @@ class RoadShieldRepository(
                     _message.value = "Не удалось импортировать бэкап: ${it.message ?: "неверный пароль или повреждённый файл"}"
                 }
             } finally {
+                passwordChars.fill('\u0000')
                 _busy.value = false
             }
         }
     }
 
     fun updateSrs() {
-        val manifest =
-            runCatching {
-                context.assets.open("srs-manifest.json").use { it.readBytes().toString(Charsets.UTF_8) }
-            }.getOrNull()
-        if (manifest == null) {
-            _message.value = "Манифест баз .srs отсутствует в сборке (см. docs/PROGRESS)"
+        if (VpnRuntime.state.value != ConnectionState.CONNECTED) {
+            _message.value = "Обновление баз .srs доступно только через активный туннель"
             return
         }
-        _message.value = "Обновление .srs запускается только через активный туннель"
+        val artifacts = RuleSetAssets.artifacts(context)
+        if (artifacts.isEmpty()) {
+            _message.value = "Манифест баз .srs отсутствует в сборке"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            try {
+                val current = _profile.value
+                val tunnelClient =
+                    OkHttpClient
+                        .Builder()
+                        .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", current.hotspot.proxyPort)))
+                        .proxyAuthenticator { _, response ->
+                            response.request
+                                .newBuilder()
+                                .header(
+                                    "Proxy-Authorization",
+                                    okhttp3.Credentials.basic(current.hotspot.username, current.hotspot.password),
+                                ).build()
+                        }.connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(15, TimeUnit.SECONDS)
+                        .build()
+                val fetcher =
+                    com.roadshield.core.health.SrsFetcher { url ->
+                        val request = Request.Builder().url(url).build()
+                        tunnelClient.newCall(request).execute().use { response ->
+                            if (!response.isSuccessful) error("HTTP ${response.code}")
+                            response.body?.bytes() ?: error("empty response")
+                        }
+                    }
+                val targetDir = File(context.filesDir, "rules").apply { mkdirs() }
+                val result =
+                    withContext(Dispatchers.IO) {
+                        com.roadshield.core.health
+                            .SrsUpdater(targetDir, fetcher)
+                            .update(artifacts)
+                    }
+                if (result.updatedTags.isNotEmpty()) {
+                    _lastSrsUpdate.value = result.lastUpdatedEpochMs
+                    runCatching { settingsStore.saveLastSrsUpdate(result.lastUpdatedEpochMs) }
+                    log("srs: updated ${result.updatedTags.joinToString()}")
+                }
+                _message.value =
+                    if (result.failedTags.isEmpty()) {
+                        "Базы правил обновлены: ${result.updatedTags.size}/${artifacts.size}"
+                    } else {
+                        "Обновлено ${result.updatedTags.size}/${artifacts.size}; не удалось: ${result.failedTags.joinToString()}"
+                    }
+            } catch (err: Exception) {
+                _message.value = "Ошибка обновления .srs: ${err.message ?: err.javaClass.simpleName}"
+            } finally {
+                _busy.value = false
+            }
+        }
     }
 
     fun clearLogs() {

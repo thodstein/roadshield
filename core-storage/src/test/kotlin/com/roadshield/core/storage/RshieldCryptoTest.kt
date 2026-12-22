@@ -19,6 +19,7 @@ class RshieldCryptoTest {
         val restored = RshieldBackupService.import(container, password)
         assertEquals(json, restored)
         assertTrue(String(container, 0, 8, StandardCharsets.US_ASCII) == "RSHIELD1")
+        assertTrue(RshieldCrypto.DEFAULT_ITERATIONS >= 600_000)
     }
 
     @Test

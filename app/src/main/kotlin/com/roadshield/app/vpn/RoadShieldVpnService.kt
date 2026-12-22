@@ -76,7 +76,10 @@ class RoadShieldVpnService : VpnService() {
             failAndStop("Некорректный профиль RoadShield")
             return
         }
-        val configJson = runCatching { java.io.File(configPath).readText() }.getOrNull()
+        val configFile = java.io.File(configPath)
+        val configJson = runCatching { configFile.readText() }.getOrNull()
+        // The generated config contains runtime secrets; keep it in memory only, never on disk.
+        runCatching { configFile.delete() }
         if (configJson == null) {
             failAndStop("Файл конфигурации sing-box не найден")
             return

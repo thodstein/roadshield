@@ -14,6 +14,7 @@ import com.roadshield.core.network.model.ServiceGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -40,14 +41,21 @@ class RoadShieldViewModel(
     private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
     val apps: StateFlow<List<AppEntry>> = _apps
 
-    private val _biometricLockEnabled = MutableStateFlow(false)
-    val biometricLockEnabled: StateFlow<Boolean> = _biometricLockEnabled
+    val biometricLockEnabled: StateFlow<Boolean> = repository.biometricLockEnabled
 
-    private val _settingsUnlocked = MutableStateFlow(true)
+    private val _settingsUnlocked = MutableStateFlow(!repository.biometricLockEnabled.value)
     val settingsUnlocked: StateFlow<Boolean> = _settingsUnlocked
 
     private val _lastHealResult = MutableStateFlow<HealResult?>(null)
     val lastHealResult: StateFlow<HealResult?> = _lastHealResult
+
+    init {
+        viewModelScope.launch {
+            repository.biometricLockEnabled.collect { enabled ->
+                if (enabled) _settingsUnlocked.value = false
+            }
+        }
+    }
 
     fun connect() = repository.connect()
 
@@ -155,7 +163,7 @@ class RoadShieldViewModel(
     fun removeCustomDomain(domain: String) = repository.removeCustomDomain(domain)
 
     fun setBiometricLockEnabled(enabled: Boolean) {
-        _biometricLockEnabled.value = enabled
+        repository.setBiometricLockEnabled(enabled)
         _settingsUnlocked.value = !enabled
     }
 

@@ -18,6 +18,8 @@ object LogMasker {
             "(?i)(private_key|password|passwd|secret|token|api_key|apikey|uuid|authorization|proxy-authorization|clash_secret)([\"']?\\s*[:=]\\s*[\"']?)([^\\s\"',;}]+)",
         )
     private val PROXY_URL_CREDENTIALS = Regex("(?i)([a-z][a-z0-9+.-]*://)([^:/@\\s]+):([^@\\s]+)@")
+    private val PROXY_WORD_CREDENTIALS = Regex("(?i)\\bProxy\\s+(?![a-z][a-z0-9+.-]*://)[^\\s@]+@")
+    private val AUTH_SCHEME = Regex("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+")
     private val WIREGUARD_KEY = Regex("(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")
 
     fun mask(line: String): String {
@@ -27,13 +29,21 @@ object LogMasker {
             PROXY_URL_CREDENTIALS.replace(result) { match ->
                 "${match.groupValues[1]}***:***@"
             }
+        result = PROXY_WORD_CREDENTIALS.replace(result, "Proxy ***:***@")
+        result =
+            AUTH_SCHEME.replace(result) { match ->
+                "${match.groupValues[1]} [REDACTED]"
+            }
         result = UUID.replace(result, "[REDACTED_UUID]")
         result = WIREGUARD_KEY.replace(result, "[REDACTED_KEY]")
         result =
             KEY_VALUE.replace(result) { match ->
                 val separator = match.groupValues[2]
                 val value = match.groupValues[3]
-                if (value.startsWith("[REDACTED")) {
+                if (value.startsWith("[REDACTED") ||
+                    value.equals("Bearer", ignoreCase = true) ||
+                    value.equals("Basic", ignoreCase = true)
+                ) {
                     match.value
                 } else {
                     "${match.groupValues[1]}$separator[REDACTED]"

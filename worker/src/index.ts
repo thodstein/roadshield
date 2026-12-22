@@ -30,8 +30,8 @@ export default {
       const fallbackProxyIp = queryProxyIp || (env.PROXY_IP || "").trim();
 
       return await handleVlessOverWebSocket(request, configuredUuid, fallbackProxyIp);
-    } catch (err) {
-      return new Response(`Internal error: ${err instanceof Error ? err.message : String(err)}`, {
+    } catch {
+      return new Response("Internal error", {
         status: 500,
       });
     }
@@ -340,6 +340,9 @@ function parseVlessHeader(buffer: Uint8Array, expectedUuid: string): ParsedVless
   }
 
   const portRemote = (buffer[commandIndex + 1] << 8) | buffer[commandIndex + 2];
+  if (portRemote < 1 || portRemote > 65535) {
+    return { ...empty, message: "Invalid port" };
+  }
   const addressType = buffer[commandIndex + 3];
   let addressIndex = commandIndex + 4;
   let addressRemote = "";
@@ -349,9 +352,10 @@ function parseVlessHeader(buffer: Uint8Array, expectedUuid: string): ParsedVless
     addressRemote = Array.from(buffer.slice(addressIndex, addressIndex + 4)).join(".");
     addressIndex += 4;
   } else if (addressType === 2) {
+    if (addressIndex >= buffer.byteLength) return { ...empty, message: "Invalid domain length" };
     const domainLength = buffer[addressIndex];
     addressIndex += 1;
-    if (addressIndex + domainLength > buffer.byteLength) {
+    if (domainLength <= 0 || addressIndex + domainLength > buffer.byteLength) {
       return { ...empty, message: "Invalid domain length" };
     }
     addressRemote = new TextDecoder().decode(buffer.slice(addressIndex, addressIndex + domainLength));
@@ -367,6 +371,10 @@ function parseVlessHeader(buffer: Uint8Array, expectedUuid: string): ParsedVless
     addressIndex += 16;
   } else {
     return { ...empty, message: `Unknown address type: ${addressType}` };
+  }
+
+  if (!Number.isFinite(addressIndex) || addressIndex > buffer.byteLength) {
+    return { ...empty, message: "Malformed VLESS address" };
   }
 
   return {

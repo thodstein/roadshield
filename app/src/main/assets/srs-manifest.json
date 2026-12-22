@@ -1,0 +1,61 @@
+{
+    "version":  1,
+    "generatedAt":  "2026-12-23",
+    "source":  "https://github.com/SagerNet/sing-geosite (rule-set branch)",
+    "artifacts":  [
+                      {
+                          "tag":  "rs-telegram",
+                          "fileName":  "rs-telegram.srs",
+                          "urls":  [
+                                       "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-telegram.srs"
+                                   ],
+                          "sha256":  "df9790ad68a8e9f9f586ce3658e0b68c1f06486af110f777988ff438d72f8001",
+                          "size":  262
+                      },
+                      {
+                          "tag":  "rs-anthropic",
+                          "fileName":  "rs-anthropic.srs",
+                          "urls":  [
+                                       "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-anthropic.srs"
+                                   ],
+                          "sha256":  "0d46edd90f2eed3e33734fbb2b4ec873f6e7829b484f55368e3f9141263254b7",
+                          "size":  340
+                      },
+                      {
+                          "tag":  "rs-openai",
+                          "fileName":  "rs-openai.srs",
+                          "urls":  [
+                                       "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs"
+                                   ],
+                          "sha256":  "eaf6f263dcbb0398bfbbb60b78e7892cb6cc7fc6ed4f36123d81d052cceedf45",
+                          "size":  539
+                      },
+                      {
+                          "tag":  "rs-google-ai",
+                          "fileName":  "rs-google-ai.srs",
+                          "urls":  [
+                                       "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs"
+                                   ],
+                          "sha256":  "b238e2a6c548ec38e4335b31514e75c01c5c99b44719033251c5046c9979f576",
+                          "size":  683
+                      },
+                      {
+                          "tag":  "rs-youtube",
+                          "fileName":  "rs-youtube.srs",
+                          "urls":  [
+                                       "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-youtube.srs"
+                                   ],
+                          "sha256":  "39795888360308fe9d05bcaf55294ee36a62761b7c0eb86c0e837a59b3f439d3",
+                          "size":  1303
+                      },
+                      {
+                          "tag":  "rs-ads-block",
+                          "fileName":  "rs-ads-block.srs",
+                          "urls":  [
+                                       "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+                                   ],
+                          "sha256":  "2e4cb012fde154b548ec755396c8eb84f345664201ffb986f123216b3ac91969",
+                          "size":  8252
+                      }
+                  ]
+}

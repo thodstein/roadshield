@@ -3,6 +3,7 @@ package com.roadshield.core.storage
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -31,7 +32,13 @@ class SettingsStore(
 
     val lastSrsUpdateEpochMs: Flow<Long> = dataStore.data.map { it[LAST_SRS_UPDATE] ?: 0L }
 
+    val biometricLockEnabled: Flow<Boolean> = dataStore.data.map { it[BIOMETRIC_LOCK_ENABLED] ?: false }
+
     suspend fun currentProfileJson(): String? = profileJson.first()
+
+    suspend fun saveBiometricLockEnabled(enabled: Boolean) {
+        dataStore.edit { it[BIOMETRIC_LOCK_ENABLED] = enabled }
+    }
 
     suspend fun saveProfileJson(json: String) {
         dataStore.edit { it[PROFILE_JSON] = json }
@@ -54,5 +61,6 @@ class SettingsStore(
         private val QUARANTINE_JSON = stringPreferencesKey("quarantine_json")
         private val NETWORK_PROFILES_JSON = stringPreferencesKey("network_profiles_json")
         private val LAST_SRS_UPDATE = longPreferencesKey("last_srs_update_epoch_ms")
+        private val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
     }
 }
