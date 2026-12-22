@@ -1,0 +1,816 @@
+package com.roadshield.app.data
+
+import android.content.Context
+import android.net.Uri
+import androidx.core.content.ContextCompat
+import com.roadshield.app.runtime.ConnectionState
+import com.roadshield.app.runtime.VpnRuntime
+import com.roadshield.app.util.NetworkMonitor
+import com.roadshield.app.vpn.RoadShieldVpnService
+import com.roadshield.core.health.AuditHttpClient
+import com.roadshield.core.health.ChannelHealer
+import com.roadshield.core.health.ClaudeSafetyResult
+import com.roadshield.core.health.HealConnectionUseCase
+import com.roadshield.core.health.HealthStatus
+import com.roadshield.core.health.IpDnsAudit
+import com.roadshield.core.health.IpDnsAuditResult
+import com.roadshield.core.health.LiveDomainSniffer
+import com.roadshield.core.health.OkHttpAuditHttpClient
+import com.roadshield.core.health.OkHttpHttpProbe
+import com.roadshield.core.health.ServiceCheckResult
+import com.roadshield.core.health.ServiceHealthChecker
+import com.roadshield.core.health.SniffedDomain
+import com.roadshield.core.health.SniffedRoute
+import com.roadshield.core.network.model.AmneziaPreset
+import com.roadshield.core.network.model.CustomDomainRule
+import com.roadshield.core.network.model.DomainRoute
+import com.roadshield.core.network.model.HotspotConfig
+import com.roadshield.core.network.model.OutboundChannel
+import com.roadshield.core.network.model.RoadShieldProfile
+import com.roadshield.core.network.model.RoutingMode
+import com.roadshield.core.network.model.ServiceGroup
+import com.roadshield.core.network.model.SmartDnsConfig
+import com.roadshield.core.network.model.WarpConfig
+import com.roadshield.core.network.model.WorkerConfig
+import com.roadshield.core.network.pac.WindowsProxyCommand
+import com.roadshield.core.network.singbox.SingboxConfigGenerator
+import com.roadshield.core.storage.RingLogBuffer
+import com.roadshield.core.storage.SecretKeys
+import com.roadshield.core.storage.SecretStore
+import com.roadshield.core.storage.SecureRandomGenerator
+import com.roadshield.core.storage.SettingsStore
+import com.roadshield.core.warp.AmneziaPresetGenerator
+import com.roadshield.core.warp.CloudflareWarpRegistrar
+import com.roadshield.core.warp.EndpointScanner
+import com.roadshield.core.warp.NetworkAwareProfiles
+import com.roadshield.core.warp.NetworkProfileRecord
+import com.roadshield.core.warp.QuarantineEntry
+import com.roadshield.core.warp.QuarantineReason
+import com.roadshield.core.warp.SmartQuarantine
+import com.roadshield.core.warp.toWarpConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+/**
+ * Single source of truth for the Android UI. Coordinates the profile, secrets, generators,
+ * VpnService, diagnostics (Traffic Light, Claude Safety, IP & DNS Audit, Sniffer) and
+ * Smart Quarantine / Network-Aware Profiles.
+ */
+class RoadShieldRepository(
+    private val context: Context,
+    private val settingsStore: SettingsStore,
+    private val secretStore: SecretStore,
+    private val networkMonitor: NetworkMonitor,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json =
+        Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+    private val generator = SingboxConfigGenerator()
+    private val sniffer = LiveDomainSniffer()
+    private val quarantine = SmartQuarantine()
+    private val networkProfiles = NetworkAwareProfiles()
+    private val logBuffer = RingLogBuffer()
+
+    private val _profile = MutableStateFlow(buildDefaultProfile())
+    val profile: StateFlow<RoadShieldProfile> = _profile
+
+    private val _health = MutableStateFlow<List<ServiceCheckResult>>(emptyList())
+    val health: StateFlow<List<ServiceCheckResult>> = _health
+
+    private val _claudeSafety = MutableStateFlow<ClaudeSafetyResult?>(null)
+    val claudeSafety: StateFlow<ClaudeSafetyResult?> = _claudeSafety
+
+    private val _audit = MutableStateFlow<IpDnsAuditResult?>(null)
+    val audit: StateFlow<IpDnsAuditResult?> = _audit
+
+    private val _sniffer = MutableStateFlow<List<SniffedDomain>>(emptyList())
+    val snifferDomains: StateFlow<List<SniffedDomain>> = _sniffer
+
+    private val _quarantineEntries = MutableStateFlow<List<QuarantineEntry>>(emptyList())
+    val quarantineEntries: StateFlow<List<QuarantineEntry>> = _quarantineEntries
+
+    private val _networkProfileRecords = MutableStateFlow<List<NetworkProfileRecord>>(emptyList())
+    val networkProfileRecords: StateFlow<List<NetworkProfileRecord>> = _networkProfileRecords
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message
+
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy
+
+    private val _lastSrsUpdate = MutableStateFlow(0L)
+    val lastSrsUpdate: StateFlow<Long> = _lastSrsUpdate
+
+    val connectionState: StateFlow<ConnectionState> = VpnRuntime.state
+    val activeChannel: StateFlow<String> = VpnRuntime.activeChannel
+    val lastError: StateFlow<String?> = VpnRuntime.lastError
+    val logs: StateFlow<List<String>> = VpnRuntime.logs
+    val network = networkMonitor.snapshot
+
+    init {
+        scope.launch {
+            hydrate()
+            if (_profile.value.warp.privateKey
+                    .isBlank()
+            ) {
+                registerWarpInternal(silent = true)
+            }
+            refreshHealthInternal()
+        }
+        scope.launch {
+            networkMonitor.snapshot.collectLatest { snapshot ->
+                if (snapshot.captivePortal && VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                    log("captive portal detected — pausing tunnel until Wi-Fi sign-in")
+                    runCatching {
+                        ContextCompat.startForegroundService(context, RoadShieldVpnService.disconnectIntent(context))
+                    }
+                    _message.value = "Captive Portal: войдите в Wi-Fi и включите «Весь трафик»"
+                }
+            }
+        }
+    }
+
+    private fun buildDefaultProfile(): RoadShieldProfile {
+        val hotspotPassword =
+            secretStore.get(SecretKeys.HOTSPOT_PASSWORD)
+                ?: SecureRandomGenerator.randomPassword().also { secretStore.put(SecretKeys.HOTSPOT_PASSWORD, it) }
+        val clashSecret =
+            secretStore.get(SecretKeys.CLASH_API_SECRET)
+                ?: SecureRandomGenerator.randomSecret().also { secretStore.put(SecretKeys.CLASH_API_SECRET, it) }
+        return RoadShieldProfile(
+            warp = WarpConfig(privateKey = "", ipv6Address = ""),
+            worker = WorkerConfig(),
+            smartDns = SmartDnsConfig(dohHost = "dns.google"),
+            hotspot =
+                HotspotConfig(
+                    phoneIp = "192.168.43.1",
+                    username = "rsuser",
+                    password = hotspotPassword,
+                ),
+            clashApiSecret = clashSecret,
+            excludedPackages =
+                listOf(
+                    "com.android.settings",
+                    "com.google.android.apps.maps",
+                ),
+        )
+    }
+
+    private suspend fun hydrate() {
+        val stored = runCatching { settingsStore.currentProfileJson() }.getOrNull()
+        if (stored != null) {
+            val decoded = runCatching { json.decodeFromString(RoadShieldProfile.serializer(), stored) }.getOrNull()
+            if (decoded != null) {
+                val hydrated = injectSecrets(decoded)
+                _profile.value = hydrated
+            }
+        }
+        val quarantineJson = runCatching { settingsStore.quarantineJson.first() }.getOrNull()
+        if (quarantineJson != null) quarantine.importJson(quarantineJson, System.currentTimeMillis())
+        _quarantineEntries.value = quarantine.active(System.currentTimeMillis())
+
+        val profilesJson = runCatching { settingsStore.networkProfilesJson.first() }.getOrNull()
+        if (profilesJson != null) networkProfiles.importJson(profilesJson)
+        _networkProfileRecords.value = networkProfiles.activeRecords()
+        _lastSrsUpdate.value = runCatching { settingsStore.lastSrsUpdateEpochMs.first() }.getOrDefault(0L)
+    }
+
+    private fun injectSecrets(decoded: RoadShieldProfile): RoadShieldProfile {
+        val warpPrivateKey = secretStore.get(SecretKeys.WARP_PRIVATE_KEY).orEmpty()
+        val workerUuid = secretStore.get(SecretKeys.WORKER_UUID).orEmpty()
+        val hotspotPassword =
+            secretStore.get(SecretKeys.HOTSPOT_PASSWORD)
+                ?: SecureRandomGenerator.randomPassword()
+        return decoded.copy(
+            warp =
+                decoded.warp.copy(
+                    privateKey = warpPrivateKey,
+                    peerPublicKey =
+                        decoded.warp.peerPublicKey.ifBlank {
+                            com.roadshield.core.network.model.WARP_PEER_PUBLIC_KEY
+                        },
+                ),
+            worker = decoded.worker.copy(uuid = workerUuid),
+            hotspot = decoded.hotspot.copy(password = hotspotPassword),
+        )
+    }
+
+    private fun sanitize(profile: RoadShieldProfile): RoadShieldProfile =
+        profile.copy(
+            warp = profile.warp.copy(privateKey = ""),
+            worker = profile.worker.copy(uuid = ""),
+            hotspot = profile.hotspot.copy(password = ""),
+        )
+
+    private suspend fun persist() {
+        val current = _profile.value
+        secretStore.put(SecretKeys.WARP_PRIVATE_KEY, current.warp.privateKey)
+        secretStore.put(SecretKeys.WORKER_UUID, current.worker.uuid)
+        secretStore.put(SecretKeys.HOTSPOT_PASSWORD, current.hotspot.password)
+        secretStore.put(SecretKeys.CLASH_API_SECRET, current.clashApiSecret)
+        runCatching { settingsStore.saveProfileJson(json.encodeToString(RoadShieldProfile.serializer(), sanitize(current))) }
+        _profile.value = current
+    }
+
+    private fun updateProfile(
+        message: String? = null,
+        transform: (RoadShieldProfile) -> RoadShieldProfile,
+    ) {
+        val updated = transform(_profile.value)
+        _profile.value = updated
+        scope.launch { persist() }
+        if (message != null) {
+            _message.value = message
+            log(message)
+        }
+    }
+
+    private fun log(line: String) {
+        logBuffer.append(line)
+        VpnRuntime.appendLog(line)
+    }
+
+    fun clearMessage() {
+        _message.value = null
+    }
+
+    fun showMessage(text: String) {
+        _message.value = text
+    }
+
+    fun testWorker() {
+        val worker = _profile.value.worker
+        val problems = worker.validate()
+        if (problems.isNotEmpty()) {
+            _message.value = "Worker: ${problems.first()}"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            val result =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val client =
+                            OkHttpClient
+                                .Builder()
+                                .connectTimeout(5, TimeUnit.SECONDS)
+                                .readTimeout(5, TimeUnit.SECONDS)
+                                .build()
+                        val request = Request.Builder().url("https://${worker.domain}/").build()
+                        client.newCall(request).execute().use { response -> response.code to response.body?.string().orEmpty() }
+                    }.getOrNull()
+                }
+            _busy.value = false
+            _message.value =
+                when {
+                    result == null -> "Worker недоступен: нет соединения"
+                    result.first == 200 && result.second.contains("Service status: OK") -> "Worker доступен: Service status: OK"
+                    else -> "Worker ответил HTTP ${result.first}"
+                }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Connection lifecycle
+    // ---------------------------------------------------------------------
+
+    fun connect() {
+        val current = _profile.value
+        val problems = current.validate()
+        if (problems.isNotEmpty()) {
+            val message = "Проверьте настройки: ${problems.first()}"
+            _message.value = message
+            log(message)
+            return
+        }
+        val configJson =
+            runCatching { generator.generate(current) }.getOrElse { err ->
+                _message.value = "Ошибка генерации конфигурации: ${err.message}"
+                return
+            }
+        val configDir = File(context.filesDir, "singbox").apply { mkdirs() }
+        val configFile = File(configDir, "config.json")
+        configFile.writeText(configJson)
+        logBuffer.append("sing-box config generated (${configJson.length} bytes)")
+        recordCurrentNetworkProfile(current)
+        VpnRuntime.setState(ConnectionState.CONNECTING)
+        val profileJson = json.encodeToString(RoadShieldProfile.serializer(), current)
+        runCatching {
+            ContextCompat.startForegroundService(
+                context,
+                RoadShieldVpnService.connectIntent(context, configFile.absolutePath, profileJson),
+            )
+        }.onFailure { err ->
+            VpnRuntime.setError("Не удалось запустить VPN-сервис: ${err.javaClass.simpleName}")
+        }
+    }
+
+    private fun recordCurrentNetworkProfile(profile: RoadShieldProfile) {
+        val snapshot = networkMonitor.snapshot.value
+        val now = System.currentTimeMillis()
+        val channel = if (snapshot.networkKey.startsWith("mobile:")) OutboundChannel.WORKER else OutboundChannel.WARP
+        if (snapshot.networkKey.startsWith("wifi:")) {
+            networkProfiles.recordWifi(
+                ssid = snapshot.networkKey.removePrefix("wifi:"),
+                channel = channel,
+                endpoint = profile.warp.server,
+                endpointPort = profile.warp.serverPort,
+                preset = profile.warp.preset,
+                udpBlocked = false,
+                nowMs = now,
+            )
+        } else if (snapshot.mccMnc != null) {
+            networkProfiles.recordMobile(
+                mccMnc = snapshot.mccMnc,
+                channel = channel,
+                endpoint = profile.warp.server,
+                endpointPort = profile.warp.serverPort,
+                preset = profile.warp.preset,
+                udpBlocked = channel == OutboundChannel.WORKER,
+                nowMs = now,
+            )
+        }
+        _networkProfileRecords.value = networkProfiles.activeRecords()
+        scope.launch { runCatching { settingsStore.saveNetworkProfilesJson(networkProfiles.exportJson()) } }
+    }
+
+    fun disconnect() {
+        runCatching { ContextCompat.startForegroundService(context, RoadShieldVpnService.disconnectIntent(context)) }
+    }
+
+    // ---------------------------------------------------------------------
+    // Diagnostics: Traffic Light, Claude Safety, Heal, IP & DNS Audit, Sniffer
+    // ---------------------------------------------------------------------
+
+    private fun buildHealthChecker(profile: RoadShieldProfile = _profile.value): ServiceHealthChecker =
+        ServiceHealthChecker(
+            probe =
+                OkHttpHttpProbe(
+                    proxyUser = profile.hotspot.username,
+                    proxyPassword = profile.hotspot.password,
+                ),
+        )
+
+    fun refreshHealth() {
+        scope.launch {
+            _busy.value = true
+            try {
+                refreshHealthInternal()
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private suspend fun refreshHealthInternal() {
+        withContext(Dispatchers.IO) {
+            val checker = buildHealthChecker()
+            _health.value = checker.checkAll()
+            _claudeSafety.value = checker.checkClaudeSafety()
+        }
+    }
+
+    suspend fun fixConnection(): com.roadshield.core.health.HealResult {
+        _busy.value = true
+        return try {
+            val checker = buildHealthChecker()
+            val healer =
+                object : ChannelHealer {
+                    override fun rescanWarp(): Boolean = rescanWarpSync()
+
+                    override fun switchToWorker(): Boolean = switchToWorkerSync()
+                }
+            val result = HealConnectionUseCase(healer, checker).run()
+            _health.value = result.health
+            _claudeSafety.value = checker.checkClaudeSafety()
+            _message.value = result.message
+            log("heal: ${result.message}")
+            result
+        } finally {
+            _busy.value = false
+        }
+    }
+
+    private fun rescanWarpSync(): Boolean {
+        val current = _profile.value
+        if (current.warp.privateKey.isBlank()) return false
+        val scan =
+            EndpointScanner().scan(
+                candidates = EndpointScanner.expandCandidates(),
+                quarantined = quarantine.activeAddresses(System.currentTimeMillis()),
+            )
+        val best = scan.endpoints.firstOrNull() ?: return false
+        updateProfile {
+            it.copy(
+                warp =
+                    it.warp.copy(
+                        server = best.host,
+                        serverPort = best.port,
+                        preset = AmneziaPresetGenerator.generate(),
+                    ),
+            )
+        }
+        log("heal: warp endpoint ${best.host}:${best.port} (${best.rttMs} ms)")
+        return true
+    }
+
+    private fun switchToWorkerSync(): Boolean {
+        val current = _profile.value
+        if (current.worker.validate().isNotEmpty()) return false
+        updateProfile {
+            it.copy(
+                claudeChannel = OutboundChannel.WORKER,
+                aiGeneralChannel = OutboundChannel.PRIMARY_AUTO,
+            )
+        }
+        return true
+    }
+
+    fun runAudit() {
+        scope.launch {
+            _busy.value = true
+            try {
+                val current = _profile.value
+                val client: AuditHttpClient =
+                    OkHttpAuditHttpClient(
+                        proxyUser = current.hotspot.username,
+                        proxyPassword = current.hotspot.password,
+                    )
+                _audit.value = IpDnsAudit(client).run()
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun refreshSniffer() {
+        scope.launch {
+            val payload =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val client =
+                            OkHttpClient
+                                .Builder()
+                                .connectTimeout(2, TimeUnit.SECONDS)
+                                .readTimeout(2, TimeUnit.SECONDS)
+                                .build()
+                        val request =
+                            Request
+                                .Builder()
+                                .url("http://127.0.0.1:9090/connections")
+                                .header("Authorization", "Bearer ${_profile.value.clashApiSecret}")
+                                .build()
+                        client.newCall(request).execute().use { response ->
+                            if (response.isSuccessful) response.body?.string() else null
+                        }
+                    }.getOrNull()
+                }
+            if (payload != null) {
+                sniffer.recordClashConnections(payload, System.currentTimeMillis())
+            } else {
+                log("sniffer: Clash API is not reachable")
+            }
+            _sniffer.value = sniffer.snapshot()
+        }
+    }
+
+    fun addDomainFromSniffer(host: String) {
+        val updated =
+            runCatching { sniffer.addToTunnel(host, _profile.value.customDomains) }.getOrElse { err ->
+                _message.value = "Некорректный домен: ${err.message}"
+                return
+            }
+        updateProfile("Домен $host добавлен в туннель") { it.copy(customDomains = updated) }
+        sniffer.record(host, SniffedRoute.PROXY, System.currentTimeMillis())
+        _sniffer.value = sniffer.snapshot()
+    }
+
+    // ---------------------------------------------------------------------
+    // Profile editing
+    // ---------------------------------------------------------------------
+
+    fun setRoutingMode(mode: RoutingMode) {
+        updateProfile("Режим: ${if (mode == RoutingMode.SMART) "Умный (Поездка)" else "Весь трафик"}") { it.copy(routingMode = mode) }
+    }
+
+    fun setDataSaver(enabled: Boolean) {
+        updateProfile { it.copy(dataSaverEnabled = enabled) }
+    }
+
+    fun setYoutubeEnabled(enabled: Boolean) {
+        updateProfile { it.copy(youtubeEnabled = enabled) }
+    }
+
+    fun setHotspotEnabled(enabled: Boolean) {
+        updateProfile { it.copy(hotspotEnabled = enabled) }
+        if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+            connect()
+        }
+    }
+
+    fun setAiGuard(
+        openAi: Boolean,
+        gemini: Boolean,
+    ) {
+        updateProfile { it.copy(aiGuardOpenAi = openAi, aiGuardGemini = gemini) }
+    }
+
+    fun setChannel(
+        group: ServiceGroup,
+        channel: OutboundChannel,
+    ) {
+        val current = _profile.value
+        val allowed =
+            when (group) {
+                ServiceGroup.TELEGRAM -> setOf(OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.PRIMARY_AUTO)
+                ServiceGroup.CLAUDE -> setOf(OutboundChannel.WORKER, OutboundChannel.WARP)
+                ServiceGroup.AI_GENERAL -> setOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER)
+                ServiceGroup.YOUTUBE -> setOf(OutboundChannel.WARP, OutboundChannel.DIRECT)
+            }
+        if (channel !in allowed) {
+            _message.value = "Канал ${channel.title} недоступен для ${group.title}"
+            return
+        }
+        val updated =
+            when (group) {
+                ServiceGroup.TELEGRAM -> current.copy(telegramChannel = channel)
+                ServiceGroup.CLAUDE -> current.withClaudeChannel(channel)
+                ServiceGroup.AI_GENERAL -> current.copy(aiGeneralChannel = channel)
+                ServiceGroup.YOUTUBE -> current.copy(youtubeChannel = channel)
+            }
+        updateProfile("${group.title}: ${channel.title}") { updated }
+    }
+
+    fun switchClaudeRoute() {
+        val target = if (_profile.value.claudeChannel == OutboundChannel.WORKER) OutboundChannel.WARP else OutboundChannel.WORKER
+        updateProfile("Маршрут Claude переключён на ${target.title}") { it.withClaudeChannel(target) }
+    }
+
+    fun updateWorkerConfig(
+        hostInput: String,
+        uuidInput: String,
+        proxyIpInput: String,
+    ) {
+        val host =
+            hostInput
+                .trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .trimEnd('/')
+        val uuid = uuidInput.trim()
+        val proxyIp = proxyIpInput.trim()
+        val worker = WorkerConfig(server = host, uuid = uuid, domain = host, proxyIp = proxyIp)
+        val problems = worker.validate()
+        if (problems.isNotEmpty()) {
+            _message.value = "Worker: ${problems.first()}"
+            return
+        }
+        updateProfile("Настройки Cloudflare Worker сохранены") { it.copy(worker = worker) }
+    }
+
+    fun updateSmartDns(hostInput: String) {
+        val host =
+            hostInput
+                .trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .trimEnd('/')
+        if (host.isBlank()) {
+            _message.value = "Укажите DoH-хост Smart DNS"
+            return
+        }
+        updateProfile("Smart DNS: $host") { it.copy(smartDns = SmartDnsConfig(dohHost = host)) }
+    }
+
+    fun setExcludedPackage(
+        packageName: String,
+        excluded: Boolean,
+    ) {
+        updateProfile {
+            val updated = if (excluded) (it.excludedPackages + packageName).distinct() else it.excludedPackages - packageName
+            it.copy(excludedPackages = updated)
+        }
+    }
+
+    fun addCustomDomain(
+        domainInput: String,
+        route: DomainRoute,
+    ) {
+        val domain = domainInput.trim().lowercase().trimEnd('.')
+        if (!RoadShieldProfile.DOMAIN_REGEX.matches(domain)) {
+            _message.value = "Некорректный домен: $domainInput"
+            return
+        }
+        updateProfile("Домен $domain → ${if (route == DomainRoute.PROXY) "туннель" else "напрямую"}") {
+            val filtered = it.customDomains.filterNot { rule -> rule.domain == domain }
+            it.copy(customDomains = filtered + CustomDomainRule(domain, route))
+        }
+    }
+
+    fun removeCustomDomain(domain: String) {
+        updateProfile { it.copy(customDomains = it.customDomains.filterNot { rule -> rule.domain == domain }) }
+    }
+
+    // ---------------------------------------------------------------------
+    // WARP / Scanner / Quarantine
+    // ---------------------------------------------------------------------
+
+    fun registerWarp() {
+        scope.launch {
+            _busy.value = true
+            try {
+                registerWarpInternal(silent = false)
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private suspend fun registerWarpInternal(silent: Boolean) {
+        try {
+            val registration = withContext(Dispatchers.IO) { CloudflareWarpRegistrar().register() }
+            val preset = AmneziaPresetGenerator.generate()
+            val warpConfig = registration.toWarpConfig(preset = preset)
+            secretStore.put(SecretKeys.WARP_PUBLIC_KEY, registration.publicKeyBase64)
+            secretStore.put(SecretKeys.WARP_CLIENT_ID, registration.clientIdBase64)
+            updateProfile(if (silent) null else "WARP-аккаунт зарегистрирован: ${warpConfig.server}:${warpConfig.serverPort}") {
+                it.copy(warp = warpConfig)
+            }
+            persist()
+        } catch (err: Exception) {
+            val message = "Не удалось зарегистрировать WARP: ${err.message ?: err.javaClass.simpleName}"
+            if (!silent) _message.value = message
+            log(message)
+        }
+    }
+
+    fun regeneratePreset() {
+        val preset: AmneziaPreset = AmneziaPresetGenerator.generate()
+        updateProfile("Пресет AmneziaWG перегенерирован (jc=${preset.jc}, jmin=${preset.jmin}, jmax=${preset.jmax})") {
+            it.copy(warp = it.warp.copy(preset = preset))
+        }
+    }
+
+    fun scanEndpoints() {
+        scope.launch {
+            _busy.value = true
+            try {
+                val result =
+                    withContext(Dispatchers.IO) {
+                        EndpointScanner().scan(
+                            candidates = EndpointScanner.expandCandidates(),
+                            quarantined = quarantine.activeAddresses(System.currentTimeMillis()),
+                        )
+                    }
+                val best = result.endpoints.firstOrNull()
+                if (best != null) {
+                    updateProfile("Лучший эндпоинт: ${best.host}:${best.port} (${best.rttMs} мс)") {
+                        it.copy(warp = it.warp.copy(server = best.host, serverPort = best.port))
+                    }
+                } else {
+                    _message.value = "Живые эндпоинты WARP не найдены за ${result.durationMs} мс"
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun clearQuarantine() {
+        quarantine.clearAll()
+        _quarantineEntries.value = emptyList()
+        scope.launch { runCatching { settingsStore.saveQuarantineJson(quarantine.exportJson()) } }
+        _message.value = "Карантин очищен"
+    }
+
+    fun quarantineAddress(
+        address: String,
+        reason: QuarantineReason,
+    ) {
+        quarantine.quarantine(address, reason, System.currentTimeMillis())
+        _quarantineEntries.value = quarantine.active(System.currentTimeMillis())
+        scope.launch { runCatching { settingsStore.saveQuarantineJson(quarantine.exportJson()) } }
+    }
+
+    // ---------------------------------------------------------------------
+    // Backup, logs, SRS
+    // ---------------------------------------------------------------------
+
+    fun exportBackup(
+        uri: Uri,
+        password: String,
+    ) {
+        if (password.length < 8) {
+            _message.value = "Пароль бэкапа должен быть не короче 8 символов"
+            return
+        }
+        scope.launch {
+            runCatching {
+                val payload = json.encodeToString(RoadShieldProfile.serializer(), _profile.value)
+                val container =
+                    com.roadshield.core.storage.RshieldBackupService
+                        .export(payload, password.toCharArray())
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(container) }
+                        ?: error("Не удалось открыть файл для записи")
+                }
+            }.onSuccess {
+                _message.value = "Бэкап .rshield экспортирован"
+                log("backup: exported .rshield")
+            }.onFailure {
+                _message.value = "Ошибка экспорта: ${it.message}"
+            }
+        }
+    }
+
+    fun importBackup(
+        uri: Uri,
+        password: String,
+    ) {
+        if (password.isEmpty()) {
+            _message.value = "Введите пароль бэкапа"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            try {
+                runCatching {
+                    val bytes =
+                        withContext(Dispatchers.IO) {
+                            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                ?: error("Не удалось открыть файл")
+                        }
+                    val payload =
+                        com.roadshield.core.storage.RshieldBackupService
+                            .import(bytes, password.toCharArray())
+                    val imported = json.decodeFromString(RoadShieldProfile.serializer(), payload)
+                    _profile.value = imported
+                    persist()
+                }.onSuccess {
+                    _message.value = "Бэкап .rshield импортирован"
+                    log("backup: imported .rshield")
+                }.onFailure {
+                    _message.value = "Не удалось импортировать бэкап: ${it.message ?: "неверный пароль или повреждённый файл"}"
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun updateSrs() {
+        val manifest =
+            runCatching {
+                context.assets.open("srs-manifest.json").use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+        if (manifest == null) {
+            _message.value = "Манифест баз .srs отсутствует в сборке (см. docs/PROGRESS)"
+            return
+        }
+        _message.value = "Обновление .srs запускается только через активный туннель"
+    }
+
+    fun clearLogs() {
+        logBuffer.clear()
+        VpnRuntime.clearLogs()
+    }
+
+    fun clearAllLocalData() {
+        quarantine.clearAll()
+        networkProfiles.clearAll()
+        _quarantineEntries.value = emptyList()
+        _networkProfileRecords.value = emptyList()
+        scope.launch {
+            runCatching {
+                settingsStore.saveQuarantineJson(quarantine.exportJson())
+                settingsStore.saveNetworkProfilesJson(networkProfiles.exportJson())
+            }
+        }
+    }
+
+    fun copyHotspotInfo(): HotspotConfig = _profile.value.hotspot
+
+    fun windowsProxyCommand(): String = WindowsProxyCommand.build(_profile.value.hotspot, mode = "Pac")
+
+    fun pacUrl(): String {
+        val hotspot = _profile.value.hotspot
+        return "http://${hotspot.phoneIp}:${hotspot.pacPort}/proxy.pac"
+    }
+
+    fun healthScore(): Int = _health.value.count { it.status == HealthStatus.GREEN }
+}

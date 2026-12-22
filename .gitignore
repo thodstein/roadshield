@@ -1,0 +1,31 @@
+# Gradle / Android
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Node
+node_modules/
+worker/node_modules/
+npm-debug.log*
+
+# Desktop (Stage 2)
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/dist/
+
+# OS / logs
+.DS_Store
+Thumbs.db
+hs_err_pid*.log
+*.hprof
+*.log
+!worker/README.md

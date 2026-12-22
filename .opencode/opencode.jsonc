@@ -1,0 +1,26 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Проектная конфигурация RoadShield. Глобальный ~/.config/opencode/opencode.jsonc
+  // подключается раньше; агенты/команды/навыки/плагины из .opencode/ имеют приоритет.
+  "instructions": [
+    "docs/AGENTS-MEMORY.md",
+  ],
+  "permissions": [
+    { "action": "subagent", "resource": "*", "effect": "allow" },
+    { "action": "skill", "resource": "*", "effect": "allow" },
+  ],
+  "references": {
+    "roadshield-tz": {
+      "path": "../docs/requirements",
+      "description": "ТЗ RoadShield v1.2.1, стартовый промпт и гайд по Cloudflare Worker",
+    },
+    "roadshield-fixtures": {
+      "path": "../docs/reference",
+      "description": "Эталонные конфиг sing-box и PAC-скрипт RoadShield v1.2.1",
+    },
+  },
+  "experimental": {
+    "todo": true,
+    "subagent_depth": 2,
+  },
+}

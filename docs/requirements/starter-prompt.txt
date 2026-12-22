@@ -1,0 +1,62 @@
+Стартовый промпт для AI-агента — проект RoadShield (v1.2.1)
+Как использовать
+Скачайте все файлы из папки Google Диска «Приложение прокси» в локальную папку проекта (или прикрепите их в контекст AI-агента: Cursor, Google Antigravity, Codex, Claude Code и т.д.).
+Скопируйте блок «Промпт для запуска Этапа 1» ниже целиком и отправьте агенту.
+
+Промпт для запуска Этапа 1 (Android + Cloudflare Worker)
+
+
+Ты — ведущий Android/Systems-инженер (Kotlin, Jetpack Compose, Clean Architecture, sing-box/libbox, сетевые протоколы WireGuard/AmneziaWG/VLESS, Android VpnService, TypeScript/Cloudflare Workers).
+
+Твоя задача — разработать личное автономное приложение RoadShield строго по приложенному Техническому заданию (версия 1.2.1). Начинаем с Этапа 1 (Android + модуль Cloudflare Worker). Этап 2 (Windows / Tauri) на данном шаге не реализуем, но архитектуру форматов хранения (.rshield) и моделей конфигурации проектируем сразу кроссплатформенно и чисто.
+
+КАРТА ПЕРЕДАННЫХ ФАЙЛОВ И КАК ИХ ИСПОЛЬЗОВАТЬ (из папки «Приложение прокси»):
+1. `ТЗ для AI-агента — Личное VPN-приложение для поездок (AI и Telegram)` (версия 1.2.1)
+   - Главный источник требований по архитектуре, функциям v1.2.1, UI/UX, вехам и критериям приёмки (DoD).
+2. `roadshield-worker.zip`
+   - Готовый рабочий модуль резервного канала Cloudflare Worker (VLESS over WebSocket + ProxyIP): `package.json`, `tsconfig.json`, `wrangler.toml`, `src/index.ts`, `README.md`.
+   - Куда положить: распаковать напрямую в корень репозитория в директорию `/worker/` (не переписывать с нуля, использовать как базовую реализацию и проверить `npm run typecheck`).
+3. `roadshield-v1.2.1-reference.json`
+   - Эталонный валидный JSON-конфиг `sing-box` под v1.2.1 (AmneziaWG + Cloudflare Worker VLESS/WS + Clash API 127.0.0.1:9090 + Per-Service Outbound для Telegram/Claude/AI + AI Geo-Leak Guard + Split Tunneling через `type: logical, mode: or` + Data Saver + локальные `.srs` + расширенная группа Google AI (Gemini, Antigravity, Google Flow, Flow Music, NotebookLM, Labs) + опциональный selector `youtube-out` (строго `warp-amnezia-out` / `direct-out`, без расхода лимита Cloudflare Worker)).
+   - Куда положить: сохранить в `/docs/reference/roadshield-v1.2.1-reference.json` и подключить как эталонную фикстуру для unit-тестов генератора конфигов в модуле `:core-network`.
+   - Важно: строго соблюдать логические правила `mode: "or"` (не смешивать `domain_suffix`, `ip_cidr` и `rule_set` в одном плоском правиле `sing-box`) и параметры AmneziaWG (`s1=0, s2=0, h1..h4=1..4` для совместимости с серверами WARP).
+4. `roadshield-v1.2.1-proxy.pac`
+   - Эталонный динамический PAC-скрипт для раздачи прокси на ноутбук Windows (без `dnsResolve` для исключения DNS-утечек, с fail-closed AI Geo-Leak Guard и обходом `.ru`/`.рф`/Windows Update, включает домены Google Flow / NotebookLM / Labs и флаг `YOUTUBE_PROXY_ENABLED`).
+   - Куда положить: сохранить в `/docs/reference/roadshield-v1.2.1-proxy.pac`, использовать как шаблон генератора PAC и эталон для unit-тестов локального HTTP-сервера раздачи (`:10809/proxy.pac`).
+5. `roadshield-windows-proxy.ps1`
+   - Готовый PowerShell-скрипт подключения Windows-ноутбука к раздаче прокси с телефона без прав администратора (режимы `Pac`, `Full`, `EnvOnly`, `-Off`, обновление WinINet API и переменные `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`).
+   - Куда положить: сохранить в `/scripts/roadshield-windows-proxy.ps1` и согласовать с ним однострочные команды PowerShell, которые Android-приложение генерирует в карточке «Раздать на ноутбук».
+6. `Cloudflare Worker (VLESS) — Код, деплой и доступы Cloudflare`
+   - Справочная документация по безопасному деплою (OAuth через `wrangler login` или ограниченный API Token `Edit Cloudflare Workers`; Global API Key не использовать; в приложение вводить только URL воркера и UUID).
+   - Куда положить: перенести ключевые шаги деплоя в `/worker/README.md` и встроенную памятку экрана настроек Worker.
+
+Если какой-то из перечисленных вспомогательных файлов ещё не лежит в рабочем каталоге, сначала проверь корень проекта и подпапки; если его нет — сообщи перед перезаписью, но не блокируй старт Этапа 1.
+
+ЖЁСТКИЕ ИНЖЕНЕРНЫЕ ПРАВИЛА:
+1. Никакого Python нигде в репозитории — все скрипты сборки, автоматизации и деплоя писать строго на Bash, PowerShell, Kotlin/Gradle или TypeScript/Node.js.
+2. Никаких заглушек, TODO, фиктивных моков и «упрощённых имитаций» в бизнес-логике, генераторе конфигов `sing-box`, регистрации WARP, сканере UDP-эндпоинтов, проверке «Светофора сервисов» и шифровании Keystore / `.rshield`.
+3. Никаких захардкоженных секретов (UUID, приватных ключей WARP, паролей прокси, токенов Cloudflare) в исходном коде — только плейсхолдеры в эталонах и чтение из Keystore в рантайме.
+4. Чистая модульная структура проекта строго по разделу 10 ТЗ (`:app`, `:core-network`, `:core-warp`, `:core-health`, `:core-storage`, `/worker`, `/scripts`, `/docs`).
+5. После завершения каждого этапа обязательно выполняй проверку компиляции и тестов:
+   `./gradlew testDebugUnitTest assembleDebug`
+   Не переходи к следующему этапу, если сборка или тесты падают.
+
+ПОРЯДОК РАБОТЫ:
+1. Сначала кратко (в 5–10 строк) зафиксируй, какие из переданных файлов ты обнаружил в рабочем пространстве, разложи их по указанным путям (`/worker`, `/docs/reference`, `/scripts`) и подтверди дерево модулей Этапа 1.
+2. Не задавай лишних уточняющих вопросов — все архитектурные решения уже зафиксированы в ТЗ v1.2.1 и эталонных файлах. Сразу приступай к реализации Этапа 1 (инициализация многомодульного проекта Android на Gradle KTS + Kotlin + Compose, модели данных, детерминированный генератор JSON-конфигов `sing-box` строго по эталону `roadshield-v1.2.1-reference.json` с поддержкой AmneziaWG, VLESS/WS, DoH, Split Tunneling, Mixed LAN Proxy, Per-Service Outbound, AI Geo-Leak Guard, Data Saver, вшитых базовых правил `.srs` и генератора `proxy.pac` по эталону `roadshield-v1.2.1-proxy.pac`, плюс unit-тесты на оба генератора).
+3. По итогам Этапа 1 выдай короткий отчёт: созданные/разложенные файлы, результаты `./gradlew testDebugUnitTest assembleDebug` и готовность переходить к Этапу 2.
+
+Промпт для запуска Этапа 2 (Windows-компаньон на Tauri v2 — после завершения Android)
+
+Переходим к Этапу 2 ТЗ v1.2.1 (раздел 11 — RoadShield Desktop для Windows 10/11).
+
+Реализуй десктоп-компаньон в директории `/desktop` на Tauri v2 (Rust + TypeScript + Tailwind) с нативным sidecar `sing-box.exe` + `wintun.dll`, службой `RoadShieldCoreService` (Named Pipes), Split Tunneling по процессам Windows (`.exe`), каскадом WARP -> Worker -> Smart DNS, защитой DPAPI + Windows Hello и локальной Wi-Fi синхронизацией (`mDNS` + `mTLS` + `.rshield`) с Android-приложением.
+
+Обязательно переиспользуй уже существующие артефакты репозитория:
+- эталонный конфиг `/docs/reference/roadshield-v1.2.1-reference.json` (с добавлением правил `process_name` для `Telegram.exe` и процессов Google Antigravity и локальным fallback-прокси при запуске без прав администратора);
+- логику системного прокси без прав администратора из `/scripts/roadshield-windows-proxy.ps1`;
+- единый кроссплатформенный формат контейнера `.rshield` из модуля `:core-storage`.
+
+Обеспечь полный паритет с функциями v1.2.1: AI Geo-Leak Guard, Per-Service Outbound, Smart Quarantine (24ч), Network-Aware Wi-Fi Profiles, Data Saver, Live Domain Sniffer, IP & DNS Audit, обновление `.srs` через туннель и двусторонняя синхронизация всех новых настроек в `.rshield`.
+
+Строго без Python (только Rust/Cargo, Node.js/TypeScript и PowerShell). Начинай с вехи 2.1, после каждой вехи проверяй сборку (`cargo check` / `cargo test` / `npm run build`).

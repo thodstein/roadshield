@@ -1,0 +1,165 @@
+package com.roadshield.app.ui
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.roadshield.app.data.RoadShieldRepository
+import com.roadshield.app.util.AppEntry
+import com.roadshield.app.util.InstalledApps
+import com.roadshield.core.health.HealResult
+import com.roadshield.core.network.model.DomainRoute
+import com.roadshield.core.network.model.OutboundChannel
+import com.roadshield.core.network.model.RoutingMode
+import com.roadshield.core.network.model.ServiceGroup
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class RoadShieldViewModel(
+    private val repository: RoadShieldRepository,
+    private val appContext: Context,
+) : ViewModel() {
+    val profile = repository.profile
+    val connectionState = repository.connectionState
+    val activeChannel = repository.activeChannel
+    val lastError = repository.lastError
+    val logs = repository.logs
+    val health = repository.health
+    val claudeSafety = repository.claudeSafety
+    val audit = repository.audit
+    val snifferDomains = repository.snifferDomains
+    val quarantineEntries = repository.quarantineEntries
+    val networkProfileRecords = repository.networkProfileRecords
+    val message = repository.message
+    val busy = repository.busy
+    val network = repository.network
+    val lastSrsUpdate = repository.lastSrsUpdate
+
+    private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
+    val apps: StateFlow<List<AppEntry>> = _apps
+
+    private val _biometricLockEnabled = MutableStateFlow(false)
+    val biometricLockEnabled: StateFlow<Boolean> = _biometricLockEnabled
+
+    private val _settingsUnlocked = MutableStateFlow(true)
+    val settingsUnlocked: StateFlow<Boolean> = _settingsUnlocked
+
+    private val _lastHealResult = MutableStateFlow<HealResult?>(null)
+    val lastHealResult: StateFlow<HealResult?> = _lastHealResult
+
+    fun connect() = repository.connect()
+
+    fun disconnect() = repository.disconnect()
+
+    fun fixConnection() {
+        viewModelScope.launch {
+            _lastHealResult.value = repository.fixConnection()
+        }
+    }
+
+    fun refreshHealth() = repository.refreshHealth()
+
+    fun runAudit() = repository.runAudit()
+
+    fun refreshSniffer() = repository.refreshSniffer()
+
+    fun addDomainFromSniffer(host: String) = repository.addDomainFromSniffer(host)
+
+    fun setRoutingMode(mode: RoutingMode) = repository.setRoutingMode(mode)
+
+    fun setDataSaver(enabled: Boolean) = repository.setDataSaver(enabled)
+
+    fun setYoutubeEnabled(enabled: Boolean) = repository.setYoutubeEnabled(enabled)
+
+    fun setHotspotEnabled(enabled: Boolean) = repository.setHotspotEnabled(enabled)
+
+    fun setAiGuard(
+        openAi: Boolean,
+        gemini: Boolean,
+    ) = repository.setAiGuard(openAi, gemini)
+
+    fun setChannel(
+        group: ServiceGroup,
+        channel: OutboundChannel,
+    ) = repository.setChannel(group, channel)
+
+    fun switchClaudeRoute() = repository.switchClaudeRoute()
+
+    fun updateWorkerConfig(
+        host: String,
+        uuid: String,
+        proxyIp: String,
+    ) = repository.updateWorkerConfig(host, uuid, proxyIp)
+
+    fun updateSmartDns(host: String) = repository.updateSmartDns(host)
+
+    fun registerWarp() = repository.registerWarp()
+
+    fun regeneratePreset() = repository.regeneratePreset()
+
+    fun scanEndpoints() = repository.scanEndpoints()
+
+    fun clearQuarantine() = repository.clearQuarantine()
+
+    fun exportBackup(
+        uri: android.net.Uri,
+        password: String,
+    ) = repository.exportBackup(uri, password)
+
+    fun importBackup(
+        uri: android.net.Uri,
+        password: String,
+    ) = repository.importBackup(uri, password)
+
+    fun updateSrs() = repository.updateSrs()
+
+    fun clearLogs() = repository.clearLogs()
+
+    fun clearAllLocalData() = repository.clearAllLocalData()
+
+    fun testWorker() = repository.testWorker()
+
+    fun pacUrl(): String = repository.pacUrl()
+
+    fun windowsProxyCommand(): String = repository.windowsProxyCommand()
+
+    fun showMessage(text: String) = repository.showMessage(text)
+
+    fun clearMessage() = repository.clearMessage()
+
+    fun refreshApps() {
+        viewModelScope.launch {
+            val excluded = profile.value.excludedPackages.toSet()
+            _apps.value = withContext(Dispatchers.IO) { InstalledApps.load(appContext, excluded) }
+        }
+    }
+
+    fun setExcludedPackage(
+        packageName: String,
+        excluded: Boolean,
+    ) {
+        repository.setExcludedPackage(packageName, excluded)
+        _apps.value =
+            _apps.value.map { entry ->
+                if (entry.packageName == packageName) entry.copy(excluded = excluded) else entry
+            }
+    }
+
+    fun addCustomDomain(
+        domain: String,
+        route: DomainRoute,
+    ) = repository.addCustomDomain(domain, route)
+
+    fun removeCustomDomain(domain: String) = repository.removeCustomDomain(domain)
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        _biometricLockEnabled.value = enabled
+        _settingsUnlocked.value = !enabled
+    }
+
+    fun unlockSettings() {
+        _settingsUnlocked.value = true
+    }
+}

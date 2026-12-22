@@ -1,0 +1,414 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "path": "cache.db",
+      "store_fakeip": false
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "<LOCAL_CLASH_API_SECRET>"
+    }
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "dns-proxy",
+        "address": "https://1.1.1.1/dns-query",
+        "address_resolver": "dns-bootstrap",
+        "strategy": "prefer_ipv4",
+        "detour": "primary-auto-out"
+      },
+      {
+        "tag": "dns-direct",
+        "address": "https://77.88.8.8/dns-query",
+        "address_resolver": "dns-bootstrap",
+        "strategy": "prefer_ipv4",
+        "detour": "direct-out"
+      },
+      {
+        "tag": "dns-smart-ai",
+        "address": "https://<SMART_DNS_DOH_HOST>/dns-query",
+        "address_resolver": "dns-bootstrap",
+        "strategy": "prefer_ipv4",
+        "detour": "direct-out"
+      },
+      {
+        "tag": "dns-bootstrap",
+        "address": "77.88.8.8",
+        "detour": "direct-out"
+      },
+      {
+        "tag": "dns-block",
+        "address": "rcode://success"
+      }
+    ],
+    "rules": [
+      {
+        "outbound": "any",
+        "server": "dns-bootstrap"
+      },
+      {
+        "rule_set": [
+          "rs-ads-block"
+        ],
+        "server": "dns-block",
+        "disable_cache": true
+      },
+      {
+        "domain_suffix": [
+          ".ru",
+          ".xn--p1ai",
+          ".su",
+          ".by"
+        ],
+        "server": "dns-direct"
+      },
+      {
+        "domain_suffix": [
+          "anthropic.com",
+          "claude.ai",
+          "claude.com",
+          "servd-anthropic-website.b-cdn.net",
+          "openai.com",
+          "chatgpt.com",
+          "oaistatic.com",
+          "oaiusercontent.com",
+          "auth0.openai.com",
+          "ai.com",
+          "sora.com",
+          "gemini.google.com",
+          "generativelanguage.googleapis.com",
+          "aistudio.google.com",
+          "makersuite.google.com",
+          "alkalimakersuite-pa.clients6.google.com",
+          "antigravity.google",
+          "labs.google",
+          "deepmind.google",
+          "proactivebackend-pa.googleapis.com",
+          "geller-pa.googleapis.com",
+          "telegram.org",
+          "t.me",
+          "tdesktop.com",
+          "telegra.ph",
+          "telesco.pe",
+          "telegram.me",
+          "cdn-telegram.org"
+        ],
+        "server": "dns-proxy"
+      }
+    ],
+    "final": "dns-direct",
+    "strategy": "prefer_ipv4",
+    "independent_cache": true
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "RoadShield-TUN",
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "mtu": 1280,
+      "auto_route": true,
+      "strict_route": true,
+      "stack": "mixed"
+    },
+    {
+      "type": "mixed",
+      "tag": "mixed-lan-in",
+      "listen": "0.0.0.0",
+      "listen_port": 10808,
+      "users": [
+        {
+          "username": "<HOTSPOT_PROXY_USER>",
+          "password": "<HOTSPOT_PROXY_PASSWORD>"
+        }
+      ],
+      "set_system_proxy": false
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "urltest",
+      "tag": "primary-auto-out",
+      "outbounds": [
+        "warp-amnezia-out",
+        "cf-worker-vless-out"
+      ],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "3m",
+      "tolerance": 150,
+      "interrupt_exist_connections": false
+    },
+    {
+      "type": "selector",
+      "tag": "telegram-out",
+      "outbounds": [
+        "warp-amnezia-out",
+        "cf-worker-vless-out",
+        "primary-auto-out"
+      ],
+      "default": "warp-amnezia-out",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "selector",
+      "tag": "claude-out",
+      "outbounds": [
+        "cf-worker-vless-out",
+        "warp-amnezia-out",
+        "ai-leak-guard-block"
+      ],
+      "default": "cf-worker-vless-out",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "selector",
+      "tag": "ai-general-out",
+      "outbounds": [
+        "primary-auto-out",
+        "warp-amnezia-out",
+        "cf-worker-vless-out",
+        "ai-leak-guard-block"
+      ],
+      "default": "primary-auto-out",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "wireguard",
+      "tag": "warp-amnezia-out",
+      "server": "162.159.192.1",
+      "server_port": 2408,
+      "local_address": [
+        "172.16.0.2/32",
+        "<WARP_IPV6_ADDRESS>/128"
+      ],
+      "private_key": "<WARP_PRIVATE_KEY_X25519>",
+      "peer_public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+      "reserved": [
+        0,
+        0,
+        0
+      ],
+      "mtu": 1280,
+      "jc": 4,
+      "jmin": 40,
+      "jmax": 80,
+      "s1": 0,
+      "s2": 0,
+      "h1": 1,
+      "h2": 2,
+      "h3": 3,
+      "h4": 4
+    },
+    {
+      "type": "vless",
+      "tag": "cf-worker-vless-out",
+      "server": "<CLEAN_CLOUDFLARE_IP_OR_WORKER_HOST>",
+      "server_port": 443,
+      "uuid": "<WORKER_UUID>",
+      "tls": {
+        "enabled": true,
+        "server_name": "<WORKER_DOMAIN>",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/?ed=2048&proxyip=<CLEAN_PROXY_IP>:443",
+        "headers": {
+          "Host": "<WORKER_DOMAIN>"
+        },
+        "max_early_data": 2048,
+        "early_data_header_name": "Sec-WebSocket-Protocol"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct-out"
+    },
+    {
+      "type": "block",
+      "tag": "ai-leak-guard-block"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "final": "direct-out",
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct-out"
+      },
+      {
+        "rule_set": [
+          "rs-ads-block"
+        ],
+        "action": "reject"
+      },
+      {
+        "domain_suffix": [
+          ".ru",
+          ".xn--p1ai",
+          ".su",
+          ".by"
+        ],
+        "outbound": "direct-out"
+      },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          {
+            "domain_suffix": [
+              "anthropic.com",
+              "claude.ai",
+              "claude.com",
+              "servd-anthropic-website.b-cdn.net"
+            ]
+          },
+          {
+            "rule_set": [
+              "rs-anthropic"
+            ]
+          }
+        ],
+        "outbound": "claude-out"
+      },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          {
+            "domain_suffix": [
+              "telegram.org",
+              "t.me",
+              "tdesktop.com",
+              "telegra.ph",
+              "telesco.pe",
+              "telegram.me",
+              "cdn-telegram.org"
+            ]
+          },
+          {
+            "ip_cidr": [
+              "91.108.4.0/22",
+              "91.108.8.0/22",
+              "91.108.12.0/22",
+              "91.108.16.0/22",
+              "91.108.20.0/22",
+              "91.108.56.0/22",
+              "149.154.160.0/20",
+              "2001:b28:f23d::/48",
+              "2001:b28:f23f::/48",
+              "2001:67c:4e8::/48"
+            ]
+          },
+          {
+            "rule_set": [
+              "rs-telegram"
+            ]
+          }
+        ],
+        "outbound": "telegram-out"
+      },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          {
+            "domain_suffix": [
+              "openai.com",
+              "chatgpt.com",
+              "oaistatic.com",
+              "oaiusercontent.com",
+              "auth0.openai.com",
+              "ai.com",
+              "sora.com"
+            ]
+          },
+          {
+            "rule_set": [
+              "rs-openai"
+            ]
+          }
+        ],
+        "outbound": "ai-general-out"
+      },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          {
+            "domain_suffix": [
+              "gemini.google.com",
+              "generativelanguage.googleapis.com",
+              "aistudio.google.com",
+              "makersuite.google.com",
+              "alkalimakersuite-pa.clients6.google.com",
+              "antigravity.google",
+              "labs.google",
+              "deepmind.google",
+              "proactivebackend-pa.googleapis.com",
+              "geller-pa.googleapis.com"
+            ]
+          },
+          {
+            "rule_set": [
+              "rs-google-ai"
+            ]
+          }
+        ],
+        "outbound": "ai-general-out"
+      }
+    ],
+    "rule_set": [
+      {
+        "tag": "rs-telegram",
+        "type": "local",
+        "format": "binary",
+        "path": "./rules/rs-telegram.srs"
+      },
+      {
+        "tag": "rs-anthropic",
+        "type": "local",
+        "format": "binary",
+        "path": "./rules/rs-anthropic.srs"
+      },
+      {
+        "tag": "rs-openai",
+        "type": "local",
+        "format": "binary",
+        "path": "./rules/rs-openai.srs"
+      },
+      {
+        "tag": "rs-google-ai",
+        "type": "local",
+        "format": "binary",
+        "path": "./rules/rs-google-ai.srs"
+      },
+      {
+        "tag": "rs-ads-block",
+        "type": "local",
+        "format": "binary",
+        "path": "./rules/rs-ads-block.srs"
+      }
+    ]
+  }
+}

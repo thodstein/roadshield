@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RoadShield</string>
+    <string name="tile_label">RoadShield VPN</string>
+
+    <string name="tab_dashboard">Главная</string>
+    <string name="tab_routing">Маршрутизация</string>
+    <string name="tab_settings">Каналы и настройки</string>
+
+    <string name="connect">Подключить</string>
+    <string name="disconnect">Отключить</string>
+    <string name="connecting">Подключение…</string>
+    <string name="searching_route">Поиск маршрута…</string>
+    <string name="fix_connection">Починить связь</string>
+    <string name="refresh">Обновить</string>
+    <string name="copy">Копировать</string>
+    <string name="copied">Скопировано</string>
+    <string name="save">Сохранить</string>
+    <string name="cancel">Отмена</string>
+
+    <string name="mode_smart">Умный (Поездка)</string>
+    <string name="mode_full">Весь трафик</string>
+    <string name="data_saver">Роуминг / Экономия</string>
+    <string name="hotspot_share">Прокси для ноутбука</string>
+    <string name="captive_portal_banner">Войти в Wi-Fi</string>
+    <string name="ip_dns_audit">IP &amp; DNS Audit</string>
+    <string name="traffic_light">Светофор сервисов</string>
+    <string name="claude_route_switch">Сменить маршрут для Claude</string>
+
+    <string name="routing_apps">Приложения</string>
+    <string name="routing_domains">Домены</string>
+    <string name="routing_sniffer">Что не открылось?</string>
+    <string name="youtube_group">YouTube через WARP</string>
+    <string name="ai_guard_title">AI Geo-Leak Guard</string>
+    <string name="ai_guard_openai">Защищать OpenAI / ChatGPT</string>
+    <string name="ai_guard_gemini">Защищать Google AI / Gemini</string>
+    <string name="per_service_outbound">Каналы по сервисам</string>
+    <string name="update_srs">Обновить базы правил (.srs)</string>
+    <string name="add_domain">Добавить домен</string>
+    <string name="domain_hint">example.com</string>
+    <string name="add_to_tunnel">+ В туннель</string>
+
+    <string name="warp_section">WARP + AmneziaWG</string>
+    <string name="worker_section">Cloudflare Worker</string>
+    <string name="smart_dns_section">Smart DNS (DoH)</string>
+    <string name="security_section">Безопасность и бэкап</string>
+    <string name="register_warp">Перегенерировать аккаунт WARP</string>
+    <string name="regenerate_preset">Перегенерировать пресет</string>
+    <string name="scan_endpoints">Запустить сканер эндпоинтов</string>
+    <string name="check_worker">Проверить связь с Worker</string>
+    <string name="worker_host">Host / Domain</string>
+    <string name="worker_uuid">UUID</string>
+    <string name="worker_proxy_ip">ProxyIP</string>
+    <string name="smart_dns_host">DoH-хост</string>
+    <string name="biometric_lock">Защитить настройки биометрией</string>
+    <string name="unlock_settings">Разблокировать настройки</string>
+    <string name="export_backup">Экспорт .rshield</string>
+    <string name="import_backup">Импорт .rshield</string>
+    <string name="backup_password">Пароль бэкапа</string>
+    <string name="view_logs">Логи ядра</string>
+    <string name="network_profiles">Память сетей</string>
+    <string name="quarantine_title">Карантин IP (24 ч)</string>
+    <string name="clear_quarantine">Сбросить карантин</string>
+    <string name="notice_permission">Разрешите уведомления, чтобы видеть статус VPN в шторке</string>
+    <string name="vpn_permission_denied">Без разрешения VPN подключение невозможно</string>
+</resources>

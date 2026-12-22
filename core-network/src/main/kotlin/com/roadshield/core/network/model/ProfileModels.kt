@@ -1,0 +1,221 @@
+package com.roadshield.core.network.model
+
+import kotlinx.serialization.Serializable
+
+const val WARP_PEER_PUBLIC_KEY: String = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+const val WARP_DEFAULT_ENDPOINT_HOST: String = "162.159.192.1"
+const val WARP_DEFAULT_ENDPOINT_PORT: Int = 2408
+const val CLASH_API_CONTROLLER: String = "127.0.0.1:9090"
+const val MIXED_INBOUND_PORT: Int = 10808
+const val PAC_SERVER_PORT: Int = 10809
+
+enum class RoutingMode {
+    /** "Умный режим (Поездка)": only targeted domains/apps go through the tunnel. */
+    SMART,
+
+    /** "Весь трафик (Отель Wi-Fi)": all traffic goes through the tunnel except private/excluded. */
+    FULL_TUNNEL,
+}
+
+enum class ServiceGroup(
+    val selectorTag: String,
+    val title: String,
+) {
+    TELEGRAM("telegram-out", "Telegram"),
+    CLAUDE("claude-out", "Claude"),
+    AI_GENERAL("ai-general-out", "ChatGPT / Google AI"),
+    YOUTUBE("youtube-out", "YouTube"),
+}
+
+enum class OutboundChannel(
+    val outboundTag: String,
+    val title: String,
+) {
+    WARP("warp-amnezia-out", "WARP + AmneziaWG"),
+    WORKER("cf-worker-vless-out", "Cloudflare Worker"),
+    PRIMARY_AUTO("primary-auto-out", "Авто (WARP → Worker)"),
+    DIRECT("direct-out", "Напрямую"),
+    AI_GUARD_BLOCK("ai-leak-guard-block", "AI Guard (блок)"),
+}
+
+enum class DomainRoute {
+    PROXY,
+    DIRECT,
+}
+
+@Serializable
+data class AmneziaPreset(
+    val jc: Int = 4,
+    val jmin: Int = 40,
+    val jmax: Int = 80,
+    val s1: Int = 0,
+    val s2: Int = 0,
+    val h1: Int = 1,
+    val h2: Int = 2,
+    val h3: Int = 3,
+    val h4: Int = 4,
+) {
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (jc !in 3..6) problems += "jc must be in 3..6"
+        if (jmin !in 40..60) problems += "jmin must be in 40..60"
+        if (jmax !in 80..120) problems += "jmax must be in 80..120"
+        if (jmin >= jmax) problems += "jmin must be less than jmax"
+        if (s1 != 0) problems += "s1 must be 0 for WARP compatibility"
+        if (s2 != 0) problems += "s2 must be 0 for WARP compatibility"
+        if (h1 != 1 || h2 != 2 || h3 != 3 || h4 != 4) {
+            problems += "h1..h4 must be 1,2,3,4 for WARP compatibility"
+        }
+        return problems
+    }
+
+    fun requireValid(): AmneziaPreset {
+        val problems = validate()
+        require(problems.isEmpty()) { "Invalid AmneziaWG preset: ${problems.joinToString("; ")}" }
+        return this
+    }
+}
+
+@Serializable
+data class WarpConfig(
+    val privateKey: String,
+    val ipv6Address: String,
+    val peerPublicKey: String = WARP_PEER_PUBLIC_KEY,
+    val server: String = WARP_DEFAULT_ENDPOINT_HOST,
+    val serverPort: Int = WARP_DEFAULT_ENDPOINT_PORT,
+    val reserved: List<Int> = listOf(0, 0, 0),
+    val localIpv4: String = "172.16.0.2/32",
+    val preset: AmneziaPreset = AmneziaPreset(),
+) {
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (privateKey.isBlank()) problems += "WARP private key is empty"
+        if (ipv6Address.isBlank()) problems += "WARP IPv6 address is empty"
+        if (peerPublicKey.isBlank()) problems += "WARP peer public key is empty"
+        if (server.isBlank()) problems += "WARP server is empty"
+        if (serverPort !in 1..65535) problems += "WARP server port is invalid"
+        if (reserved.size != 3 || reserved.any { it !in 0..255 }) problems += "reserved must be 3 bytes"
+        problems += preset.validate()
+        return problems
+    }
+}
+
+@Serializable
+data class WorkerConfig(
+    val server: String = "",
+    val serverPort: Int = 443,
+    val uuid: String = "",
+    val domain: String = "",
+    val proxyIp: String = "",
+) {
+    val webSocketPath: String
+        get() = "/?ed=2048&proxyip=$proxyIp:443"
+
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (server.isBlank()) problems += "Worker server is empty"
+        if (serverPort != 443) problems += "Worker must use TCP/443"
+        if (uuid.isBlank()) problems += "Worker UUID is empty"
+        if (domain.isBlank()) problems += "Worker domain is empty"
+        if (proxyIp.isBlank()) problems += "Worker ProxyIP is empty"
+        return problems
+    }
+}
+
+@Serializable
+data class SmartDnsConfig(
+    val dohHost: String = "",
+) {
+    val dohUrl: String
+        get() = "https://$dohHost/dns-query"
+}
+
+@Serializable
+data class HotspotConfig(
+    val phoneIp: String = "192.168.43.1",
+    val proxyPort: Int = MIXED_INBOUND_PORT,
+    val pacPort: Int = PAC_SERVER_PORT,
+    val username: String = "rsuser",
+    val password: String = "",
+) {
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (!IPV4_REGEX.matches(phoneIp)) problems += "phoneIp must be an IPv4 address"
+        if (proxyPort !in 1..65535) problems += "proxyPort is invalid"
+        if (pacPort !in 1..65535) problems += "pacPort is invalid"
+        if (username.isBlank()) problems += "hotspot username is empty"
+        if (password.isBlank()) problems += "hotspot password is empty"
+        return problems
+    }
+
+    companion object {
+        private val IPV4_REGEX = Regex("^(25[0-5]|2[0-4]\\d|1?\\d?\\d)(\\.(25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}$")
+    }
+}
+
+@Serializable
+data class CustomDomainRule(
+    val domain: String,
+    val route: DomainRoute,
+)
+
+@Serializable
+data class RoadShieldProfile(
+    val warp: WarpConfig,
+    val worker: WorkerConfig,
+    val smartDns: SmartDnsConfig = SmartDnsConfig(),
+    val hotspot: HotspotConfig = HotspotConfig(),
+    val clashApiSecret: String,
+    val routingMode: RoutingMode = RoutingMode.SMART,
+    val youtubeEnabled: Boolean = true,
+    val dataSaverEnabled: Boolean = true,
+    val aiGuardOpenAi: Boolean = true,
+    val aiGuardGemini: Boolean = true,
+    val hotspotEnabled: Boolean = true,
+    val telegramChannel: OutboundChannel = OutboundChannel.WARP,
+    val claudeChannel: OutboundChannel = OutboundChannel.WORKER,
+    val aiGeneralChannel: OutboundChannel = OutboundChannel.PRIMARY_AUTO,
+    val youtubeChannel: OutboundChannel = OutboundChannel.WARP,
+    val customDomains: List<CustomDomainRule> = emptyList(),
+    /** Android packages excluded from the VPN (Per-App Split Tunneling, VpnService.addDisallowedApplication). */
+    val excludedPackages: List<String> = emptyList(),
+) {
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (clashApiSecret.isBlank()) problems += "Clash API secret is empty"
+        problems += warp.validate()
+        problems += worker.validate()
+        problems += hotspot.validate()
+        if (smartDns.dohHost.isBlank()) problems += "Smart DNS host is empty"
+        if (routingMode == RoutingMode.FULL_TUNNEL) {
+            // FULL_TUNNEL routes everything not private via primary-auto-out; no extra constraint.
+        }
+        if (telegramChannel !in listOf(OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.PRIMARY_AUTO)) {
+            problems += "telegram-out only supports WARP, Worker or primary-auto"
+        }
+        if (claudeChannel !in listOf(OutboundChannel.WORKER, OutboundChannel.WARP)) {
+            problems += "claude-out must use a proxy channel (Worker or WARP) or AI Guard block"
+        }
+        if (aiGeneralChannel !in listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER)) {
+            problems += "ai-general-out only supports primary-auto, WARP or Worker"
+        }
+        if (youtubeChannel != OutboundChannel.WARP && youtubeChannel != OutboundChannel.DIRECT) {
+            problems += "youtube-out must be WARP or DIRECT (never Cloudflare Worker)"
+        }
+        customDomains.forEach { rule ->
+            if (!DOMAIN_REGEX.matches(rule.domain)) problems += "invalid custom domain: ${rule.domain}"
+        }
+        return problems
+    }
+
+    fun withClaudeChannel(channel: OutboundChannel): RoadShieldProfile {
+        require(channel == OutboundChannel.WORKER || channel == OutboundChannel.WARP) {
+            "Claude route can only be switched between Worker and WARP proxy channels"
+        }
+        return copy(claudeChannel = channel)
+    }
+
+    companion object {
+        val DOMAIN_REGEX = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+    }
+}
