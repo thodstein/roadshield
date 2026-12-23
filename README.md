@@ -87,9 +87,36 @@ npm run deploy
 
 Подробнее — [`worker/README.md`](worker/README.md) и [`docs/requirements/cloudflare-worker-guide.txt`](docs/requirements/cloudflare-worker-guide.txt). В приложение вводятся только Host/Domain, UUID и ProxyIP; токены Cloudflare в приложении не хранятся.
 
-## Этап 2 (Windows, Tauri v2)
+## Этап 2 — RoadShield Desktop (Windows, Tauri v2)
 
-Планируется в `desktop/` (ТЗ §11): Tauri v2, sidecar `sing-box.exe` + `wintun.dll`, служба `RoadShieldCoreService` (Named Pipes), Split Tunneling по `process_name`, DPAPI + Windows Hello, mDNS `_roadshield-sync._tcp.local.` + mTLS/Ed25519 + `.rshield`. На текущей машине отсутствуют Rust/MSVC/Go — см. `PROGRESS.md` и `docs/AGENTS-MEMORY.md`.
+Реализовано в `desktop/` (Rust + Tauri v2, React + TypeScript + Tailwind, окно 420×680):
+
+- **Профиль и ядро:** поля WARP (private key, IPv6, endpoint, jc/jmin/jmax, reserved), Cloudflare Worker (host/domain, UUID, ProxyIP), Smart DNS, Clash secret, раздача прокси, режимы «Умный/Весь трафик», Data Saver, AI Geo-Leak Guard, YouTube-канал, пользовательские домены и `.exe`-процессы. Профиль сохраняется в `%APPDATA%\RoadShield\profile.dpapi` (DPAPI), конфиг `sing-box` генерируется детерминированно (`config.rs`) с `process_name` Split Tunneling (`Telegram.exe`, `Antigravity.exe`, выбранные `.exe`); sidecar запускается `sing-box.exe run -D <sidecar dir> -c config.json`.
+- **Диагностика:** «Светофор» 5 сервисов через локальный mixed-proxy `127.0.0.1:10808`, Claude Safety, IP & DNS Audit, Live Domain Sniffer (Clash API), многопоточный сканер WARP (топ-5, ≤300 мс, бюджет 4 с, Smart Quarantine 24 ч, Network-Aware Profiles), FailoverEngine (WARP → Worker → Smart DNS → ручной, ≤8 с), обновление `.srs` через туннель с SHA-256, генератор PAC и команда PowerShell.
+- **Синхронизация:** mDNS `_roadshield-sync._tcp.local.` (advertise + discover), TCP `:45873` с Ed25519-handshake, 6-значным PIN и шифрованием `.rshield` (PBKDF2 + AES-256-GCM, совместим с Android), двусторонний merge по timestamp.
+- **Безопасность:** DPAPI (`CryptProtectData`/`CryptUnprotectData`), Windows Hello (`UserConsentVerifier`), `.rshield`-бэкап.
+- **Системная интеграция:** системный трей с меню (подключить/отключить, починить связь, показать окно, выход), глобальная горячая клавиша `Ctrl+Alt+R`, автоперезапуск туннеля после выхода из сна, Named Pipe IPC `RoadShieldCoreService` (`\\.\pipe\RoadShieldCore`).
+
+### Сборка Desktop
+
+```powershell
+# 1. Sidecar sing-box (AmneziaWG-сборка) + wintun.dll + правила .srs (каталог в .gitignore)
+powershell -ExecutionPolicy Bypass -File .\scripts\fetch-desktop-binaries.ps1
+
+# 2. Frontend и приложение
+cd desktop
+npm install
+npm run build
+npm run tauri -- build --bundles nsis
+```
+
+Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow): артефакт `roadshield-desktop-installer` содержит `RoadShield_1.2.1_x64-setup.exe` и `roadshield-portable.zip`. Проверено: run `51315929908` — success (артефакт ~81 МБ).
+
+### Требования и ограничения Desktop
+
+- Полный TUN-режим требует прав администратора/установленной службы; без них доступен fallback через системный прокси Windows (`scripts/roadshield-windows-proxy.ps1`).
+- Транспорт синхронизации — TCP + Ed25519 + PIN-шифрование `.rshield` (без TLS 1.3/mTLS); обнаружение — mDNS.
+- `libbox.aar` (Android) требует сборки AmneziaWG-форка sing-box через gomobile/NDK; см. `PROGRESS.md`.
 
 ## Жёсткие правила
 

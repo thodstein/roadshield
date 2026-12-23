@@ -17,6 +17,9 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 
-# libbox adapter is loaded reflectively when libbox.aar is bundled.
--keep class io.nekohasekai.libbox.** { *; }
--keep interface io.nekohasekai.libbox.** { *; }
+# libbox (sing-box gomobile AAR, AmneziaWG build) — keep generated Java bindings.
+-keep class libbox.** { *; }
+-keep interface libbox.** { *; }
+-keep class go.** { *; }
+-dontwarn libbox.**
+-dontwarn go.**

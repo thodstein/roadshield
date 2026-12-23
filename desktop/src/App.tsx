@@ -111,6 +111,7 @@ export default function App() {
   const [backupBlob, setBackupBlob] = useState("");
   const [peerHost, setPeerHost] = useState("192.168.43.1");
   const [syncResult, setSyncResult] = useState("");
+  const [peers, setPeers] = useState<{ fullname: string; addresses: string[]; port: number; version: string | null }[]>([]);
 
   const refresh = useCallback(async () => {
     try {
@@ -229,6 +230,16 @@ export default function App() {
       const result = await invoke<unknown>("sync_as_client", { host: peerHost, localJson: backupPayload });
       setSyncResult(JSON.stringify(result, null, 2));
       setMessage("Синхронизация с ПК завершена");
+    });
+
+  const discoverPeers = () =>
+    run("Поиск устройств (mDNS)", async () => {
+      const found = await invoke<{ fullname: string; addresses: string[]; port: number; version: string | null }[]>(
+        "discover_sync_peers",
+        { timeoutMs: 5000 },
+      );
+      setPeers(found);
+      setMessage(found.length > 0 ? `Найдено устройств: ${found.length}` : "Устройства RoadShield в сети не найдены");
     });
 
   const setField = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
@@ -483,7 +494,10 @@ export default function App() {
               placeholder="IP телефона"
               className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
             />
-            <div className="mb-2 flex gap-2">
+            <div className="mb-2 flex flex-wrap gap-2">
+              <button type="button" onClick={() => void discoverPeers()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Найти устройства (mDNS)
+              </button>
               <button type="button" onClick={() => void syncAsServer()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
                 Ждать телефон (60 с)
               </button>
@@ -491,6 +505,20 @@ export default function App() {
                 Синхронизировать с ПК
               </button>
             </div>
+            {peers.length > 0 && (
+              <div className="mb-2 space-y-1">
+                {peers.map((peer) => (
+                  <button
+                    key={peer.fullname}
+                    type="button"
+                    onClick={() => setPeerHost(peer.addresses[0] ?? peerHost)}
+                    className="block w-full rounded border border-slate-700 px-2 py-1 text-left text-[10px]"
+                  >
+                    {peer.fullname} — {peer.addresses.join(", ")}:{peer.port} {peer.version ? `v${peer.version}` : ""}
+                  </button>
+                ))}
+              </div>
+            )}
             {syncResult && (
               <textarea readOnly value={syncResult} rows={5} className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
             )}

@@ -79,6 +79,10 @@ android {
             excludes += "/META-INF/DEPENDENCIES"
             excludes += "/META-INF/INDEX.LIST"
         }
+        jniLibs {
+            // Compress libgojni.so inside the APK to keep the arm64-v8a release under 40 MB.
+            useLegacyPackaging = true
+        }
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
@@ -90,6 +94,7 @@ android {
 
 dependencies {
     implementation(project(":core-network"))
+    implementation(files("libs/libbox.aar"))
     implementation(project(":core-warp"))
     implementation(project(":core-health"))
     implementation(project(":core-storage"))

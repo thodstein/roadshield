@@ -7,9 +7,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import com.roadshield.app.MainActivity
 import com.roadshield.app.R
@@ -17,9 +19,6 @@ import com.roadshield.app.data.RoadShieldRepository
 import com.roadshield.app.runtime.ConnectionState
 import com.roadshield.app.runtime.VpnRuntime
 import com.roadshield.core.health.PacServer
-import com.roadshield.core.network.libbox.LibboxSingBoxCore
-import com.roadshield.core.network.libbox.SingBoxCore
-import com.roadshield.core.network.libbox.SingBoxCoreUnavailableException
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.pac.PacGenerator
 import kotlinx.coroutines.CoroutineScope
@@ -30,19 +29,52 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import libbox.AutoRedirectHandler
+import libbox.AutoRedirectSession
+import libbox.BridgeOptions
+import libbox.BridgeSession
+import libbox.CommandServer
+import libbox.CommandServerHandler
+import libbox.ConnectionOwner
+import libbox.InterfaceUpdateListener
+import libbox.Libbox
+import libbox.LocalDNSTransport
+import libbox.NeighborUpdateListener
+import libbox.NetworkInterfaceIterator
+import libbox.PlatformInterface
+import libbox.PlatformUser
+import libbox.RoutePrefixIterator
+import libbox.SetupOptions
+import libbox.ShellSession
+import libbox.StringIterator
+import libbox.SystemProxyStatus
+import libbox.TunOptions
+import libbox.WIFIState
 import org.koin.android.ext.android.inject
 
 /**
- * RoadShield VPN service: owns the TUN interface, foreground notification, sing-box core
- * lifecycle and the local PAC server for Hotspot Proxy Share (ТЗ §2, §6).
+ * RoadShield VPN service backed by the real sing-box libbox core (AmneziaWG + VLESS/WS build):
+ * owns the TUN interface (created in [openTun] from libbox TunOptions), foreground notification,
+ * libbox CommandServer lifecycle, PAC server for Hotspot Proxy Share and traffic stats.
  */
-class RoadShieldVpnService : VpnService() {
+class RoadShieldVpnService :
+    VpnService(),
+    PlatformInterface {
     private val repository: RoadShieldRepository by inject()
-    private val core: SingBoxCore = LibboxSingBoxCore()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statsJob: Job? = null
+
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
     private var pacServer: PacServer? = null
+
+    @Volatile
+    private var commandServer: CommandServer? = null
+
+    @Volatile
+    private var excludedPackages: List<String> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
@@ -76,6 +108,7 @@ class RoadShieldVpnService : VpnService() {
             failAndStop("Некорректный профиль RoadShield")
             return
         }
+        excludedPackages = profile.excludedPackages
         val configFile = java.io.File(configPath)
         val configJson = runCatching { configFile.readText() }.getOrNull()
         // The generated config contains runtime secrets; keep it in memory only, never on disk.
@@ -84,48 +117,57 @@ class RoadShieldVpnService : VpnService() {
             failAndStop("Файл конфигурации sing-box не найден")
             return
         }
-
-        val builder =
-            Builder()
-                .setSession("RoadShield")
-                .setMtu(1280)
-                .addAddress("172.19.0.1", 30)
-                .addAddress("fdfe:dcba:9876::1", 126)
-                .addRoute("0.0.0.0", 0)
-                .addRoute("::", 0)
-                .addDnsServer("77.88.8.8")
-                .setBlocking(false)
-        profile.excludedPackages.forEach { pkg ->
-            runCatching { builder.addDisallowedApplication(pkg) }
-        }
-        val pfd = runCatching { builder.establish() }.getOrNull()
-        if (pfd == null) {
-            failAndStop("Не удалось создать TUN-интерфейс (нет разрешения VPN?)")
-            return
-        }
-        tunInterface = pfd
         try {
-            core.start(configJson, filesDir.absolutePath, platform = null)
-        } catch (err: SingBoxCoreUnavailableException) {
-            VpnRuntime.appendLog("vpn: ${err.message}")
-            runCatching { pfd.close() }
-            tunInterface = null
-            failAndStop(err.message ?: "Ядро sing-box недоступно")
-            return
-        } catch (err: Exception) {
-            VpnRuntime.appendLog("vpn: core start failed: ${err.javaClass.simpleName}")
-            runCatching { pfd.close() }
-            tunInterface = null
-            failAndStop("Ошибка запуска ядра sing-box")
+            startLibbox(configJson)
+        } catch (err: Throwable) {
+            VpnRuntime.appendLog("vpn: libbox start failed: ${err.javaClass.simpleName}: ${err.message}")
+            failAndStop("Ошибка запуска sing-box: ${err.message ?: err.javaClass.simpleName}")
             return
         }
-
         VpnRuntime.setActiveChannel("WARP + AmneziaWG → Cloudflare Worker")
         VpnRuntime.setState(ConnectionState.CONNECTED)
-        VpnRuntime.appendLog("vpn: sing-box started")
+        VpnRuntime.appendLog("vpn: libbox started")
         updateNotification("Подключено", "Активный канал: WARP + AmneziaWG")
         startPacServerIfNeeded(profile)
         startStatsLoop()
+    }
+
+    private fun startLibbox(configJson: String) {
+        val setup =
+            SetupOptions().apply {
+                basePath = filesDir.absolutePath
+                workingPath = filesDir.absolutePath
+                tempPath = cacheDir.absolutePath
+                fixAndroidStack = true
+                logMaxLines = 500
+                debug = false
+                appVersion = "1.2.1"
+                appMarketingVersion = "1.2.1"
+                crashReportSource = "roadshield"
+            }
+        Libbox.setup(setup)
+        val handler =
+            object : CommandServerHandler {
+                override fun connectSSHAgent(): Int = 0
+
+                override fun getSystemProxyStatus(): SystemProxyStatus? = null
+
+                override fun serviceReload() {}
+
+                override fun serviceStop() {}
+
+                override fun setSystemProxyEnabled(enabled: Boolean) {}
+
+                override fun triggerNativeCrash() {}
+
+                override fun writeDebugMessage(message: String) {
+                    VpnRuntime.appendLog("libbox: $message")
+                }
+            }
+        val server = Libbox.newCommandServer(handler, this)
+        server.start()
+        server.startOrReloadService(configJson, null)
+        commandServer = server
     }
 
     private fun startPacServerIfNeeded(profile: RoadShieldProfile) {
@@ -150,12 +192,20 @@ class RoadShieldVpnService : VpnService() {
 
     private fun startStatsLoop() {
         statsJob?.cancel()
+        val uid = Process.myUid()
+        var lastRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
+        var lastTx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
         statsJob =
             scope.launch {
                 while (true) {
-                    val stats = core.trafficStats()
-                    VpnRuntime.updateTraffic(stats.uploadBytes, stats.downloadBytes)
                     delay(2_000)
+                    val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
+                    val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
+                    if (rx >= lastRx && tx >= lastTx) {
+                        VpnRuntime.updateTraffic(tx - lastTx, rx - lastRx)
+                    }
+                    lastRx = rx
+                    lastTx = tx
                 }
             }
     }
@@ -170,7 +220,12 @@ class RoadShieldVpnService : VpnService() {
     private fun handleDisconnect() {
         statsJob?.cancel()
         statsJob = null
-        runCatching { core.stop() }
+        val server = commandServer
+        commandServer = null
+        if (server != null) {
+            runCatching { server.closeService() }
+            runCatching { server.close() }
+        }
         pacServer?.stop()
         pacServer = null
         runCatching { tunInterface?.close() }
@@ -196,7 +251,12 @@ class RoadShieldVpnService : VpnService() {
 
     override fun onDestroy() {
         statsJob?.cancel()
-        runCatching { core.stop() }
+        val server = commandServer
+        commandServer = null
+        if (server != null) {
+            runCatching { server.closeService() }
+            runCatching { server.close() }
+        }
         pacServer?.stop()
         pacServer = null
         runCatching { tunInterface?.close() }
@@ -207,6 +267,163 @@ class RoadShieldVpnService : VpnService() {
         scope.cancel()
         super.onDestroy()
     }
+
+    // --- libbox.PlatformInterface: TUN creation and optional platform hooks ---
+
+    override fun openTun(options: TunOptions): Int {
+        val builder =
+            Builder()
+                .setSession("RoadShield")
+                .setMtu(if (options.mtu > 0) options.mtu else 1280)
+                .setBlocking(false)
+        var hasV4 = false
+        var hasV6 = false
+        forEachRoute(options.inet4Address) { prefix ->
+            hasV4 = true
+            builder.addAddress(prefix.address(), prefix.prefix())
+        }
+        forEachRoute(options.inet6Address) { prefix ->
+            hasV6 = true
+            builder.addAddress(prefix.address(), prefix.prefix())
+        }
+        if (!hasV4) builder.addAddress("172.19.0.1", 30)
+        if (!hasV6) builder.addAddress("fdfe:dcba:9876::1", 126)
+        var hasV4Route = false
+        var hasV6Route = false
+        forEachRoute(options.inet4RouteAddress) { prefix ->
+            hasV4Route = true
+            builder.addRoute(prefix.address(), prefix.prefix())
+        }
+        forEachRoute(options.inet4RouteRange) { prefix ->
+            hasV4Route = true
+            builder.addRoute(prefix.address(), prefix.prefix())
+        }
+        forEachRoute(options.inet6RouteAddress) { prefix ->
+            hasV6Route = true
+            builder.addRoute(prefix.address(), prefix.prefix())
+        }
+        forEachRoute(options.inet6RouteRange) { prefix ->
+            hasV6Route = true
+            builder.addRoute(prefix.address(), prefix.prefix())
+        }
+        if (options.autoRoute && !hasV4Route) builder.addRoute("0.0.0.0", 0)
+        if (options.autoRoute && !hasV6Route) builder.addRoute("::", 0)
+        var dnsCount = 0
+        forEachString(options.dnsServerAddress) { dns ->
+            dnsCount++
+            runCatching { builder.addDnsServer(dns) }
+        }
+        if (dnsCount == 0) builder.addDnsServer("77.88.8.8")
+        val disallowed = LinkedHashSet<String>(excludedPackages)
+        forEachString(options.excludePackage) { disallowed += it }
+        disallowed.forEach { pkg -> runCatching { builder.addDisallowedApplication(pkg) } }
+        var allowedCount = 0
+        forEachString(options.includePackage) { pkg ->
+            if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) allowedCount++
+        }
+        if (allowedCount > 0) {
+            runCatching { builder.allowBypass() }
+        }
+        val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
+        runCatching { tunInterface?.close() }
+        tunInterface = pfd
+        return pfd.fd
+    }
+
+    private fun forEachRoute(
+        iterator: RoutePrefixIterator?,
+        action: (libbox.RoutePrefix) -> Unit,
+    ) {
+        if (iterator == null) return
+        while (iterator.hasNext()) {
+            action(iterator.next())
+        }
+    }
+
+    private fun forEachString(
+        iterator: StringIterator?,
+        action: (String) -> Unit,
+    ) {
+        if (iterator == null) return
+        while (iterator.hasNext()) {
+            iterator.next()?.let(action)
+        }
+    }
+
+    override fun autoDetectInterfaceControl(fd: Int) {
+        runCatching { protect(fd) }
+    }
+
+    override fun cancelNotification(
+        key: String?,
+        userId: Int,
+    ) {}
+
+    override fun checkPlatformShell() {}
+
+    override fun clearDNSCache() {}
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
+
+    override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
+
+    override fun createAutoRedirect(
+        token: ByteArray?,
+        handler: AutoRedirectHandler?,
+    ): AutoRedirectSession? = null
+
+    override fun createBridge(options: BridgeOptions?): BridgeSession? = null
+
+    override fun findConnectionOwner(
+        ipProtocol: Int,
+        sourceAddress: String?,
+        sourcePort: Int,
+        destinationAddress: String?,
+        destinationPort: Int,
+    ): ConnectionOwner? = null
+
+    override fun getInterfaces(): NetworkInterfaceIterator? = null
+
+    override fun includeAllNetworks(): Boolean = false
+
+    override fun localDNSTransport(): LocalDNSTransport? = null
+
+    override fun lookupSFTPServer(): String = ""
+
+    override fun lookupUser(name: String?): PlatformUser? = null
+
+    override fun openShellSession(
+        user: PlatformUser?,
+        command: String?,
+        args: StringIterator?,
+        env: String?,
+        rows: Int,
+        cols: Int,
+    ): ShellSession? = null
+
+    override fun readSystemSSHHostKey(): String = ""
+
+    override fun readWIFIState(): WIFIState? = null
+
+    override fun registerMyInterface(name: String?) {}
+
+    override fun sendNotification(notification: libbox.Notification?) {}
+
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
+
+    override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
+
+    override fun tailscaleHostname(): String = ""
+
+    override fun underNetworkExtension(): Boolean = false
+
+    override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
+
+    override fun usePlatformAutoRedirect(): Boolean = false
+
+    override fun usePlatformBridge(): Boolean = false
+
+    override fun usePlatformShell(): Boolean = false
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
