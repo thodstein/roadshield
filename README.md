@@ -14,7 +14,7 @@
 - **`core-health`**: «Светофор сервисов» (Telegram, Gemini, Antigravity, ChatGPT, Claude), Claude Safety Indicator + «Сменить маршрут для Claude», «Починить связь» (1 тап), IP & DNS Audit, Live Domain Sniffer (Clash API, 30 доменов, «+ В туннель»), обновление `.srs` с SHA-256 и откатом, PAC-сервер.
 - **`core-storage`**: Android Keystore AES-256-GCM, `.rshield` (PBKDF2-HMAC-SHA256 + AES-256-GCM, версия формата, AAD), двусторонний merge по timestamp, маскирование логов (кольцевой буфер ≤ 500 строк), генерация случайных паролей/секретов.
 - **UI (Compose M3, тёмная тема)**: Dashboard (кнопка подключения, канал, таймер, Светофор, режим Умный/Весь трафик, Data Saver, Hotspot Share с PAC URL и командой PowerShell, IP & DNS Audit, баннер Captive Portal), Маршрутизация (приложения/домены/сниффер, Per-Service Outbound, AI Guard), Каналы и настройки (WARP, Worker, Smart DNS, биометрия, `.rshield` экспорт/импорт, логи, память сетей, карантин).
-- **Системная интеграция**: `RoadShieldVpnService` (TUN `RoadShield-TUN`, foreground-уведомление с действиями «Починить»/«Отключить», Per-App Split Tunneling через `addDisallowedApplication`), Quick Settings Tile, `NetworkCallback` + `NET_CAPABILITY_CAPTIVE_PORTAL`, `POST_NOTIFICATIONS`, `BiometricPrompt`.
+- **Системная интеграция**: `RoadShieldVpnService` (реальный `libbox.aar` с AmneziaWG, TUN через `PlatformInterface.openTun`, foreground-уведомление с действиями «Починить»/«Отключить», Per-App Split Tunneling через `addDisallowedApplication`), Quick Settings Tile, `NetworkCallback` + `NET_CAPABILITY_CAPTIVE_PORTAL`, `POST_NOTIFICATIONS`, `BiometricPrompt`.
 - **Cloudflare Worker** (`worker/`): VLESS over WebSocket + TLS, early data 2048, ProxyIP fallback, DNS-over-HTTPS только для UDP:53, UUID только через `wrangler secret put UUID`.
 
 ## Структура репозитория
@@ -52,7 +52,17 @@ $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew.bat assembleRelease
 ```
 
-Артефакты: `app/build/outputs/apk/debug/app-debug.apk` (debug, подписан debug-ключом) и `app/build/outputs/apk/release/app-release.apk` (подписанный) либо `app-release-unsigned.apk` (R8 + shrinkResources, ~4 МБ), если release-keystore не задан.
+Артефакты: `app/build/outputs/apk/debug/app-debug.apk` (debug) и `app/build/outputs/apk/release/app-release.apk` (подписанный) либо `app-release-unsigned.apk` (R8 + shrinkResources + сжатый `libgojni.so`, ~17 МБ), если release-keystore не задан.
+
+### Нативное ядро Android (`libbox.aar`)
+
+В `app/libs/libbox.aar` лежит собранный `sing-box` v1.15.0-alpha.13 + AmneziaWG (`with_awg`, `wireguard-go-awg`, патчи `sing-box-ext-build`), ABI `arm64-v8a`, собранный `gomobile bind` (Go 1.27, Android NDK 30.0.16248370). `RoadShieldVpnService` реализует `libbox.PlatformInterface.openTun` (создаёт TUN по `TunOptions` и возвращает fd) и управляет ядром через `Libbox.setup` + `CommandServer.startOrReloadService`. Пересборка AAR (при наличии Go + NDK):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-libbox.ps1
+```
+
+Примечание: для сборки использован upstream тег `v1.15.0-alpha.13` (патчи `0001-amneziawg`/`0002-masque-outbound`/`0003-xhttp-client` применяются без конфликтов), теги сборки: `with_wireguard,with_utls,with_clash_api,with_awg`, линковка с `-checklinkname=0` и заменённым `pidfd_android.go` (Go 1.27 linkname).
 
 ### Подпись release APK
 
