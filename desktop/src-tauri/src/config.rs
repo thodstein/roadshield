@@ -92,6 +92,20 @@ pub struct ProfileInput {
     pub youtube_channel: String,
     pub process_proxy: Vec<String>,
     pub process_direct: Vec<String>,
+    #[serde(default)]
+    pub full_tunnel_mode: bool,
+    #[serde(default = "default_true")]
+    pub data_saver_enabled: bool,
+    #[serde(default = "default_true")]
+    pub ai_guard_openai: bool,
+    #[serde(default = "default_true")]
+    pub ai_guard_gemini: bool,
+    #[serde(default)]
+    pub custom_proxy_domains: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ProfileInput {
@@ -123,6 +137,11 @@ impl ProfileInput {
             youtube_channel: "warp-amnezia-out".into(),
             process_proxy: vec![],
             process_direct: vec![],
+            full_tunnel_mode: false,
+            data_saver_enabled: true,
+            ai_guard_openai: true,
+            ai_guard_gemini: true,
+            custom_proxy_domains: vec![],
         }
     }
 
@@ -130,6 +149,21 @@ impl ProfileInput {
         let mut problems = Vec::new();
         if self.youtube_channel != "warp-amnezia-out" && self.youtube_channel != "direct-out" {
             problems.push("youtube-out must be warp-amnezia-out or direct-out (never Cloudflare Worker)".into());
+        }
+        for domain in &self.custom_proxy_domains {
+            let ok = !domain.is_empty()
+                && domain.len() <= 253
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+                && !domain.starts_with('.')
+                && !domain.starts_with('-')
+                && !domain.ends_with('.')
+                && !domain.ends_with('-')
+                && !domain.contains("..");
+            if !ok {
+                problems.push(format!("invalid custom proxy domain: {domain}"));
+            }
         }
         if !(3..=6).contains(&self.jc) {
             problems.push("jc must be in 3..6".into());
@@ -189,7 +223,6 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({ "ip_is_private": true, "outbound": direct_tag }),
-        json!({ "rule_set": ["rs-ads-block"], "action": "reject" }),
         json!({ "domain_suffix": DIRECT_TLDS, "outbound": direct_tag }),
         logical_or(
             "claude-out",
@@ -216,6 +249,12 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
             vec![domain_part(YOUTUBE_DOMAINS), rule_set_part(&["rs-youtube"])],
         ),
     ];
+    if p.data_saver_enabled {
+        route_rules.insert(3, json!({ "rule_set": ["rs-ads-block"], "action": "reject" }));
+    }
+    if !p.custom_proxy_domains.is_empty() {
+        route_rules.push(json!({ "domain_suffix": p.custom_proxy_domains, "outbound": primary_tag }));
+    }
 
     // Windows process-based Split Tunneling (process_name matchers — single matcher family per rule).
     route_rules.push(json!({
@@ -240,6 +279,33 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
     dns_proxy_domains.extend_from_slice(TELEGRAM_DOMAINS);
     dns_proxy_domains.extend_from_slice(YOUTUBE_DOMAINS);
 
+    let mut dns_rules: Vec<Value> = vec![json!({ "outbound": "any", "server": "dns-bootstrap" })];
+    if p.data_saver_enabled {
+        dns_rules.push(json!({ "rule_set": ["rs-ads-block"], "server": "dns-block", "disable_cache": true }));
+    }
+    dns_rules.push(json!({ "domain_suffix": DIRECT_TLDS, "server": "dns-direct" }));
+    dns_rules.push(json!({ "domain_suffix": dns_proxy_domains, "server": "dns-proxy" }));
+
+    let mut ai_general_outbounds: Vec<Value> = vec![
+        json!(primary_tag),
+        json!(warp_tag),
+        json!(worker_tag),
+    ];
+    if p.ai_guard_openai || p.ai_guard_gemini {
+        ai_general_outbounds.push(json!(block_tag));
+    }
+    let mut route_rule_sets = vec![
+        local_rule_set("rs-telegram"),
+        local_rule_set("rs-anthropic"),
+        local_rule_set("rs-openai"),
+        local_rule_set("rs-google-ai"),
+        local_rule_set("rs-youtube"),
+    ];
+    if p.data_saver_enabled {
+        route_rule_sets.push(local_rule_set("rs-ads-block"));
+    }
+    let route_final = if p.full_tunnel_mode { primary_tag } else { direct_tag };
+
     let config = json!({
         "log": { "level": "info", "timestamp": true },
         "experimental": {
@@ -254,12 +320,7 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
                 { "tag": "dns-bootstrap", "address": "77.88.8.8", "detour": direct_tag },
                 { "tag": "dns-block", "address": "rcode://success" }
             ],
-            "rules": [
-                { "outbound": "any", "server": "dns-bootstrap" },
-                { "rule_set": ["rs-ads-block"], "server": "dns-block", "disable_cache": true },
-                { "domain_suffix": DIRECT_TLDS, "server": "dns-direct" },
-                { "domain_suffix": dns_proxy_domains, "server": "dns-proxy" }
-            ],
+            "rules": dns_rules,
             "final": "dns-direct",
             "strategy": "prefer_ipv4",
             "independent_cache": true
@@ -272,7 +333,7 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
             { "type": "urltest", "tag": primary_tag, "outbounds": [warp_tag, worker_tag], "url": "https://www.gstatic.com/generate_204", "interval": "3m", "tolerance": 150, "interrupt_exist_connections": false },
             { "type": "selector", "tag": "telegram-out", "outbounds": [warp_tag, worker_tag, primary_tag], "default": warp_tag, "interrupt_exist_connections": true },
             { "type": "selector", "tag": "claude-out", "outbounds": [worker_tag, warp_tag, block_tag], "default": worker_tag, "interrupt_exist_connections": true },
-            { "type": "selector", "tag": "ai-general-out", "outbounds": [primary_tag, warp_tag, worker_tag, block_tag], "default": primary_tag, "interrupt_exist_connections": true },
+            { "type": "selector", "tag": "ai-general-out", "outbounds": ai_general_outbounds, "default": primary_tag, "interrupt_exist_connections": true },
             { "type": "selector", "tag": "youtube-out", "outbounds": [warp_tag, direct_tag], "default": p.youtube_channel, "interrupt_exist_connections": true },
             {
                 "type": "wireguard", "tag": warp_tag, "server": p.warp_server, "server_port": p.warp_port,
@@ -297,16 +358,9 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         ],
         "route": {
             "auto_detect_interface": true,
-            "final": direct_tag,
+            "final": route_final,
             "rules": route_rules,
-            "rule_set": [
-                local_rule_set("rs-telegram"),
-                local_rule_set("rs-anthropic"),
-                local_rule_set("rs-openai"),
-                local_rule_set("rs-google-ai"),
-                local_rule_set("rs-youtube"),
-                local_rule_set("rs-ads-block")
-            ]
+            "rule_set": route_rule_sets
         }
     });
     serde_json::to_string_pretty(&config).map_err(|e| e.to_string())
@@ -338,7 +392,47 @@ mod tests {
             youtube_channel: "warp-amnezia-out".into(),
             process_proxy: vec!["antigravity-cli.exe".into()],
             process_direct: vec!["bank-client.exe".into()],
+            full_tunnel_mode: false,
+            data_saver_enabled: true,
+            ai_guard_openai: true,
+            ai_guard_gemini: true,
+            custom_proxy_domains: vec![],
         }
+    }
+
+    #[test]
+    fn generator_applies_mode_guard_and_data_saver_toggles() {
+        let mut p = test_profile();
+        p.full_tunnel_mode = true;
+        p.ai_guard_openai = false;
+        p.ai_guard_gemini = false;
+        p.data_saver_enabled = false;
+        p.custom_proxy_domains = vec!["api.example.org".into()];
+        let cfg = parse(&p);
+        assert_eq!(cfg["route"]["final"], "primary-auto-out");
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let ai = outbounds
+            .iter()
+            .find(|o| o["tag"] == "ai-general-out")
+            .unwrap();
+        assert!(!ai["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ai-leak-guard-block"));
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(!dns_rules.iter().any(|r| r["server"] == "dns-block"));
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(!route_rules.iter().any(|r| r["action"] == "reject"));
+        assert!(route_rules.iter().any(|r| {
+            r["domain_suffix"]
+                .as_array()
+                .map(|a| a.iter().any(|v| v == "api.example.org"))
+                .unwrap_or(false)
+                && r["outbound"] == "primary-auto-out"
+        }));
+        let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
+        assert!(!rule_sets.iter().any(|r| r["tag"] == "rs-ads-block"));
     }
 
     fn parse(p: &ProfileInput) -> Value {

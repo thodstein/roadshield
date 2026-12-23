@@ -60,16 +60,28 @@ if ($Force -or -not (Test-Path $singBoxExe)) {
 
 $wintunDll = Join-Path $dest "wintun.dll"
 if ($Force -or -not (Test-Path $wintunDll)) {
-    $zipPath = Join-Path $env:TEMP "roadshield-wintun.zip"
-    $extractDir = Join-Path $env:TEMP "roadshield-wintun-extract"
-    Download-File -Uri $wintunUrl -OutFile $zipPath
-    if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-    $found = Get-ChildItem -Path $extractDir -Recurse -Filter "wintun.dll" | Where-Object { $_.FullName -match "\\amd64\\" } | Select-Object -First 1
-    if (-not $found) { throw "wintun.dll (amd64) не найден в архиве" }
-    Copy-Item $found.FullName $wintunDll -Force
-    Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+    $installed = $false
+    try {
+        $zipPath = Join-Path $env:TEMP "roadshield-wintun.zip"
+        $extractDir = Join-Path $env:TEMP "roadshield-wintun-extract"
+        Download-File -Uri $wintunUrl -OutFile $zipPath
+        if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        $found = Get-ChildItem -Path $extractDir -Recurse -Filter "wintun.dll" | Where-Object { $_.FullName -match "\\amd64\\" } | Select-Object -First 1
+        if (-not $found) { throw "wintun.dll (amd64) не найден в архиве" }
+        Copy-Item $found.FullName $wintunDll -Force
+        Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+        $installed = $true
+    } catch {
+        Write-Warning "wintun.net недоступен ($($_.Exception.Message)), использую GitHub-зеркало wintun 0.14.1 amd64"
+    }
+    if (-not $installed) {
+        $mirrorUrl = "https://raw.githubusercontent.com/galaxnet-cc/wintun-reinstall/HEAD/wintun/bin/amd64/wintun.dll"
+        Download-File -Uri $mirrorUrl -OutFile $wintunDll
+        $size = (Get-Item $wintunDll).Length
+        if ($size -ne 427552) { throw "Неожиданный размер wintun.dll: $size (ожидалось 427552)" }
+    }
     Write-Host "[ok] wintun.dll установлен" -ForegroundColor Green
 } else {
     Write-Host "[skip] wintun.dll уже существует"

@@ -27,6 +27,32 @@ type ScanResult = {
 };
 type Preset = { jc: number; jmin: number; jmax: number; s1: number; s2: number; h1: number; h2: number; h3: number; h4: number };
 type SrsResult = { updated_tags: string[]; failed_tags: string[]; last_updated_epoch_ms: number };
+type ProfileForm = {
+  clash_secret: string;
+  warp_private_key: string;
+  warp_ipv6: string;
+  warp_server: string;
+  warp_port: number;
+  reserved: [number, number, number];
+  jc: number;
+  jmin: number;
+  jmax: number;
+  worker_server: string;
+  worker_uuid: string;
+  worker_domain: string;
+  proxy_ip: string;
+  smart_dns_host: string;
+  hotspot_user: string;
+  hotspot_password: string;
+  youtube_channel: string;
+  process_proxy: string;
+  process_direct: string;
+  full_tunnel_mode: boolean;
+  data_saver_enabled: boolean;
+  ai_guard_openai: boolean;
+  ai_guard_gemini: boolean;
+  custom_proxy_domains: string;
+};
 
 const initialStatus: TunnelStatus = {
   running: false,
@@ -38,7 +64,34 @@ const initialStatus: TunnelStatus = {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<"home" | "diag" | "sync">("home");
+  const [tab, setTab] = useState<"home" | "diag" | "sync" | "profile">("home");
+  const [profile, setProfile] = useState<ProfileForm>({
+    clash_secret: "",
+    warp_private_key: "",
+    warp_ipv6: "2606:4700:110:8a36:df92:102a:9602:fa18",
+    warp_server: "162.159.192.1",
+    warp_port: 2408,
+    reserved: [0, 0, 0],
+    jc: 4,
+    jmin: 40,
+    jmax: 80,
+    worker_server: "",
+    worker_uuid: "",
+    worker_domain: "",
+    proxy_ip: "",
+    smart_dns_host: "dns.google",
+    hotspot_user: "rsuser",
+    hotspot_password: "",
+    youtube_channel: "warp-amnezia-out",
+    process_proxy: "antigravity.exe",
+    process_direct: "",
+    full_tunnel_mode: false,
+    data_saver_enabled: true,
+    ai_guard_openai: true,
+    ai_guard_gemini: true,
+    custom_proxy_domains: "",
+  });
+  const [profileSaved, setProfileSaved] = useState(false);
   const [status, setStatus] = useState<TunnelStatus>(initialStatus);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -62,6 +115,7 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       setStatus(await invoke<TunnelStatus>("get_status"));
+      setProfileSaved(await invoke<boolean>("profile_configured"));
     } catch (err) {
       setMessage(`Нет связи с ядром Tauri: ${String(err)}`);
     }
@@ -177,6 +231,39 @@ export default function App() {
       setMessage("Синхронизация с ПК завершена");
     });
 
+  const setField = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
+    setProfile((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const payloadToSend = () => ({
+    ...profile,
+    process_proxy: profile.process_proxy.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
+    process_direct: profile.process_direct.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
+    custom_proxy_domains: profile.custom_proxy_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+  });
+
+  const saveProfile = () =>
+    run("Сохранение профиля", async () => {
+      const result = await invoke<string>("save_profile", { profileJson: JSON.stringify(payloadToSend()) });
+      setProfileSaved(true);
+      setMessage(result);
+    });
+
+  const loadProfile = () =>
+    run("Загрузка профиля", async () => {
+      const raw = await invoke<string>("load_profile");
+      const parsed = JSON.parse(raw) as Partial<ProfileForm>;
+      setProfile((prev) => ({
+        ...prev,
+        ...parsed,
+        reserved: parsed.reserved ?? prev.reserved,
+        process_proxy: parsed.process_proxy ?? prev.process_proxy,
+        process_direct: parsed.process_direct ?? prev.process_direct,
+        custom_proxy_domains: parsed.custom_proxy_domains ?? prev.custom_proxy_domains,
+      }));
+      setMessage("Профиль загружен (DPAPI)");
+    });
+
   return (
     <div className="flex h-full w-full flex-col gap-2 p-3">
       <header className="flex items-center justify-between">
@@ -185,7 +272,7 @@ export default function App() {
           <p className="text-[11px] text-slate-400">Windows companion • v1.2.1</p>
         </div>
         <div className="flex gap-1">
-          {(["home", "diag", "sync"] as const).map((key) => (
+          {(["home", "diag", "sync", "profile"] as const).map((key) => (
             <button
               key={key}
               type="button"
@@ -194,7 +281,7 @@ export default function App() {
                 tab === key ? "bg-rs-accent text-slate-950" : "bg-slate-800 text-slate-300"
               }`}
             >
-              {key === "home" ? "Главная" : key === "diag" ? "Диагностика" : "Синхр."}
+              {key === "home" ? "Главная" : key === "diag" ? "Диагностика" : key === "sync" ? "Синхр." : "Профиль"}
             </button>
           ))}
         </div>
@@ -411,6 +498,75 @@ export default function App() {
               Служба mDNS <code>_roadshield-sync._tcp.local.</code>, сопряжение Ed25519 + 6-значный PIN, транспорт TCP :45873 с
               шифрованием .rshield (PBKDF2 + AES-256-GCM).
             </p>
+          </section>
+        </div>
+      )}
+
+      {tab === "profile" && (
+        <div className="flex flex-1 flex-col gap-2 overflow-y-auto text-[11px]">
+          <div className="flex gap-2">
+            <button type="button" onClick={() => void saveProfile()} disabled={busy} className="flex-1 rounded bg-rs-accent px-2 py-1 font-semibold text-slate-950 disabled:opacity-60">
+              Сохранить профиль (DPAPI)
+            </button>
+            <button type="button" onClick={() => void loadProfile()} disabled={busy} className="flex-1 rounded border border-slate-600 px-2 py-1">
+              Загрузить
+            </button>
+          </div>
+          <p className={profileSaved ? "text-rs-green" : "text-amber-300"}>
+            {profileSaved ? "Профиль сохранён — можно подключаться" : "Профиль не сохранён (нужны реальные ключи WARP/Worker)"}
+          </p>
+          <section className="rounded-xl bg-rs-surface p-2">
+            <h2 className="mb-1 text-xs font-semibold">WARP + AmneziaWG</h2>
+            <input value={profile.warp_private_key} onChange={(e) => setField("warp_private_key", e.target.value)} placeholder="WARP private key (X25519 base64)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
+            <input value={profile.warp_ipv6} onChange={(e) => setField("warp_ipv6", e.target.value)} placeholder="WARP IPv6" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
+            <div className="mb-1 flex gap-1">
+              <input value={profile.warp_server} onChange={(e) => setField("warp_server", e.target.value)} placeholder="Endpoint host" className="flex-1 rounded bg-slate-800 px-2 py-1 text-[10px]" />
+              <input type="number" value={profile.warp_port} onChange={(e) => setField("warp_port", Number(e.target.value))} placeholder="Port" className="w-20 rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            </div>
+            <div className="flex gap-1">
+              <input type="number" value={profile.jc} onChange={(e) => setField("jc", Number(e.target.value))} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" title="jc" />
+              <input type="number" value={profile.jmin} onChange={(e) => setField("jmin", Number(e.target.value))} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" title="jmin" />
+              <input type="number" value={profile.jmax} onChange={(e) => setField("jmax", Number(e.target.value))} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" title="jmax" />
+            </div>
+            <div className="mt-1 flex gap-1">
+              {([0, 1, 2] as const).map((idx) => (
+                <input key={idx} type="number" min={0} max={255} value={profile.reserved[idx]} onChange={(e) => {
+                  const next: [number, number, number] = [...profile.reserved] as [number, number, number];
+                  next[idx] = Number(e.target.value);
+                  setField("reserved", next);
+                }} placeholder={`reserved[${idx}]`} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" />
+              ))}
+            </div>
+          </section>
+          <section className="rounded-xl bg-rs-surface p-2">
+            <h2 className="mb-1 text-xs font-semibold">Cloudflare Worker</h2>
+            <input value={profile.worker_server} onChange={(e) => setField("worker_server", e.target.value)} placeholder="Host / Domain" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.worker_domain} onChange={(e) => setField("worker_domain", e.target.value)} placeholder="Worker domain (SNI/Host)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.worker_uuid} onChange={(e) => setField("worker_uuid", e.target.value)} placeholder="Worker UUID" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
+            <input value={profile.proxy_ip} onChange={(e) => setField("proxy_ip", e.target.value)} placeholder="ProxyIP host:port" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+          </section>
+          <section className="rounded-xl bg-rs-surface p-2">
+            <h2 className="mb-1 text-xs font-semibold">Smart DNS и раздача</h2>
+            <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="Smart DNS DoH host" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.clash_secret} onChange={(e) => setField("clash_secret", e.target.value)} placeholder="Clash API secret" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
+            <div className="mb-1 flex gap-1">
+              <input value={profile.hotspot_user} onChange={(e) => setField("hotspot_user", e.target.value)} placeholder="Hotspot user" className="w-1/2 rounded bg-slate-800 px-2 py-1 text-[10px]" />
+              <input value={profile.hotspot_password} onChange={(e) => setField("hotspot_password", e.target.value)} placeholder="Hotspot password" className="w-1/2 rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            </div>
+            <input value={profile.custom_proxy_domains} onChange={(e) => setField("custom_proxy_domains", e.target.value)} placeholder="Доп. домены в туннель (через запятую)" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+          </section>
+          <section className="rounded-xl bg-rs-surface p-2">
+            <h2 className="mb-1 text-xs font-semibold">Маршрутизация и процессы</h2>
+            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.full_tunnel_mode} onChange={(e) => setField("full_tunnel_mode", e.target.checked)} /> Весь трафик (Full tunnel)</label>
+            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.data_saver_enabled} onChange={(e) => setField("data_saver_enabled", e.target.checked)} /> Data Saver (блокировка рекламы)</label>
+            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.ai_guard_openai} onChange={(e) => setField("ai_guard_openai", e.target.checked)} /> AI Guard: OpenAI/ChatGPT</label>
+            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.ai_guard_gemini} onChange={(e) => setField("ai_guard_gemini", e.target.checked)} /> AI Guard: Google AI/Gemini</label>
+            <select value={profile.youtube_channel} onChange={(e) => setField("youtube_channel", e.target.value)} className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]">
+              <option value="warp-amnezia-out">YouTube → WARP + AmneziaWG</option>
+              <option value="direct-out">YouTube → напрямую</option>
+            </select>
+            <input value={profile.process_proxy} onChange={(e) => setField("process_proxy", e.target.value)} placeholder="Процессы в туннель (exe через запятую)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.process_direct} onChange={(e) => setField("process_direct", e.target.value)} placeholder="Процессы напрямую (exe через запятую)" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
           </section>
         </div>
       )}

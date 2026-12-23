@@ -18,7 +18,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::State;
+use tauri::{Manager, State};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[derive(Default)]
 pub struct SidecarState {
@@ -54,11 +55,117 @@ fn find_sidecar() -> Option<PathBuf> {
     None
 }
 
+fn app_data_dir() -> PathBuf {
+    std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("RoadShield")
+}
+
+fn profile_file() -> PathBuf {
+    app_data_dir().join("profile.dpapi")
+}
+
+fn generated_config_file() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
 fn config_path() -> Option<PathBuf> {
-    std::env::var("ROADSHIELD_CONFIG_PATH")
+    if let Some(env_path) = std::env::var("ROADSHIELD_CONFIG_PATH")
         .ok()
         .map(PathBuf::from)
         .filter(|path| path.is_file())
+    {
+        return Some(env_path);
+    }
+    let generated = generated_config_file();
+    if generated.is_file() {
+        return Some(generated);
+    }
+    None
+}
+
+fn validate_real_profile(profile: &ProfileInput) -> Result<(), String> {
+    let problems = profile.validate();
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let secrets = [
+        ("warp_private_key", profile.warp_private_key.as_str()),
+        ("warp_ipv6", profile.warp_ipv6.as_str()),
+        ("warp_server", profile.warp_server.as_str()),
+        ("worker_server", profile.worker_server.as_str()),
+        ("worker_uuid", profile.worker_uuid.as_str()),
+        ("worker_domain", profile.worker_domain.as_str()),
+        ("proxy_ip", profile.proxy_ip.as_str()),
+        ("smart_dns_host", profile.smart_dns_host.as_str()),
+        ("clash_secret", profile.clash_secret.as_str()),
+        ("hotspot_user", profile.hotspot_user.as_str()),
+        ("hotspot_password", profile.hotspot_password.as_str()),
+    ];
+    for (name, value) in secrets {
+        if value.trim().is_empty() {
+            return Err(format!("поле {name} не заполнено"));
+        }
+        if value.contains('<') || value.contains('>') {
+            return Err(format!("поле {name} содержит плейсхолдер; укажите реальное значение"));
+        }
+        if value.chars().any(|c| c.is_whitespace()) && name != "warp_private_key" && name != "worker_uuid" {
+            return Err(format!("поле {name} не должно содержать пробелы"));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_profile(profile_json: String) -> Result<String, String> {
+    use base64::Engine;
+    let profile: ProfileInput =
+        serde_json::from_str(&profile_json).map_err(|e| format!("Некорректный профиль: {e}"))?;
+    validate_real_profile(&profile)?;
+    let raw = serde_json::to_string(&profile).map_err(|e| e.to_string())?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+    let protected = platform::protect_secret_base64(&encoded)?;
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(profile_file(), protected).map_err(|e| e.to_string())?;
+    Ok("Профиль сохранён (DPAPI)".into())
+}
+
+#[tauri::command]
+fn load_profile() -> Result<String, String> {
+    use base64::Engine;
+    let protected = std::fs::read_to_string(profile_file()).map_err(|_| "Профиль не сохранён".to_string())?;
+    let encoded = platform::unprotect_secret_base64(protected.trim())?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(raw).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn profile_configured() -> bool {
+    profile_file().is_file()
+}
+
+fn ensure_config_from_profile() -> Result<PathBuf, String> {
+    if let Some(env_path) = std::env::var("ROADSHIELD_CONFIG_PATH")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return Ok(env_path);
+    }
+    let raw = load_profile()?;
+    let profile: ProfileInput =
+        serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
+    validate_real_profile(&profile)?;
+    let config_text = config::generate_config(&profile)?;
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = generated_config_file();
+    std::fs::write(&path, config_text).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -115,26 +222,30 @@ fn stop_locked(guard: &mut Option<Child>, state: &SidecarState) -> Result<(), St
     Ok(())
 }
 
-#[tauri::command]
-fn toggle_tunnel(state: State<'_, SidecarState>) -> Result<String, String> {
+fn do_toggle(state: &SidecarState) -> Result<String, String> {
     let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
     if let Some(child) = guard.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-            stop_locked(&mut guard, &state)?;
+            stop_locked(&mut guard, state)?;
             return Ok("Туннель остановлен".into());
         }
         *guard = None;
     }
     let sidecar = find_sidecar().ok_or_else(|| {
-        "sing-box.exe sidecar не найден: добавьте desktop/src-tauri/binaries/sing-box.exe (Windows amd64, AmneziaWG-сборка)".to_string()
+        "sing-box.exe sidecar не найден: запустите scripts/fetch-desktop-binaries.ps1 (Windows amd64, AmneziaWG-сборка)".to_string()
     })?;
-    let cfg = config_path().ok_or_else(|| {
-        "Не найден конфиг sing-box: задайте ROADSHIELD_CONFIG_PATH (профиль/настройки подключаются в вехе 2.2)".to_string()
-    })?;
-    let workdir = sidecar
+    let cfg = ensure_config_from_profile()?;
+    let base_dir = sidecar
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| cfg.parent().map(|p| p.to_path_buf()).unwrap_or_default());
+    let workdir = if base_dir.join("rules").is_dir() {
+        base_dir
+    } else if cfg.parent().map(|p| p.join("rules").is_dir()).unwrap_or(false) {
+        cfg.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    } else {
+        base_dir
+    };
     let child = Command::new(&sidecar)
         .arg("run")
         .arg("-D")
@@ -156,14 +267,23 @@ fn toggle_tunnel(state: State<'_, SidecarState>) -> Result<String, String> {
     Ok("Туннель запущен: sing-box.exe".into())
 }
 
-#[tauri::command]
-fn fix_connection(state: State<'_, SidecarState>) -> Result<String, String> {
+fn do_fix(state: &SidecarState) -> Result<String, String> {
     {
         let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
-        stop_locked(&mut guard, &state)?;
+        stop_locked(&mut guard, state)?;
     }
-    let message = toggle_tunnel(state)?;
+    let message = do_toggle(state)?;
     Ok(format!("Соединение перезапущено: {message}"))
+}
+
+#[tauri::command]
+fn toggle_tunnel(state: State<'_, SidecarState>) -> Result<String, String> {
+    do_toggle(state.inner())
+}
+
+#[tauri::command]
+fn fix_connection(state: State<'_, SidecarState>) -> Result<String, String> {
+    do_fix(state.inner())
 }
 
 #[tauri::command]
@@ -402,16 +522,100 @@ async fn sync_as_server(
     .map_err(|e| format!("sync server failed: {e}"))?
 }
 
+fn spawn_resume_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last = Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = Instant::now();
+            // A large gap between ticks means the machine was suspended (sleep/hibernate);
+            // on resume restart the tunnel automatically (PBT_APMRESUMEAUTOMATIC behavior).
+            if now.duration_since(last) > std::time::Duration::from_secs(30) {
+                let state = app.state::<SidecarState>();
+                let was_running = match state.child.lock() {
+                    Ok(mut guard) => match guard.as_mut() {
+                        Some(child) => matches!(child.try_wait(), Ok(None)),
+                        None => false,
+                    },
+                    Err(_) => false,
+                };
+                if was_running {
+                    let _ = do_fix(state.inner());
+                }
+            }
+            last = now;
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        let state = app.state::<SidecarState>();
+                        let _ = do_toggle(state.inner());
+                    }
+                })
+                .build(),
+        )
         .manage(SidecarState::default())
-        .setup(|_app| {
+        .setup(|app| {
             #[cfg(windows)]
             {
                 let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
                 tauri::async_runtime::spawn(async move { pipe.run().await });
             }
+            let toggle_item = tauri::menu::MenuItem::with_id(
+                app,
+                "toggle",
+                "Подключить / Отключить",
+                true,
+                None::<&str>,
+            )?;
+            let fix_item = tauri::menu::MenuItem::with_id(
+                app,
+                "fix",
+                "Починить связь",
+                true,
+                None::<&str>,
+            )?;
+            let show_item =
+                tauri::menu::MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)?;
+            let quit_item =
+                tauri::menu::MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+            let menu = tauri::menu::Menu::with_items(
+                app,
+                &[&toggle_item, &fix_item, &show_item, &quit_item],
+            )?;
+            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+            tauri::tray::TrayIconBuilder::new()
+                .icon(icon)
+                .tooltip("RoadShield")
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "toggle" => {
+                        let state = app.state::<SidecarState>();
+                        let _ = do_toggle(state.inner());
+                    }
+                    "fix" => {
+                        let state = app.state::<SidecarState>();
+                        let _ = do_fix(state.inner());
+                    }
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+            let _ = app.global_shortcut().register("Control+Alt+R");
+            spawn_resume_watcher(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -436,7 +640,10 @@ pub fn run() {
             open_rshield_backup,
             merge_sync_payloads,
             sync_as_client,
-            sync_as_server
+            sync_as_server,
+            save_profile,
+            load_profile,
+            profile_configured
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");
