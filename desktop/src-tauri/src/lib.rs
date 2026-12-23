@@ -131,8 +131,14 @@ fn toggle_tunnel(state: State<'_, SidecarState>) -> Result<String, String> {
     let cfg = config_path().ok_or_else(|| {
         "Не найден конфиг sing-box: задайте ROADSHIELD_CONFIG_PATH (профиль/настройки подключаются в вехе 2.2)".to_string()
     })?;
+    let workdir = sidecar
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| cfg.parent().map(|p| p.to_path_buf()).unwrap_or_default());
     let child = Command::new(&sidecar)
         .arg("run")
+        .arg("-D")
+        .arg(&workdir)
         .arg("-c")
         .arg(&cfg)
         .stdin(Stdio::null())
@@ -339,6 +345,63 @@ fn merge_sync_payloads(local_json: String, remote_json: String) -> Result<String
     serde_json::to_string(&sync::merge_records(local, remote)).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn sync_as_client(
+    host: String,
+    port: Option<u16>,
+    local_json: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let identity = sync::PairingIdentity::generate();
+        let records: Vec<sync::SyncRecord> =
+            serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
+        let mut stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
+            .map_err(|e| format!("connect failed: {e}"))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
+        let (merged, pin) = sync::perform_sync_client(&mut stream, &identity, records)?;
+        Ok(serde_json::json!({ "pin": pin, "records": merged }))
+    })
+    .await
+    .map_err(|e| format!("sync client failed: {e}"))?
+}
+
+#[tauri::command]
+async fn sync_as_server(
+    port: Option<u16>,
+    local_json: String,
+    timeout_secs: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let identity = sync::PairingIdentity::generate();
+        let records: Vec<sync::SyncRecord> =
+            serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
+        let listener = std::net::TcpListener::bind(("0.0.0.0", port.unwrap_or(sync::SYNC_PORT)))
+            .map_err(|e| format!("bind failed: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.unwrap_or(60));
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("sync timeout: no peer connected".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) => return Err(format!("accept failed: {err}")),
+            }
+        };
+        stream.set_nonblocking(false).ok();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
+        let (merged, pin) = sync::perform_sync_server(&mut stream, &identity, records)?;
+        Ok(serde_json::json!({ "pin": pin, "records": merged }))
+    })
+    .await
+    .map_err(|e| format!("sync server failed: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -371,7 +434,9 @@ pub fn run() {
             verify_windows_hello,
             create_rshield_backup,
             open_rshield_backup,
-            merge_sync_payloads
+            merge_sync_payloads,
+            sync_as_client,
+            sync_as_server
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");

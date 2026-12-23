@@ -6,6 +6,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 
 pub const RSHIELD_MAGIC: &[u8; 8] = b"RSHIELD1";
 pub const RSHIELD_VERSION: u8 = 1;
@@ -173,9 +174,110 @@ pub fn pairing_pin(local_public: &[u8; 32], remote_public: &[u8; 32], nonce: &[u
     format!("{value:06}")
 }
 
+pub const SYNC_PORT: u16 = 45873;
+pub const SYNC_ITERATIONS: u32 = 100_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncHandshake {
+    pub nonce: Vec<u8>,
+    pub public_key: [u8; 32],
+    pub signature: Vec<u8>,
+}
+
+fn write_frame(stream: &mut dyn std::io::Write, payload: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(payload.len()).map_err(|_| "frame too large".to_string())?;
+    stream.write_all(&len.to_be_bytes()).map_err(|e| e.to_string())?;
+    stream.write_all(payload).map_err(|e| e.to_string())
+}
+
+fn read_frame(stream: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > 4 * 1024 * 1024 {
+        return Err("frame too large".into());
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+    Ok(payload)
+}
+
+/// Local Wi-Fi sync client: Ed25519 pairing handshake, PIN-derived .rshield payload exchange,
+/// two-way merge by timestamp. Returns merged records and the 6-digit pairing PIN.
+pub fn perform_sync_client(
+    stream: &mut std::net::TcpStream,
+    identity: &PairingIdentity,
+    local_records: Vec<SyncRecord>,
+) -> Result<(Vec<SyncRecord>, String), String> {
+    use std::io::Read;
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let client_hs = SyncHandshake {
+        nonce: nonce.to_vec(),
+        public_key: identity.public_key(),
+        signature: identity.sign(&nonce),
+    };
+    write_frame(stream, &serde_json::to_vec(&client_hs).map_err(|e| e.to_string())?)?;
+
+    let remote_raw = read_frame(stream)?;
+    let remote: SyncHandshake = serde_json::from_slice(&remote_raw).map_err(|e| e.to_string())?;
+    if remote.nonce.len() != 16 || !verify_signature(&remote.public_key, &remote.nonce, &remote.signature) {
+        return Err("pairing handshake verification failed".into());
+    }
+    let client_public = identity.public_key();
+    let pin = pairing_pin(&client_public, &remote.public_key, &nonce);
+    let payload = serde_json::to_vec(&local_records).map_err(|e| e.to_string())?;
+    let container = encrypt_rshield(&payload, &pin, SYNC_ITERATIONS)
+        .map_err(|e| format!("encrypt failed: {e:?}"))?;
+    write_frame(stream, &container)?;
+
+    let response = read_frame(stream)?;
+    let merged_bytes = decrypt_rshield(&response, &pin).map_err(|e| format!("decrypt failed: {e:?}"))?;
+    let remote_merged: Vec<SyncRecord> =
+        serde_json::from_slice(&merged_bytes).map_err(|e| e.to_string())?;
+    let merged = merge_records(local_records, remote_merged);
+    // Drain any trailing data the peer might have sent before closing (keeps TcpStream semantics clean).
+    let _ = stream.take(0);
+    Ok((merged, pin))
+}
+
+/// Local Wi-Fi sync server: accepts one client, verifies its Ed25519 handshake, merges records
+/// and returns the merged set encrypted with the PIN-derived key.
+pub fn perform_sync_server(
+    stream: &mut std::net::TcpStream,
+    identity: &PairingIdentity,
+    local_records: Vec<SyncRecord>,
+) -> Result<(Vec<SyncRecord>, String), String> {
+    let client_raw = read_frame(stream)?;
+    let client: SyncHandshake = serde_json::from_slice(&client_raw).map_err(|e| e.to_string())?;
+    if client.nonce.len() != 16 || !verify_signature(&client.public_key, &client.nonce, &client.signature) {
+        return Err("pairing handshake verification failed".into());
+    }
+    let nonce = client.nonce.clone();
+    let server_hs = SyncHandshake {
+        nonce: nonce.clone(),
+        public_key: identity.public_key(),
+        signature: identity.sign(&nonce),
+    };
+    write_frame(stream, &serde_json::to_vec(&server_hs).map_err(|e| e.to_string())?)?;
+
+    let server_public = identity.public_key();
+    let pin = pairing_pin(&client.public_key, &server_public, &nonce);
+    let container = read_frame(stream)?;
+    let payload = decrypt_rshield(&container, &pin).map_err(|e| format!("decrypt failed: {e:?}"))?;
+    let remote_records: Vec<SyncRecord> = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
+    let merged = merge_records(local_records, remote_records);
+    let merged_bytes = serde_json::to_vec(&merged).map_err(|e| e.to_string())?;
+    let response = encrypt_rshield(&merged_bytes, &pin, SYNC_ITERATIONS)
+        .map_err(|e| format!("encrypt failed: {e:?}"))?;
+    write_frame(stream, &response)?;
+    Ok((merged, pin))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn rshield_roundtrip_and_tamper_detection() {
@@ -238,6 +340,44 @@ mod tests {
         assert_eq!(by_key["warp"].value, serde_json::json!("new"));
         assert_eq!(by_key["domains"].value, serde_json::json!("local"));
         assert_eq!(by_key["worker"].value, serde_json::json!("remote-worker"));
+    }
+
+    #[test]
+    fn tcp_sync_exchange_merges_records_and_verifies_pairing() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server_identity = PairingIdentity::generate();
+        let server_local = vec![
+            SyncRecord { key: "warp".into(), value: serde_json::json!("server-warp"), updated_at: 150 },
+            SyncRecord { key: "domains".into(), value: serde_json::json!("server-domains"), updated_at: 100 },
+        ];
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            perform_sync_server(&mut stream, &server_identity, server_local)
+        });
+        let client_identity = PairingIdentity::generate();
+        let client_local = vec![
+            SyncRecord { key: "warp".into(), value: serde_json::json!("client-old"), updated_at: 100 },
+            SyncRecord { key: "domains".into(), value: serde_json::json!("client-domains"), updated_at: 200 },
+            SyncRecord { key: "worker".into(), value: serde_json::json!("client-worker"), updated_at: 120 },
+        ];
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (client_merged, client_pin) =
+            perform_sync_client(&mut stream, &client_identity, client_local.clone()).expect("client sync");
+        let (server_merged, server_pin) = server.join().expect("server thread").expect("server sync");
+        assert_eq!(client_pin, server_pin);
+        assert_eq!(client_pin.len(), 6);
+        assert_eq!(client_merged.len(), 3);
+        assert_eq!(server_merged.len(), 3);
+        let by_key: std::collections::HashMap<&str, &SyncRecord> =
+            client_merged.iter().map(|r| (r.key.as_str(), r)).collect();
+        assert_eq!(by_key["warp"].value, serde_json::json!("server-warp"));
+        assert_eq!(by_key["domains"].value, serde_json::json!("client-domains"));
+        assert_eq!(by_key["worker"].value, serde_json::json!("client-worker"));
+        // Server merged result contains BOTH sides' winning values as well.
+        let server_by_key: std::collections::HashMap<&str, &SyncRecord> =
+            server_merged.iter().map(|r| (r.key.as_str(), r)).collect();
+        assert_eq!(server_by_key["domains"].value, serde_json::json!("client-domains"));
     }
 
     #[test]

@@ -56,6 +56,8 @@ export default function App() {
     JSON.stringify([{ key: "domains", value: ["claude.ai"], updated_at: Date.now() }], null, 2),
   );
   const [backupBlob, setBackupBlob] = useState("");
+  const [peerHost, setPeerHost] = useState("192.168.43.1");
+  const [syncResult, setSyncResult] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -159,6 +161,20 @@ export default function App() {
     run("Открытие .rshield", async () => {
       setBackupPayload(await invoke<string>("open_rshield_backup", { containerB64: backupBlob, password: backupPassword }));
       setMessage("Контейнер .rshield расшифрован");
+    });
+
+  const syncAsServer = () =>
+    run("Синхронизация (ожидание)", async () => {
+      const result = await invoke<unknown>("sync_as_server", { localJson: backupPayload, timeoutSecs: 60 });
+      setSyncResult(JSON.stringify(result, null, 2));
+      setMessage("Синхронизация с телефоном завершена");
+    });
+
+  const syncAsClient = () =>
+    run("Синхронизация с ПК", async () => {
+      const result = await invoke<unknown>("sync_as_client", { host: peerHost, localJson: backupPayload });
+      setSyncResult(JSON.stringify(result, null, 2));
+      setMessage("Синхронизация с ПК завершена");
     });
 
   return (
@@ -372,9 +388,30 @@ export default function App() {
               className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]"
             />
           </section>
-          <p className="text-[10px] text-slate-500">
-            Локальная синхронизация: служба mDNS <code>_roadshield-sync._tcp.local.</code>, сопряжение Ed25519 + 6-значный PIN.
-          </p>
+          <section className="rounded-xl bg-rs-surface p-3">
+            <h2 className="mb-2 text-sm font-semibold">Локальная синхронизация</h2>
+            <input
+              value={peerHost}
+              onChange={(e) => setPeerHost(e.target.value)}
+              placeholder="IP телефона"
+              className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
+            />
+            <div className="mb-2 flex gap-2">
+              <button type="button" onClick={() => void syncAsServer()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Ждать телефон (60 с)
+              </button>
+              <button type="button" onClick={() => void syncAsClient()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Синхронизировать с ПК
+              </button>
+            </div>
+            {syncResult && (
+              <textarea readOnly value={syncResult} rows={5} className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
+            )}
+            <p className="text-[10px] text-slate-500">
+              Служба mDNS <code>_roadshield-sync._tcp.local.</code>, сопряжение Ed25519 + 6-значный PIN, транспорт TCP :45873 с
+              шифрованием .rshield (PBKDF2 + AES-256-GCM).
+            </p>
+          </section>
         </div>
       )}
     </div>
