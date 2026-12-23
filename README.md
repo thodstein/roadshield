@@ -126,7 +126,7 @@ cd ..
 npm run tauri -- build --bundles nsis
 ```
 
-Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow): артефакт `roadshield-desktop-installer` содержит `RoadShield_1.2.1_x64-setup.exe` (~22.6 МБ), `roadshield-portable.zip` (~32.7 МБ с `roadshield-core-service.exe`, `install-core-service.ps1`, `roadshield-windows-proxy.ps1`, `sing-box.exe`, `wintun.dll`, 6 `.srs`). Проверено: run `51407405960` — success; portable-приложение запущено на Windows, PAC-сервер `127.0.0.1:10809/proxy.pac` ответил 200 и процесс завершился чисто.
+Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow): артефакт `roadshield-desktop-installer` содержит `RoadShield_1.2.1_x64-setup.exe` (~22.6 МБ), `roadshield-portable.zip` (~32.7 МБ с `roadshield-core-service.exe`, `install-core-service.ps1`, `roadshield-windows-proxy.ps1`, `sing-box.exe`, `wintun.dll`, 6 `.srs`). Проверено: финальный run `51422405166` — success; portable-приложение запущено на Windows, WebView UI загрузился под CSP, PAC-сервер `127.0.0.1:10809/proxy.pac` ответил 200 и процесс завершился чисто.
 
 ### Требования и ограничения Desktop
 
