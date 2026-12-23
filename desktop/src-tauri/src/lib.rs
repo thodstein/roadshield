@@ -4,9 +4,11 @@ pub mod failover;
 pub mod health;
 pub mod mdns;
 pub mod pac;
+pub mod pac_server;
 pub mod platform;
 pub mod service;
 pub mod sync;
+pub mod tls;
 pub mod warp;
 
 use config::ProfileInput;
@@ -148,6 +150,109 @@ fn load_profile() -> Result<String, String> {
 #[tauri::command]
 fn profile_configured() -> bool {
     profile_file().is_file()
+}
+
+fn pac_body() -> String {
+    let config = load_profile()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|profile| PacConfig {
+            phone_ip: "127.0.0.1".into(),
+            proxy_port: 10808,
+            full_tunnel_mode: profile.full_tunnel_mode,
+            ai_geo_leak_guard: true,
+            youtube_proxy_enabled: profile.youtube_channel != "direct-out",
+            custom_proxy_domains: profile.custom_proxy_domains,
+        })
+        .unwrap_or_else(|| PacConfig {
+            phone_ip: "127.0.0.1".into(),
+            ..PacConfig::default()
+        });
+    pac::generate_pac(&config).unwrap_or_else(|_| "function FindProxyForURL(url, host) { return \"DIRECT\"; }".into())
+}
+
+fn find_proxy_script() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("ROADSHIELD_WINDOWS_PROXY_SCRIPT") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidates = [
+        exe_dir.join("roadshield-windows-proxy.ps1"),
+        exe_dir.join("scripts/roadshield-windows-proxy.ps1"),
+        exe_dir.join("../../scripts/roadshield-windows-proxy.ps1"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/roadshield-windows-proxy.ps1"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn load_hotspot_credentials() -> (String, String) {
+    let profile = load_profile()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok());
+    match profile {
+        Some(p) => (p.hotspot_user, p.hotspot_password),
+        None => ("rsuser".into(), String::new()),
+    }
+}
+
+#[tauri::command]
+fn set_system_proxy(mode: Option<String>) -> Result<String, String> {
+    let script = find_proxy_script().ok_or_else(|| {
+        "roadshield-windows-proxy.ps1 не найден рядом с приложением или в scripts/".to_string()
+    })?;
+    let mode = mode.unwrap_or_else(|| "Pac".into());
+    if !matches!(mode.as_str(), "Pac" | "Full" | "EnvOnly") {
+        return Err(format!("Неизвестный режим прокси: {mode}"));
+    }
+    let (user, pass) = load_hotspot_credentials();
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .args([
+            "-PhoneIp",
+            "127.0.0.1",
+            "-ProxyPort",
+            "10808",
+            "-PacPort",
+            "10809",
+            "-User",
+            &user,
+            "-Pass",
+            &pass,
+            "-Mode",
+            &mode,
+        ])
+        .output()
+        .map_err(|e| format!("Не удалось запустить roadshield-windows-proxy.ps1: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "Скрипт прокси завершился с ошибкой: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+#[tauri::command]
+fn clear_system_proxy() -> Result<String, String> {
+    let script = find_proxy_script().ok_or_else(|| {
+        "roadshield-windows-proxy.ps1 не найден рядом с приложением или в scripts/".to_string()
+    })?;
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg("-Off")
+        .output()
+        .map_err(|e| format!("Не удалось запустить roadshield-windows-proxy.ps1: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
 }
 
 fn ensure_config_from_profile() -> Result<PathBuf, String> {
@@ -484,12 +589,16 @@ async fn sync_as_client(
         let identity = sync::PairingIdentity::generate();
         let records: Vec<sync::SyncRecord> =
             serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
-        let mut stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
+        let stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
             .map_err(|e| format!("connect failed: {e}"))?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
         stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
-        let (merged, pin) = sync::perform_sync_client(&mut stream, &identity, records)?;
-        Ok(serde_json::json!({ "pin": pin, "records": merged }))
+        let tls_identity = tls::TlsIdentity::generate()?;
+        let mut tls_stream = tls::connect(stream, &tls_identity)?;
+        let (merged, pin) = sync::perform_sync_client(&mut tls_stream, &identity, records)?;
+        tls_stream.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls_stream);
+        Ok(serde_json::json!({ "pin": pin, "records": merged, "tls": "1.3-mtls" }))
     })
     .await
     .map_err(|e| format!("sync client failed: {e}"))?
@@ -524,8 +633,12 @@ async fn sync_as_server(
         stream.set_nonblocking(false).ok();
         stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
         stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
-        let (merged, pin) = sync::perform_sync_server(&mut stream, &identity, records)?;
-        Ok(serde_json::json!({ "pin": pin, "records": merged }))
+        let tls_identity = tls::TlsIdentity::generate()?;
+        let mut tls_stream = tls::accept(stream, &tls_identity)?;
+        let (merged, pin) = sync::perform_sync_server(&mut tls_stream, &identity, records)?;
+        tls_stream.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls_stream);
+        Ok(serde_json::json!({ "pin": pin, "records": merged, "tls": "1.3-mtls" }))
     })
     .await
     .map_err(|e| format!("sync server failed: {e}"))?
@@ -628,6 +741,7 @@ pub fn run() {
                 })
                 .build(app)?;
             let _ = app.global_shortcut().register("Control+Alt+R");
+            let _ = pac_server::spawn(10809, pac_body);
             if let Ok(daemon) = mdns::advertise(mdns::SYNC_INSTANCE, sync::SYNC_PORT) {
                 if let Ok(mut guard) = app.state::<SidecarState>().mdns_daemon.lock() {
                     *guard = Some(daemon);
@@ -662,7 +776,9 @@ pub fn run() {
             sync_as_server,
             save_profile,
             load_profile,
-            profile_configured
+            profile_configured,
+            set_system_proxy,
+            clear_system_proxy
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");

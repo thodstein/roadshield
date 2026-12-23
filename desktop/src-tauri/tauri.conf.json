@@ -32,7 +32,8 @@
     "externalBin": ["binaries/sing-box"],
     "resources": {
       "binaries/rules/": "rules/",
-      "binaries/wintun.dll": "wintun.dll"
+      "binaries/wintun.dll": "wintun.dll",
+      "resources/roadshield-windows-proxy.ps1": "roadshield-windows-proxy.ps1"
     }
   }
 }

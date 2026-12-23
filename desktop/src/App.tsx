@@ -242,6 +242,16 @@ export default function App() {
       setMessage(found.length > 0 ? `Найдено устройств: ${found.length}` : "Устройства RoadShield в сети не найдены");
     });
 
+  const enableProxy = (mode: "Pac" | "Full" | "EnvOnly") =>
+    run("Системный прокси", async () => {
+      setMessage(await invoke<string>("set_system_proxy", { mode }));
+    });
+
+  const disableProxy = () =>
+    run("Отключение прокси", async () => {
+      setMessage(await invoke<string>("clear_system_proxy"));
+    });
+
   const setField = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
     setProfile((prev) => ({ ...prev, [key]: value }));
   };
@@ -543,6 +553,26 @@ export default function App() {
           <p className={profileSaved ? "text-rs-green" : "text-amber-300"}>
             {profileSaved ? "Профиль сохранён — можно подключаться" : "Профиль не сохранён (нужны реальные ключи WARP/Worker)"}
           </p>
+          <section className="rounded-xl bg-rs-surface p-2">
+            <h2 className="mb-1 text-xs font-semibold">Системный прокси Windows (без администратора)</h2>
+            <p className="mb-1 text-[10px] text-slate-500">
+              Fallback: локальный PAC http://127.0.0.1:10809/proxy.pac и mixed-прокси 127.0.0.1:10808.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => void enableProxy("Pac")} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                PAC (рекомендуется)
+              </button>
+              <button type="button" onClick={() => void enableProxy("Full")} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Полный прокси
+              </button>
+              <button type="button" onClick={() => void enableProxy("EnvOnly")} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Только env
+              </button>
+              <button type="button" onClick={() => void disableProxy()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Отключить прокси
+              </button>
+            </div>
+          </section>
           <section className="rounded-xl bg-rs-surface p-2">
             <h2 className="mb-1 text-xs font-semibold">WARP + AmneziaWG</h2>
             <input value={profile.warp_private_key} onChange={(e) => setField("warp_private_key", e.target.value)} placeholder="WARP private key (X25519 base64)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />

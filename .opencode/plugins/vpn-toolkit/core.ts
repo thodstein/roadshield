@@ -307,10 +307,16 @@ export async function runGates(options: { root?: string } = {}): Promise<GatesRe
     scannedFiles++;
 
     // 2a. Forbidden markers / stub markers.
+    // Windows service API enum variant ServiceControlHandlerResult::NotImplemented is a real
+    // platform response for unsupported SCM controls, not a project stub.
+    const markerText = text.replaceAll(
+      "ServiceControlHandlerResult::NotImplemented",
+      "ServiceControlHandlerResult::UnsupportedControl",
+    );
     for (const { re, label } of forbiddenPatterns) {
       const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
       let m: RegExpExecArray | null;
-      while ((m = globalRe.exec(text)) !== null) {
+      while ((m = globalRe.exec(markerText)) !== null) {
         errors.push({
           rule: "forbidden-marker",
           file: rel,

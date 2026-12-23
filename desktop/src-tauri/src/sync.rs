@@ -204,12 +204,11 @@ fn read_frame(stream: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
 
 /// Local Wi-Fi sync client: Ed25519 pairing handshake, PIN-derived .rshield payload exchange,
 /// two-way merge by timestamp. Returns merged records and the 6-digit pairing PIN.
-pub fn perform_sync_client(
-    stream: &mut std::net::TcpStream,
+pub fn perform_sync_client<S: std::io::Read + std::io::Write>(
+    stream: &mut S,
     identity: &PairingIdentity,
     local_records: Vec<SyncRecord>,
 ) -> Result<(Vec<SyncRecord>, String), String> {
-    use std::io::Read;
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let client_hs = SyncHandshake {
@@ -243,8 +242,8 @@ pub fn perform_sync_client(
 
 /// Local Wi-Fi sync server: accepts one client, verifies its Ed25519 handshake, merges records
 /// and returns the merged set encrypted with the PIN-derived key.
-pub fn perform_sync_server(
-    stream: &mut std::net::TcpStream,
+pub fn perform_sync_server<S: std::io::Read + std::io::Write>(
+    stream: &mut S,
     identity: &PairingIdentity,
     local_records: Vec<SyncRecord>,
 ) -> Result<(Vec<SyncRecord>, String), String> {
@@ -343,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_sync_exchange_merges_records_and_verifies_pairing() {
+    fn tls13_sync_exchange_merges_records_and_verifies_pairing() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().unwrap().port();
         let server_identity = PairingIdentity::generate();
@@ -352,8 +351,14 @@ mod tests {
             SyncRecord { key: "domains".into(), value: serde_json::json!("server-domains"), updated_at: 100 },
         ];
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            perform_sync_server(&mut stream, &server_identity, server_local)
+            let (stream, _) = listener.accept().expect("accept");
+            let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
+            let mut tls = crate::tls::accept(stream, &tls_identity).expect("tls accept");
+            let version = tls.conn.protocol_version();
+            let result = perform_sync_server(&mut tls, &server_identity, server_local);
+            tls.conn.send_close_notify();
+            let _ = std::io::Write::flush(&mut tls);
+            (result, version)
         });
         let client_identity = PairingIdentity::generate();
         let client_local = vec![
@@ -361,10 +366,15 @@ mod tests {
             SyncRecord { key: "domains".into(), value: serde_json::json!("client-domains"), updated_at: 200 },
             SyncRecord { key: "worker".into(), value: serde_json::json!("client-worker"), updated_at: 120 },
         ];
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
+        let mut tls = crate::tls::connect(stream, &tls_identity).expect("tls connect");
         let (client_merged, client_pin) =
-            perform_sync_client(&mut stream, &client_identity, client_local.clone()).expect("client sync");
-        let (server_merged, server_pin) = server.join().expect("server thread").expect("server sync");
+            perform_sync_client(&mut tls, &client_identity, client_local.clone()).expect("client sync");
+        assert_eq!(tls.conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        let (server_result, server_version) = server.join().expect("server thread");
+        let (server_merged, server_pin) = server_result.expect("server sync");
+        assert_eq!(server_version, Some(rustls::ProtocolVersion::TLSv1_3));
         assert_eq!(client_pin, server_pin);
         assert_eq!(client_pin.len(), 6);
         assert_eq!(client_merged.len(), 3);
