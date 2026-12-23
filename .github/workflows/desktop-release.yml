@@ -1,0 +1,61 @@
+name: Desktop Release (Windows installer)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "desktop-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    name: Build NSIS installer + portable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch sidecar binaries (sing-box.exe, wintun.dll) and .srs rules
+        shell: pwsh
+        run: ./scripts/fetch-desktop-binaries.ps1 -Force
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+      - name: Build frontend
+        working-directory: desktop
+        run: npm run build
+      - name: Build NSIS installer
+        working-directory: desktop
+        run: npm run tauri -- build --bundles nsis
+      - name: Collect installer and portable archive
+        shell: pwsh
+        run: |
+          $src = "desktop/src-tauri/target/release"
+          $portable = "artifacts/roadshield-portable"
+          New-Item -ItemType Directory -Force -Path $portable, "artifacts" | Out-Null
+          Copy-Item "$src/roadshield-desktop.exe" $portable -Force
+          if (Test-Path "$src/sing-box.exe") {
+            Copy-Item "$src/sing-box.exe" $portable -Force
+          } else {
+            Copy-Item "desktop/src-tauri/binaries/sing-box.exe" $portable -Force
+          }
+          Copy-Item "desktop/src-tauri/binaries/wintun.dll" $portable -Force
+          if (Test-Path "desktop/src-tauri/binaries/rules") {
+            Copy-Item "desktop/src-tauri/binaries/rules" $portable -Recurse -Force
+          }
+          $nsis = Get-ChildItem "desktop/src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
+          if (-not $nsis) { throw "NSIS installer not found" }
+          Copy-Item $nsis.FullName "artifacts/" -Force
+          Compress-Archive -Path "$portable/*" -DestinationPath "artifacts/roadshield-portable.zip" -Force
+          Get-ChildItem artifacts | Format-Table Name, Length
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: roadshield-desktop-installer
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
