@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.roadshield.app.data.RoadShieldRepository
+import com.roadshield.app.data.SyncPeer
 import com.roadshield.app.util.AppEntry
 import com.roadshield.app.util.InstalledApps
 import com.roadshield.core.health.HealResult
@@ -37,6 +38,7 @@ class RoadShieldViewModel(
     val busy = repository.busy
     val network = repository.network
     val lastSrsUpdate = repository.lastSrsUpdate
+    val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
 
     private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
     val apps: StateFlow<List<AppEntry>> = _apps
@@ -122,6 +124,18 @@ class RoadShieldViewModel(
     ) = repository.importBackup(uri, password)
 
     fun updateSrs() = repository.updateSrs()
+
+    fun generateSyncPin(): String = repository.generateSyncPin()
+
+    fun discoverSyncPeers() = repository.discoverSyncPeers()
+
+    fun startSyncServer(pin: String) = repository.startSyncServer(pin)
+
+    fun syncWithPeer(
+        host: String,
+        port: Int,
+        pin: String,
+    ) = repository.syncWithPeer(host, port, pin)
 
     fun clearLogs() = repository.clearLogs()
 

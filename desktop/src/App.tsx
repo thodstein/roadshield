@@ -229,7 +229,7 @@ export default function App() {
         setMessage("Введите или сгенерируйте 6-значный PIN");
         return;
       }
-      const result = await invoke<unknown>("sync_as_server", { localJson: backupPayload, timeoutSecs: 60, pin: syncPin });
+      const result = await invoke<unknown>("sync_as_server", { timeoutSecs: 60, pin: syncPin });
       setSyncResult(JSON.stringify(result, null, 2));
       setMessage("Синхронизация с телефоном завершена");
     });
@@ -240,7 +240,7 @@ export default function App() {
         setMessage("Введите 6-значный PIN, показанный на втором устройстве");
         return;
       }
-      const result = await invoke<unknown>("sync_as_client", { host: peerHost, localJson: backupPayload, pin: syncPin });
+      const result = await invoke<unknown>("sync_as_client", { host: peerHost, pin: syncPin });
       setSyncResult(JSON.stringify(result, null, 2));
       setMessage("Синхронизация с ПК завершена");
     });
@@ -558,7 +558,8 @@ export default function App() {
             )}
             <p className="text-[10px] text-slate-500">
               Служба mDNS <code>_roadshield-sync._tcp.local.</code>, разовый 6-значный PIN (PBKDF2 600k, HMAC-подтверждение
-              обеих сторон), TLS 1.3 и шифрованный .rshield (AES-256-GCM) по TCP :45873.
+              обеих сторон), TLS 1.3 и шифрованный .rshield (AES-256-GCM) по TCP :45873. Синхронизируются сохранённый
+              DPAPI-профиль (WARP, Worker, домены, Smart DNS, маршрутизация) и записи Android; перед обменом сохраните профиль.
             </p>
           </section>
         </div>

@@ -1,0 +1,359 @@
+package com.roadshield.app.data
+
+import com.roadshield.core.network.model.AmneziaPreset
+import com.roadshield.core.network.model.CustomDomainRule
+import com.roadshield.core.network.model.DomainRoute
+import com.roadshield.core.network.model.HotspotConfig
+import com.roadshield.core.network.model.OutboundChannel
+import com.roadshield.core.network.model.RoadShieldProfile
+import com.roadshield.core.network.model.RoutingMode
+import com.roadshield.core.network.model.SmartDnsConfig
+import com.roadshield.core.network.model.WarpConfig
+import com.roadshield.core.network.model.WorkerConfig
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+
+@Serializable
+data class SyncRoutingSettings(
+    val routing_mode: String? = null,
+    val youtube_enabled: Boolean? = null,
+    val data_saver_enabled: Boolean? = null,
+    val ai_guard_openai: Boolean? = null,
+    val ai_guard_gemini: Boolean? = null,
+    val hotspot_enabled: Boolean? = null,
+    val telegram_channel: String? = null,
+    val claude_channel: String? = null,
+    val ai_general_channel: String? = null,
+    val youtube_channel: String? = null,
+    val excluded_packages: List<String>? = null,
+)
+
+@Serializable
+data class SyncMetaEntry(
+    val hash: String,
+    @SerialName("updated_at") val updatedAt: Long,
+)
+
+@Serializable
+data class SyncMetaFile(
+    val records: Map<String, SyncMetaEntry>,
+)
+
+data class AppliedSync(
+    val profile: RoadShieldProfile,
+    val appliedKeys: Set<String>,
+    val networkProfilesJson: String?,
+)
+
+/**
+ * Maps the Android profile to cross-platform sync records (wire names shared with
+ * desktop/src-tauri/src/profile_sync.rs). Secrets only travel inside the encrypted
+ * `.rshield` sync payload.
+ */
+object ProfileSyncCodec {
+    const val KEY_WARP = "warp"
+    const val KEY_WORKER = "worker"
+    const val KEY_SMART_DNS = "smart_dns"
+    const val KEY_HOTSPOT = "hotspot"
+    const val KEY_DOMAINS = "domains"
+    const val KEY_ROUTING = "routing"
+    const val KEY_NETWORK_PROFILES = "network_profiles"
+
+    private val json =
+        Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+    fun encodeRecords(
+        profile: RoadShieldProfile,
+        networkProfilesJson: String?,
+    ): Map<String, JsonElement> {
+        val records = linkedMapOf<String, JsonElement>()
+        if (profile.warp.privateKey.isNotBlank() && profile.warp.validate().isEmpty()) {
+            records[KEY_WARP] = warpValue(profile.warp)
+        }
+        if (profile.worker.validate().isEmpty()) {
+            records[KEY_WORKER] = workerValue(profile.worker)
+        }
+        if (profile.smartDns.validate().isEmpty()) {
+            records[KEY_SMART_DNS] = buildJsonObject { put("doh_host", profile.smartDns.dohHost) }
+        }
+        if (profile.hotspot.validate().isEmpty()) {
+            records[KEY_HOTSPOT] =
+                buildJsonObject {
+                    put("phone_ip", profile.hotspot.phoneIp)
+                    put("proxy_port", profile.hotspot.proxyPort)
+                    put("pac_port", profile.hotspot.pacPort)
+                    put("username", profile.hotspot.username)
+                    put("password", profile.hotspot.password)
+                }
+        }
+        if (profile.customDomains.isNotEmpty()) {
+            records[KEY_DOMAINS] =
+                buildJsonArray {
+                    profile.customDomains.forEach { rule ->
+                        add(
+                            buildJsonObject {
+                                put("domain", rule.domain)
+                                put("route", rule.route.name)
+                            },
+                        )
+                    }
+                }
+        }
+        records[KEY_ROUTING] =
+            buildJsonObject {
+                put("routing_mode", profile.routingMode.name)
+                put("youtube_enabled", profile.youtubeEnabled)
+                put("data_saver_enabled", profile.dataSaverEnabled)
+                put("ai_guard_openai", profile.aiGuardOpenAi)
+                put("ai_guard_gemini", profile.aiGuardGemini)
+                put("hotspot_enabled", profile.hotspotEnabled)
+                put("telegram_channel", profile.telegramChannel.outboundTag)
+                put("claude_channel", profile.claudeChannel.outboundTag)
+                put("ai_general_channel", profile.aiGeneralChannel.outboundTag)
+                put("youtube_channel", profile.youtubeChannel.outboundTag)
+                put("excluded_packages", buildJsonArray { profile.excludedPackages.forEach { add(JsonPrimitive(it)) } })
+            }
+        if (!networkProfilesJson.isNullOrBlank()) {
+            records[KEY_NETWORK_PROFILES] = JsonPrimitive(networkProfilesJson)
+        }
+        return records
+    }
+
+    fun applyRecords(
+        profile: RoadShieldProfile,
+        remote: Map<String, JsonElement>,
+    ): AppliedSync {
+        var updated = profile
+        val applied = linkedSetOf<String>()
+        remote[KEY_WARP]?.let { value ->
+            runCatching {
+                val obj = value.jsonObject
+                val reserved =
+                    obj.getValue("reserved").jsonArray.map {
+                        val byte = it.jsonPrimitive.intOrNull ?: error("reserved byte")
+                        require(byte in 0..255)
+                        byte
+                    }
+                val warp =
+                    WarpConfig(
+                        privateKey = obj.getValue("private_key").jsonPrimitive.content,
+                        ipv6Address = obj.getValue("ipv6_address").jsonPrimitive.content,
+                        peerPublicKey =
+                            obj["peer_public_key"]?.jsonPrimitive?.contentOrNull
+                                ?: com.roadshield.core.network.model.WARP_PEER_PUBLIC_KEY,
+                        server = obj.getValue("server").jsonPrimitive.content,
+                        serverPort = obj.getValue("server_port").jsonPrimitive.intOrNull ?: 2408,
+                        reserved = reserved,
+                        preset =
+                            AmneziaPreset(
+                                jc = obj.getValue("jc").jsonPrimitive.intOrNull ?: 4,
+                                jmin = obj.getValue("jmin").jsonPrimitive.intOrNull ?: 40,
+                                jmax = obj.getValue("jmax").jsonPrimitive.intOrNull ?: 80,
+                            ),
+                    )
+                require(warp.validate().isEmpty())
+                updated = updated.copy(warp = warp)
+                applied += KEY_WARP
+            }
+        }
+        remote[KEY_WORKER]?.let { value ->
+            runCatching {
+                val obj = value.jsonObject
+                val worker =
+                    WorkerConfig(
+                        server = obj.getValue("server").jsonPrimitive.content,
+                        serverPort = obj["port"]?.jsonPrimitive?.intOrNull ?: 443,
+                        uuid = obj.getValue("uuid").jsonPrimitive.content,
+                        domain = obj.getValue("domain").jsonPrimitive.content,
+                        proxyIp = obj.getValue("proxy_ip").jsonPrimitive.content,
+                    )
+                require(worker.validate().isEmpty())
+                updated = updated.copy(worker = worker)
+                applied += KEY_WORKER
+            }
+        }
+        remote[KEY_SMART_DNS]?.let { value ->
+            runCatching {
+                val dns =
+                    SmartDnsConfig(
+                        dohHost =
+                            value.jsonObject
+                                .getValue("doh_host")
+                                .jsonPrimitive.content,
+                    )
+                require(dns.validate().isEmpty())
+                updated = updated.copy(smartDns = dns)
+                applied += KEY_SMART_DNS
+            }
+        }
+        remote[KEY_HOTSPOT]?.let { value ->
+            runCatching {
+                val obj = value.jsonObject
+                val hotspot =
+                    HotspotConfig(
+                        phoneIp = obj["phone_ip"]?.jsonPrimitive?.contentOrNull ?: updated.hotspot.phoneIp,
+                        proxyPort = obj["proxy_port"]?.jsonPrimitive?.intOrNull ?: updated.hotspot.proxyPort,
+                        pacPort = obj["pac_port"]?.jsonPrimitive?.intOrNull ?: updated.hotspot.pacPort,
+                        username = obj.getValue("username").jsonPrimitive.content,
+                        password = obj.getValue("password").jsonPrimitive.content,
+                    )
+                require(hotspot.validate().isEmpty())
+                updated = updated.copy(hotspot = hotspot)
+                applied += KEY_HOTSPOT
+            }
+        }
+        remote[KEY_DOMAINS]?.let { value ->
+            runCatching {
+                val rules = parseDomainRules(value)
+                require(rules.all { RoadShieldProfile.DOMAIN_REGEX.matches(it.domain) })
+                updated = updated.copy(customDomains = rules)
+                applied += KEY_DOMAINS
+            }
+        }
+        remote[KEY_ROUTING]?.let { value ->
+            runCatching {
+                val settings = json.decodeFromJsonElement(SyncRoutingSettings.serializer(), value)
+                var candidate = updated
+                var provided = 0
+                settings.routing_mode?.let { raw ->
+                    candidate = candidate.copy(routingMode = RoutingMode.valueOf(raw))
+                    provided++
+                }
+                settings.youtube_enabled?.let {
+                    candidate = candidate.copy(youtubeEnabled = it)
+                    provided++
+                }
+                settings.data_saver_enabled?.let {
+                    candidate = candidate.copy(dataSaverEnabled = it)
+                    provided++
+                }
+                settings.ai_guard_openai?.let {
+                    candidate = candidate.copy(aiGuardOpenAi = it)
+                    provided++
+                }
+                settings.ai_guard_gemini?.let {
+                    candidate = candidate.copy(aiGuardGemini = it)
+                    provided++
+                }
+                settings.hotspot_enabled?.let {
+                    candidate = candidate.copy(hotspotEnabled = it)
+                    provided++
+                }
+                settings.telegram_channel?.let { tag ->
+                    val channel = channel(tag)
+                    require(channel in listOf(OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.PRIMARY_AUTO))
+                    candidate = candidate.copy(telegramChannel = channel)
+                    provided++
+                }
+                settings.claude_channel?.let { tag ->
+                    val channel = channel(tag)
+                    require(channel in listOf(OutboundChannel.WORKER, OutboundChannel.WARP))
+                    candidate = candidate.copy(claudeChannel = channel)
+                    provided++
+                }
+                settings.ai_general_channel?.let { tag ->
+                    val channel = channel(tag)
+                    require(channel in listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER))
+                    candidate = candidate.copy(aiGeneralChannel = channel)
+                    provided++
+                }
+                settings.youtube_channel?.let { tag ->
+                    val channel = channel(tag)
+                    require(channel in listOf(OutboundChannel.WARP, OutboundChannel.DIRECT))
+                    candidate = candidate.copy(youtubeChannel = channel)
+                    provided++
+                }
+                settings.excluded_packages?.let { packages ->
+                    candidate = candidate.copy(excludedPackages = packages.filter { it.isNotBlank() }.map { it.trim() })
+                    provided++
+                }
+                require(provided > 0)
+                updated = candidate
+                applied += KEY_ROUTING
+            }
+        }
+        var networkProfilesJson: String? = null
+        remote[KEY_NETWORK_PROFILES]?.let { value ->
+            val payload = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (!payload.isNullOrBlank()) {
+                runCatching {
+                    val root = Json.parseToJsonElement(payload).jsonObject
+                    require(root["records"] is JsonArray)
+                    networkProfilesJson = payload
+                    applied += KEY_NETWORK_PROFILES
+                }
+            }
+        }
+        return AppliedSync(updated, applied, networkProfilesJson)
+    }
+
+    private fun parseDomainRules(value: JsonElement): List<CustomDomainRule> {
+        val array = value.jsonArray
+        if (array.isEmpty()) return emptyList()
+        if (array.first() is JsonPrimitive) {
+            return array.map { element ->
+                CustomDomainRule(
+                    domain =
+                        element.jsonPrimitive.content
+                            .trim()
+                            .lowercase(),
+                    route = DomainRoute.PROXY,
+                )
+            }
+        }
+        return array.map { element ->
+            val obj = element.jsonObject
+            CustomDomainRule(
+                domain =
+                    obj
+                        .getValue("domain")
+                        .jsonPrimitive.content
+                        .trim()
+                        .lowercase(),
+                route = DomainRoute.valueOf(obj.getValue("route").jsonPrimitive.content),
+            )
+        }
+    }
+
+    private fun channel(tag: String): OutboundChannel =
+        OutboundChannel.entries.firstOrNull { it.outboundTag == tag }
+            ?: error("Unsupported outbound channel: $tag")
+
+    private fun warpValue(warp: WarpConfig): JsonObject =
+        buildJsonObject {
+            put("private_key", warp.privateKey)
+            put("ipv6_address", warp.ipv6Address)
+            put("peer_public_key", warp.peerPublicKey)
+            put("server", warp.server)
+            put("server_port", warp.serverPort)
+            put("reserved", buildJsonArray { warp.reserved.forEach { add(JsonPrimitive(it)) } })
+            put("jc", warp.preset.jc)
+            put("jmin", warp.preset.jmin)
+            put("jmax", warp.preset.jmax)
+        }
+
+    private fun workerValue(worker: WorkerConfig): JsonObject =
+        buildJsonObject {
+            put("server", worker.server)
+            put("port", worker.serverPort)
+            put("uuid", worker.uuid)
+            put("domain", worker.domain)
+            put("proxy_ip", worker.proxyIp)
+        }
+}

@@ -1,0 +1,169 @@
+package com.roadshield.core.storage
+
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import javax.net.ssl.SSLSocket
+import kotlin.concurrent.thread
+
+class SyncProtocolTest {
+    @Test
+    fun `pin transcript proof and payload password match desktop crypto vectors`() {
+        val key = ByteArray(32) { it.toByte() }
+        val transcript = "test-transcript".toByteArray(Charsets.UTF_8)
+        assertEquals(
+            "c1c93d00bdaf306db842a6e0947d51b4d41d87be788eb32969984df21ef0df76",
+            SyncProtocol.proof(key, "server-proof", transcript).joinToString("") { "%02x".format(it) },
+        )
+        assertEquals(
+            "MLt2ltcCFPm7n5iMgQzCqvMhUXC4X5KAxaCGIZwePv4",
+            SyncProtocol.payloadPassword(key, transcript),
+        )
+        assertEquals(
+            "d6dbf32855f36a8246341872324b2697bff0615aa2713562a7be9708d95d4906",
+            SyncProtocol
+                .derivePinKey("123456", transcript, SyncProtocol.PIN_ITERATIONS)
+                .joinToString("") { "%02x".format(it) },
+        )
+    }
+
+    @Test
+    fun `decrypts cross-platform rshield wire vector`() {
+        val vector =
+            java.util.Base64.getDecoder().decode(
+                "UlNISUVMRDEBAAAnEAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhsPDO/tTSL8rM+cOAICK4pNDgpZ1bK4qESbusnd+P4lOOFTIeli7aRYJi87iZ7uf3Etq3joznktufCWM6IGOZpMJnzKtcJI",
+            )
+        val plaintext = String(RshieldCrypto.decrypt(vector, "test-sync-password".toCharArray()), Charsets.UTF_8)
+        assertEquals("""{"key":"warp","value":"android-warp","updated_at":123}""", plaintext)
+    }
+
+    @Test
+    fun `rshield sync records use desktop snake_case field and decode legacy`() {
+        val records =
+            listOf(
+                SyncRecord("warp", JsonPrimitive("server-warp"), 150),
+                SyncRecord("domains", JsonPrimitive("client-domains"), 200),
+            )
+        val encoded = RshieldMerge.encode(records)
+        assertTrue(encoded.contains("\"updated_at\""))
+        val decoded = RshieldMerge.decode(encoded).associateBy { it.key }
+        assertEquals(150L, decoded.getValue("warp").updatedAt)
+        val legacy = RshieldMerge.decode("""[{"key":"domains","value":"legacy","updatedAt":123}]""")
+        assertEquals(123L, legacy.single().updatedAt)
+    }
+
+    @Test
+    fun `tls13 mutual sync merges records both ways`() {
+        val listener = SelfSignedTls.newServerSocket(0)
+        val port = listener.localPort
+        val serverLocal =
+            listOf(
+                SyncRecord("warp", JsonPrimitive("server-warp"), 150),
+                SyncRecord("domains", JsonPrimitive("server-domains"), 100),
+            )
+        var serverResult: SyncSessionResult? = null
+        var serverError: Throwable? = null
+        val serverThread =
+            thread(name = "sync-test-server") {
+                try {
+                    listener.soTimeout = 10_000
+                    val socket = listener.accept() as SSLSocket
+                    socket.use {
+                        it.soTimeout = 10_000
+                        serverResult = SyncProtocol.runServerSession(it, serverLocal, "123456")
+                    }
+                } catch (error: Throwable) {
+                    serverError = error
+                } finally {
+                    runCatching { listener.close() }
+                }
+            }
+        val clientLocal =
+            listOf(
+                SyncRecord("warp", JsonPrimitive("client-old"), 100),
+                SyncRecord("domains", JsonPrimitive("client-domains"), 200),
+                SyncRecord("worker", JsonPrimitive("client-worker"), 120),
+                SyncRecord("future", JsonPrimitive("evil"), Long.MAX_VALUE / 2),
+            )
+        val clientSocket = SelfSignedTls.connect("127.0.0.1", port, 10_000)
+        val clientResult =
+            clientSocket.use {
+                it.soTimeout = 10_000
+                val result = SyncProtocol.runClientSession(it, clientLocal, "123456")
+                assertEquals("TLSv1.3", it.session.protocol)
+                result
+            }
+        serverThread.join(10_000)
+        serverError?.let { throw AssertionError("server failed: ${it.message}", it) }
+        val serverMerged = requireNotNull(serverResult)
+        val clientByKey = clientResult.records.associateBy { it.key }
+        val serverByKey = serverMerged.records.associateBy { it.key }
+        assertEquals(3, clientResult.records.size)
+        assertEquals(3, serverMerged.records.size)
+        assertEquals(JsonPrimitive("server-warp"), clientByKey.getValue("warp").value)
+        assertEquals(JsonPrimitive("client-domains"), clientByKey.getValue("domains").value)
+        assertEquals(JsonPrimitive("client-worker"), clientByKey.getValue("worker").value)
+        assertEquals(JsonPrimitive("client-domains"), serverByKey.getValue("domains").value)
+        assertEquals("123456", clientResult.pin)
+    }
+
+    @Test
+    fun `wrong pin is rejected before records are exchanged`() {
+        val listener = SelfSignedTls.newServerSocket(0)
+        val port = listener.localPort
+        var serverError: Throwable? = null
+        val serverThread =
+            thread(name = "sync-test-wrong-pin") {
+                try {
+                    listener.soTimeout = 10_000
+                    val socket = listener.accept() as SSLSocket
+                    socket.use {
+                        it.soTimeout = 2_000
+                        SyncProtocol.runServerSession(
+                            it,
+                            listOf(SyncRecord("warp", JsonPrimitive("server-secret"), 1)),
+                            "123456",
+                        )
+                    }
+                } catch (error: Throwable) {
+                    serverError = error
+                } finally {
+                    runCatching { listener.close() }
+                }
+            }
+        val socket = SelfSignedTls.connect("127.0.0.1", port, 10_000)
+        var clientError: Throwable? = null
+        socket.use {
+            it.soTimeout = 3_000
+            try {
+                SyncProtocol.runClientSession(
+                    it,
+                    listOf(SyncRecord("domains", JsonPrimitive("client-only"), 2)),
+                    "654321",
+                )
+            } catch (error: Throwable) {
+                clientError = error
+            }
+        }
+        serverThread.join(10_000)
+        assertNotNull(clientError)
+        assertTrue(clientError?.message.orEmpty().contains("PIN"))
+        assertNotNull(serverError)
+    }
+
+    @Test
+    fun `sanitize drops empty keys and future timestamps`() {
+        val now = System.currentTimeMillis() / 1000
+        val sanitized =
+            SyncProtocol.sanitizeRecords(
+                listOf(
+                    SyncRecord("ok", JsonPrimitive("v"), now),
+                    SyncRecord("", JsonPrimitive("v"), now),
+                    SyncRecord("future", JsonPrimitive("v"), now + 200_000),
+                ),
+            )
+        assertEquals(listOf("ok"), sanitized.map { it.key })
+    }
+}

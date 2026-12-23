@@ -6,6 +6,7 @@ pub mod mdns;
 pub mod pac;
 pub mod pac_server;
 pub mod platform;
+pub mod profile_sync;
 pub use roadshield_core_service as service;
 pub mod sync;
 pub mod tls;
@@ -830,18 +831,41 @@ fn generate_sync_pin() -> String {
     sync::generate_pin()
 }
 
+fn sync_meta_file() -> PathBuf {
+    app_data_dir().join("sync-meta.json")
+}
+
+fn sync_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn load_saved_sync_profile() -> Result<ProfileInput, String> {
+    require_hello()?;
+    let raw = load_profile_raw()
+        .map_err(|_| "Профиль не сохранён: сохраните профиль перед синхронизацией".to_string())?;
+    let profile: ProfileInput =
+        serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
+    validate_real_profile(&profile)?;
+    Ok(profile)
+}
+
 #[tauri::command]
 async fn sync_as_client(
     host: String,
     port: Option<u16>,
-    local_json: String,
     pin: String,
 ) -> Result<serde_json::Value, String> {
     sync::validate_pin(&pin)?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+    let profile = load_saved_sync_profile()?;
+    let meta_path = sync_meta_file();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<sync::SyncRecord>, ProfileInput, Vec<String>, profile_sync::SyncMetaFile, String), String> {
+        let now = sync_now_secs();
+        let meta = profile_sync::load_meta(&meta_path);
+        let records = profile_sync::build_local_records(&profile, &meta, now);
         let identity = sync::PairingIdentity::generate();
-        let records: Vec<sync::SyncRecord> =
-            serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
         let stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
             .map_err(|e| format!("connect failed: {e}"))?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
@@ -851,24 +875,38 @@ async fn sync_as_client(
         let (merged, pin_used) = sync::perform_sync_client(&mut tls_stream, &identity, records, &pin)?;
         tls_stream.conn.send_close_notify();
         let _ = std::io::Write::flush(&mut tls_stream);
-        Ok(serde_json::json!({ "pin": pin_used, "records": merged, "tls": "1.3-mtls" }))
+        let (updated, applied) = profile_sync::apply_records(&profile, &merged);
+        validate_real_profile(&updated)?;
+        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, now);
+        Ok((merged, updated, applied, next_meta, pin_used))
     })
     .await
-    .map_err(|e| format!("sync client failed: {e}"))?
+    .map_err(|e| format!("sync client failed: {e}"))??;
+    let (merged, updated, applied, next_meta, pin_used) = result;
+    save_profile_raw(serde_json::to_string(&updated).map_err(|e| e.to_string())?)?;
+    profile_sync::save_meta(&meta_path, &next_meta)?;
+    Ok(serde_json::json!({
+        "pin": pin_used,
+        "applied": applied,
+        "records": merged.len(),
+        "tls": "1.3-mtls"
+    }))
 }
 
 #[tauri::command]
 async fn sync_as_server(
     port: Option<u16>,
-    local_json: String,
     timeout_secs: Option<u64>,
     pin: String,
 ) -> Result<serde_json::Value, String> {
     sync::validate_pin(&pin)?;
-    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+    let profile = load_saved_sync_profile()?;
+    let meta_path = sync_meta_file();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<sync::SyncRecord>, ProfileInput, Vec<String>, profile_sync::SyncMetaFile, String), String> {
+        let now = sync_now_secs();
+        let meta = profile_sync::load_meta(&meta_path);
+        let records = profile_sync::build_local_records(&profile, &meta, now);
         let identity = sync::PairingIdentity::generate();
-        let records: Vec<sync::SyncRecord> =
-            serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
         let listener = std::net::TcpListener::bind(("0.0.0.0", port.unwrap_or(sync::SYNC_PORT)))
             .map_err(|e| format!("bind failed: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -893,10 +931,22 @@ async fn sync_as_server(
         let (merged, pin_used) = sync::perform_sync_server(&mut tls_stream, &identity, records, &pin)?;
         tls_stream.conn.send_close_notify();
         let _ = std::io::Write::flush(&mut tls_stream);
-        Ok(serde_json::json!({ "pin": pin_used, "records": merged, "tls": "1.3-mtls" }))
+        let (updated, applied) = profile_sync::apply_records(&profile, &merged);
+        validate_real_profile(&updated)?;
+        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, now);
+        Ok((merged, updated, applied, next_meta, pin_used))
     })
     .await
-    .map_err(|e| format!("sync server failed: {e}"))?
+    .map_err(|e| format!("sync server failed: {e}"))??;
+    let (merged, updated, applied, next_meta, pin_used) = result;
+    save_profile_raw(serde_json::to_string(&updated).map_err(|e| e.to_string())?)?;
+    profile_sync::save_meta(&meta_path, &next_meta)?;
+    Ok(serde_json::json!({
+        "pin": pin_used,
+        "applied": applied,
+        "records": merged.len(),
+        "tls": "1.3-mtls"
+    }))
 }
 
 fn spawn_resume_watcher(app: tauri::AppHandle) {

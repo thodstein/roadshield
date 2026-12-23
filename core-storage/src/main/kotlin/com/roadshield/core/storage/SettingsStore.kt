@@ -30,6 +30,8 @@ class SettingsStore(
 
     val networkProfilesJson: Flow<String?> = dataStore.data.map { it[NETWORK_PROFILES_JSON] }
 
+    val syncMetaJson: Flow<String?> = dataStore.data.map { it[SYNC_META_JSON] }
+
     val lastSrsUpdateEpochMs: Flow<Long> = dataStore.data.map { it[LAST_SRS_UPDATE] ?: 0L }
 
     val biometricLockEnabled: Flow<Boolean> = dataStore.data.map { it[BIOMETRIC_LOCK_ENABLED] ?: false }
@@ -52,6 +54,10 @@ class SettingsStore(
         dataStore.edit { it[NETWORK_PROFILES_JSON] = json }
     }
 
+    suspend fun saveSyncMetaJson(json: String) {
+        dataStore.edit { it[SYNC_META_JSON] = json }
+    }
+
     suspend fun saveLastSrsUpdate(epochMs: Long) {
         dataStore.edit { it[LAST_SRS_UPDATE] = epochMs }
     }
@@ -60,6 +66,7 @@ class SettingsStore(
         private val PROFILE_JSON = stringPreferencesKey("profile_json")
         private val QUARANTINE_JSON = stringPreferencesKey("quarantine_json")
         private val NETWORK_PROFILES_JSON = stringPreferencesKey("network_profiles_json")
+        private val SYNC_META_JSON = stringPreferencesKey("sync_meta_json")
         private val LAST_SRS_UPDATE = longPreferencesKey("last_srs_update_epoch_ms")
         private val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
     }

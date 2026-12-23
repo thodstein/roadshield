@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -32,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.roadshield.app.data.SyncPeer
 import com.roadshield.app.ui.RoadShieldViewModel
 import com.roadshield.app.ui.theme.RoadShieldMuted
 
@@ -45,6 +47,7 @@ fun SettingsScreen(
     val logs by vm.logs.collectAsState()
     val quarantine by vm.quarantineEntries.collectAsState()
     val networkProfiles by vm.networkProfileRecords.collectAsState()
+    val syncPeers by vm.syncPeers.collectAsState()
     val lockEnabled by vm.biometricLockEnabled.collectAsState()
     val unlocked by vm.settingsUnlocked.collectAsState()
     val message by vm.message.collectAsState()
@@ -69,6 +72,9 @@ fun SettingsScreen(
     var proxyIp by remember(profile.worker.proxyIp) { mutableStateOf(profile.worker.proxyIp) }
     var smartDnsHost by remember(profile.smartDns.dohHost) { mutableStateOf(profile.smartDns.dohHost) }
     var backupPassword by remember { mutableStateOf("") }
+    var syncPin by remember { mutableStateOf("") }
+    var syncHost by remember { mutableStateOf("") }
+    var syncPort by remember { mutableStateOf("45873") }
     var showLogs by remember { mutableStateOf(false) }
 
     val exportLauncher =
@@ -196,6 +202,67 @@ fun SettingsScreen(
                         onClick = { importLauncher.launch(arrayOf("application/octet-stream", "*/*")) },
                     ) { Text("Импорт .rshield") }
                 }
+            }
+        }
+
+        Card {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Синхронизация с Windows по Wi-Fi", fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = syncPin,
+                        onValueChange = { value -> syncPin = value.filter(Char::isDigit).take(6) },
+                        label = { Text("Одноразовый PIN (6 цифр)") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedButton(
+                        onClick = { syncPin = vm.generateSyncPin() },
+                        enabled = !busy,
+                    ) { Text("PIN") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = syncHost,
+                        onValueChange = { syncHost = it },
+                        label = { Text("IP/имя второго устройства") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = syncPort,
+                        onValueChange = { value -> syncPort = value.filter(Char::isDigit).take(5) },
+                        label = { Text("Порт") },
+                        modifier = Modifier.width(90.dp),
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.discoverSyncPeers() }, enabled = !busy) { Text("Найти (mDNS)") }
+                    Button(onClick = { vm.startSyncServer(syncPin) }, enabled = !busy) { Text("Ждать Windows (60 с)") }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val port = syncPort.toIntOrNull() ?: 45873
+                        vm.syncWithPeer(syncHost, port, syncPin)
+                    },
+                    enabled = !busy,
+                ) { Text("Синхронизировать с ПК") }
+                syncPeers.forEach { peer ->
+                    OutlinedButton(
+                        onClick = {
+                            syncHost = peer.host
+                            syncPort = peer.port.toString()
+                        },
+                    ) {
+                        Text("${peer.name} — ${peer.host}:${peer.port}", fontSize = 12.sp)
+                    }
+                }
+                Text(
+                    "Одноразовый PIN вводится на обоих устройствах; канал TLS 1.3 + Ed25519, записи передаются в .rshield (PBKDF2 + AES-256-GCM) с merge по timestamp. Поиск — mDNS _roadshield-sync._tcp.",
+                    fontSize = 11.sp,
+                    color = RoadShieldMuted,
+                )
             }
         }
 

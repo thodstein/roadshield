@@ -39,6 +39,9 @@ import com.roadshield.core.storage.SecretKeys
 import com.roadshield.core.storage.SecretStore
 import com.roadshield.core.storage.SecureRandomGenerator
 import com.roadshield.core.storage.SettingsStore
+import com.roadshield.core.storage.SyncProtocol
+import com.roadshield.core.storage.SyncRecord
+import com.roadshield.core.storage.SyncSessionResult
 import com.roadshield.core.warp.AmneziaPresetGenerator
 import com.roadshield.core.warp.CloudflareWarpRegistrar
 import com.roadshield.core.warp.EndpointScanner
@@ -57,6 +60,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -85,9 +89,13 @@ class RoadShieldRepository(
     private val quarantine = SmartQuarantine()
     private val networkProfiles = NetworkAwareProfiles()
     private val logBuffer = RingLogBuffer()
+    private val syncNsd = SyncNsdManager(context)
 
     private val _profile = MutableStateFlow(buildDefaultProfile())
     val profile: StateFlow<RoadShieldProfile> = _profile
+
+    private val _syncPeers = MutableStateFlow<List<SyncPeer>>(emptyList())
+    val syncPeers: StateFlow<List<SyncPeer>> = _syncPeers
 
     private val _health = MutableStateFlow<List<ServiceCheckResult>>(emptyList())
     val health: StateFlow<List<ServiceCheckResult>> = _health
@@ -868,6 +876,150 @@ class RoadShieldRepository(
             }
         }
     }
+
+    // ---------------------------------------------------------------------
+    // Local Wi-Fi sync (Windows companion <-> Android)
+    // ---------------------------------------------------------------------
+
+    fun generateSyncPin(): String = SyncProtocol.generatePin()
+
+    fun discoverSyncPeers(timeoutMs: Long = 5000) {
+        if (_busy.value) return
+        _busy.value = true
+        _message.value = "Поиск устройств RoadShield в сети…"
+        syncNsd.discover(timeoutMs) { peers ->
+            _syncPeers.value = peers
+            _busy.value = false
+            _message.value =
+                if (peers.isEmpty()) {
+                    "Устройства RoadShield в сети не найдены"
+                } else {
+                    "Найдено устройств: ${peers.size}"
+                }
+        }
+    }
+
+    fun startSyncServer(pin: String) {
+        if (!SyncProtocol.validatePin(pin)) {
+            _message.value = "PIN должен состоять из 6 цифр"
+            return
+        }
+        if (_busy.value) return
+        _busy.value = true
+        _message.value = "Ожидание второго устройства (60 с)…"
+        scope.launch {
+            val registered = syncNsd.register("RoadShield-Android", SyncProtocol.PORT)
+            try {
+                val local = buildLocalSyncRecords()
+                val result =
+                    withContext(Dispatchers.IO) {
+                        SyncProtocol.server(SyncProtocol.PORT, local, pin, timeoutMs = 60_000)
+                    }
+                val count = applySyncResult(result)
+                _message.value = "Синхронизация завершена: записей $count"
+                log("sync: completed $count records (server)")
+            } catch (error: Exception) {
+                _message.value = "Синхронизация не удалась: ${error.message ?: "ошибка"}"
+            } finally {
+                if (registered) syncNsd.unregister()
+                _busy.value = false
+            }
+        }
+    }
+
+    fun syncWithPeer(
+        host: String,
+        port: Int,
+        pin: String,
+    ) {
+        if (!SyncProtocol.validatePin(pin)) {
+            _message.value = "PIN должен состоять из 6 цифр"
+            return
+        }
+        val targetHost = host.trim()
+        if (targetHost.isEmpty()) {
+            _message.value = "Укажите IP или имя второго устройства"
+            return
+        }
+        if (port !in 1..65535) {
+            _message.value = "Некорректный порт синхронизации"
+            return
+        }
+        if (_busy.value) return
+        _busy.value = true
+        _message.value = "Синхронизация с $targetHost:$port…"
+        scope.launch {
+            try {
+                val local = buildLocalSyncRecords()
+                val result =
+                    withContext(Dispatchers.IO) {
+                        SyncProtocol.client(targetHost, port, local, pin, timeoutMs = 20_000)
+                    }
+                val count = applySyncResult(result)
+                _message.value = "Синхронизация завершена: записей $count"
+                log("sync: completed $count records (client)")
+            } catch (error: Exception) {
+                _message.value = "Синхронизация не удалась: ${error.message ?: "ошибка"}"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private suspend fun buildLocalSyncRecords(): List<SyncRecord> {
+        val networkJson = networkProfiles.exportJson().takeIf { networkProfiles.activeRecords().isNotEmpty() }
+        val values = ProfileSyncCodec.encodeRecords(_profile.value, networkJson)
+        val meta = loadSyncMeta()
+        val now = System.currentTimeMillis() / 1000
+        return values.map { (key, value) ->
+            val hash = sha256Hex(value.toString())
+            val existing = meta[key]
+            val updatedAt = if (existing != null && existing.hash == hash) existing.updatedAt else now
+            SyncRecord(key, value, updatedAt)
+        }
+    }
+
+    private suspend fun applySyncResult(result: SyncSessionResult): Int {
+        val remote = result.records.associate { it.key to it.value }
+        val applied: AppliedSync = ProfileSyncCodec.applyRecords(_profile.value, remote)
+        if (applied.appliedKeys.isNotEmpty()) {
+            _profile.value = applied.profile
+            persist()
+        }
+        applied.networkProfilesJson?.let { payload ->
+            networkProfiles.importJson(payload)
+            _networkProfileRecords.value = networkProfiles.activeRecords()
+            runCatching { settingsStore.saveNetworkProfilesJson(payload) }
+        }
+        val finalNetworkJson = networkProfiles.exportJson().takeIf { networkProfiles.activeRecords().isNotEmpty() }
+        val finalValues = ProfileSyncCodec.encodeRecords(_profile.value, finalNetworkJson)
+        val mergedByKey = result.records.associateBy { it.key }
+        val now = System.currentTimeMillis() / 1000
+        val meta =
+            finalValues.mapValues { (key, value) ->
+                val updatedAt = mergedByKey[key]?.updatedAt?.takeIf { it <= now + 86_400 } ?: now
+                SyncMetaEntry(sha256Hex(value.toString()), updatedAt)
+            }
+        saveSyncMeta(meta)
+        return result.records.size
+    }
+
+    private suspend fun loadSyncMeta(): Map<String, SyncMetaEntry> {
+        val raw = runCatching { settingsStore.syncMetaJson.first() }.getOrNull() ?: return emptyMap()
+        return runCatching { json.decodeFromString(SyncMetaFile.serializer(), raw).records }.getOrDefault(emptyMap())
+    }
+
+    private suspend fun saveSyncMeta(meta: Map<String, SyncMetaEntry>) {
+        runCatching {
+            settingsStore.saveSyncMetaJson(json.encodeToString(SyncMetaFile(meta)))
+        }
+    }
+
+    private fun sha256Hex(text: String): String =
+        java.security.MessageDigest
+            .getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     fun clearLogs() {
         logBuffer.clear()
