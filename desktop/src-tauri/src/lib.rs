@@ -2,6 +2,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod failover;
 pub mod health;
+pub mod mdns;
 pub mod pac;
 pub mod platform;
 pub mod service;
@@ -26,6 +27,7 @@ pub struct SidecarState {
     child: Mutex<Option<Child>>,
     active_channel: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
+    mdns_daemon: Mutex<Option<mdns_sd::ServiceDaemon>>,
 }
 
 #[derive(Serialize)]
@@ -466,6 +468,13 @@ fn merge_sync_payloads(local_json: String, remote_json: String) -> Result<String
 }
 
 #[tauri::command]
+async fn discover_sync_peers(timeout_ms: Option<u64>) -> Result<Vec<mdns::DiscoveredPeer>, String> {
+    tauri::async_runtime::spawn_blocking(move || mdns::discover(timeout_ms.unwrap_or(5000)))
+        .await
+        .map_err(|e| format!("mDNS discovery failed: {e}"))?
+}
+
+#[tauri::command]
 async fn sync_as_client(
     host: String,
     port: Option<u16>,
@@ -619,6 +628,11 @@ pub fn run() {
                 })
                 .build(app)?;
             let _ = app.global_shortcut().register("Control+Alt+R");
+            if let Ok(daemon) = mdns::advertise(mdns::SYNC_INSTANCE, sync::SYNC_PORT) {
+                if let Ok(mut guard) = app.state::<SidecarState>().mdns_daemon.lock() {
+                    *guard = Some(daemon);
+                }
+            }
             spawn_resume_watcher(app.handle().clone());
             Ok(())
         })
@@ -643,6 +657,7 @@ pub fn run() {
             create_rshield_backup,
             open_rshield_backup,
             merge_sync_payloads,
+            discover_sync_peers,
             sync_as_client,
             sync_as_server,
             save_profile,

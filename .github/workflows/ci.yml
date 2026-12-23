@@ -119,6 +119,10 @@ jobs:
           node-version: "24"
       - uses: dtolnay/rust-toolchain@stable
         if: steps.detect.outputs.present == 'true'
+      - name: Fetch Desktop sidecar binaries and rule sets
+        if: steps.detect.outputs.present == 'true'
+        shell: pwsh
+        run: ./scripts/fetch-desktop-binaries.ps1
       - name: Frontend build
         if: steps.detect.outputs.present == 'true' && hashFiles('desktop/package.json') != ''
         working-directory: desktop

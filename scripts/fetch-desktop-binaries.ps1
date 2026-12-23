@@ -58,6 +58,11 @@ if ($Force -or -not (Test-Path $singBoxExe)) {
     Write-Host "[skip] sing-box.exe уже существует (используйте -Force для обновления)"
 }
 
+$tripleExe = Join-Path $dest "sing-box-x86_64-pc-windows-msvc.exe"
+if (Test-Path $singBoxExe) {
+    Copy-Item $singBoxExe $tripleExe -Force
+}
+
 $wintunDll = Join-Path $dest "wintun.dll"
 if ($Force -or -not (Test-Path $wintunDll)) {
     $installed = $false

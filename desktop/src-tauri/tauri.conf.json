@@ -26,7 +26,13 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": "all"
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "externalBin": ["binaries/sing-box"],
+    "resources": {
+      "binaries/rules/": "rules/",
+      "binaries/wintun.dll": "wintun.dll"
+    }
   }
 }
