@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod failover;
 pub mod health;
 pub mod pac;
+pub mod platform;
 pub mod service;
 pub mod sync;
 pub mod warp;
@@ -285,6 +286,59 @@ async fn update_srs(
     .map_err(|e| format!("srs update failed: {e}"))
 }
 
+#[tauri::command]
+fn protect_secret(value: String) -> Result<String, String> {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+    platform::protect_secret_base64(&encoded)
+}
+
+#[tauri::command]
+fn unprotect_secret(protected_b64: String) -> Result<String, String> {
+    use base64::Engine;
+    let encoded = platform::unprotect_secret_base64(&protected_b64)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_windows_hello(reason: Option<String>) -> Result<bool, String> {
+    platform::verify_windows_hello(reason.as_deref().unwrap_or("Доступ к ключам и бэкапам RoadShield"))
+}
+
+#[tauri::command]
+fn create_rshield_backup(payload_json: String, password: String) -> Result<String, String> {
+    use base64::Engine;
+    let container = sync::encrypt_rshield(
+        payload_json.as_bytes(),
+        &password,
+        sync::DEFAULT_ITERATIONS,
+    )
+    .map_err(|e| format!("encrypt failed: {e:?}"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(container))
+}
+
+#[tauri::command]
+fn open_rshield_backup(container_b64: String, password: String) -> Result<String, String> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(container_b64.trim().as_bytes())
+        .map_err(|e| format!("invalid base64: {e}"))?;
+    let plain = sync::decrypt_rshield(&raw, &password).map_err(|e| format!("decrypt failed: {e:?}"))?;
+    String::from_utf8(plain).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn merge_sync_payloads(local_json: String, remote_json: String) -> Result<String, String> {
+    let local: Vec<sync::SyncRecord> =
+        serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
+    let remote: Vec<sync::SyncRecord> =
+        serde_json::from_str(&remote_json).map_err(|e| format!("remote records: {e}"))?;
+    serde_json::to_string(&sync::merge_records(local, remote)).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -311,7 +365,13 @@ pub fn run() {
             run_ip_dns_audit,
             fetch_sniffer,
             check_claude_safety,
-            update_srs
+            update_srs,
+            protect_secret,
+            unprotect_secret,
+            verify_windows_hello,
+            create_rshield_backup,
+            open_rshield_backup,
+            merge_sync_payloads
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");
