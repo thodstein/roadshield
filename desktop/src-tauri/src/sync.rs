@@ -354,8 +354,8 @@ mod tests {
             let (stream, _) = listener.accept().expect("accept");
             let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
             let mut tls = crate::tls::accept(stream, &tls_identity).expect("tls accept");
-            let version = tls.conn.protocol_version();
             let result = perform_sync_server(&mut tls, &server_identity, server_local);
+            let version = tls.conn.protocol_version();
             tls.conn.send_close_notify();
             let _ = std::io::Write::flush(&mut tls);
             (result, version)

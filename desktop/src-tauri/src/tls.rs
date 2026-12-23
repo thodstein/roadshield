@@ -163,9 +163,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
             let mut tls = accept(stream, &server_identity).expect("tls accept");
-            let version = tls.conn.protocol_version();
             let mut buffer = [0u8; 5];
             tls.read_exact(&mut buffer).expect("read");
+            let version = tls.conn.protocol_version();
             tls.write_all(&buffer).expect("write");
             tls.conn.send_close_notify();
             tls.flush().ok();
