@@ -106,7 +106,7 @@ pub fn failover<P: ChannelProbe, C: FailoverClock>(
     let mut steps = Vec::new();
     let elapsed = |clock: &C| clock.now_ms().saturating_sub(start);
 
-    let mut try_endpoint = |endpoint: &ChannelEndpoint, timeout_ms: u64, steps: &mut Vec<FailoverStep>| -> Option<ProbeResult> {
+    let try_endpoint = |endpoint: &ChannelEndpoint, timeout_ms: u64, steps: &mut Vec<FailoverStep>| -> Option<ProbeResult> {
         if is_quarantined(endpoint, &input.quarantined) {
             steps.push(FailoverStep {
                 channel: endpoint.kind,

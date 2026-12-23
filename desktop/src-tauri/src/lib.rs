@@ -590,7 +590,11 @@ pub fn run() {
                 app,
                 &[&toggle_item, &fix_item, &show_item, &quit_item],
             )?;
-            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+            let icon = tauri::image::Image::new_owned(
+                include_bytes!("../icons/icon_rgba.bin").to_vec(),
+                32,
+                32,
+            );
             tauri::tray::TrayIconBuilder::new()
                 .icon(icon)
                 .tooltip("RoadShield")

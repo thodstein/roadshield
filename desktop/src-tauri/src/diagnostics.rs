@@ -1,7 +1,6 @@
 use crate::health::{classify, HealthItem};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
@@ -332,7 +331,7 @@ pub fn fetch_srs_through_tunnel(
 /// Claude Safety Indicator: fail-closed on 403/451/Cloudflare Challenge for claude.ai and api.anthropic.com.
 pub fn check_claude_safety(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<(bool, String, Option<String>), String> {
     let agent = build_http_agent(proxy_user, proxy_pass)?;
-    let mut timer = |service: &str, url: &str| -> HealthItem {
+    let timer = |service: &str, url: &str| -> HealthItem {
         let started = std::time::Instant::now();
         match agent.get(url).call() {
             Ok(response) => {
