@@ -68,7 +68,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
 struct AcceptAnyClientCert(Arc<rustls::crypto::CryptoProvider>);
 
 impl ClientCertVerifier for AcceptAnyClientCert {
-    fn root_hint_subjects(&self) -> &[rustls::pki_types::DistinguishedName] {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
         &[]
     }
 

@@ -11,19 +11,19 @@ pub fn spawn(
 ) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let bound = listener.local_addr()?.port();
-    let provider = Arc::new(provider);
+    let provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(provider);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let provider = Arc::clone(&provider);
             std::thread::spawn(move || {
-                let _ = handle(stream, &provider);
+                let _ = handle(stream, provider.as_ref());
             });
         }
     });
     Ok(bound)
 }
 
-fn handle(stream: TcpStream, provider: &dyn Fn() -> String) -> std::io::Result<()> {
+fn handle(stream: TcpStream, provider: &(dyn Fn() -> String + Send + Sync)) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut reader = BufReader::new(stream.try_clone()?);

@@ -59,6 +59,31 @@ fn find_sidecar() -> Option<PathBuf> {
     None
 }
 
+fn service_reply(command: &str) -> Option<Result<serde_json::Value, String>> {
+    let raw = service::request_blocking(service::DEFAULT_PIPE_NAME, command).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if value.get("status").and_then(|v| v.as_str()) == Some("ok") {
+        Some(Ok(value))
+    } else {
+        Some(Err(value
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ошибка RoadShieldCoreService")
+            .to_string()))
+    }
+}
+
+fn stop_everything(state: &SidecarState) {
+    if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+        if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let _ = service_reply("TUNNEL_STOP");
+        }
+    }
+    if let Ok(mut guard) = state.child.lock() {
+        let _ = stop_locked(&mut guard, state);
+    }
+}
+
 fn app_data_dir() -> PathBuf {
     std::env::var("APPDATA")
         .map(PathBuf::from)
@@ -278,7 +303,7 @@ fn ensure_config_from_profile() -> Result<PathBuf, String> {
 #[tauri::command]
 fn get_status(state: State<'_, SidecarState>) -> TunnelStatus {
     let mut guard = state.child.lock().expect("sidecar lock");
-    let running = match guard.as_mut() {
+    let mut running = match guard.as_mut() {
         Some(child) => match child.try_wait() {
             Ok(Some(_)) => {
                 *guard = None;
@@ -289,21 +314,38 @@ fn get_status(state: State<'_, SidecarState>) -> TunnelStatus {
         },
         None => false,
     };
-    let uptime = state
-        .started_at
-        .lock()
-        .ok()
-        .and_then(|started| *started)
-        .filter(|_| running)
-        .map(|t| t.elapsed().as_secs())
-        .unwrap_or(0);
+    let mut service_uptime: Option<u64> = None;
+    if !running {
+        if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+            if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                running = true;
+                service_uptime = Some(status.get("uptime_seconds").and_then(|v| v.as_u64()).unwrap_or(0));
+            }
+        }
+    }
+    let uptime = service_uptime.unwrap_or_else(|| {
+        state
+            .started_at
+            .lock()
+            .ok()
+            .and_then(|started| *started)
+            .filter(|_| running)
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
+    });
     TunnelStatus {
         running,
         active_channel: if running {
             state
                 .active_channel
                 .lock()
-                .map(|c| c.clone())
+                .map(|c| {
+                    if c.is_empty() {
+                        "WARP + AmneziaWG → Cloudflare Worker".to_string()
+                    } else {
+                        c.clone()
+                    }
+                })
                 .unwrap_or_else(|_| "WARP + AmneziaWG → Cloudflare Worker".into())
         } else {
             "Не подключено".into()
@@ -330,6 +372,30 @@ fn stop_locked(guard: &mut Option<Child>, state: &SidecarState) -> Result<(), St
 }
 
 fn do_toggle(state: &SidecarState) -> Result<String, String> {
+    if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+        let running = status.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
+        if running {
+            service_reply("TUNNEL_STOP")
+                .ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_STOP".to_string())??;
+            if let Ok(mut channel) = state.active_channel.lock() {
+                channel.clear();
+            }
+            if let Ok(mut started) = state.started_at.lock() {
+                *started = None;
+            }
+            return Ok("Туннель остановлен: RoadShieldCoreService".into());
+        }
+        let cfg = ensure_config_from_profile()?;
+        service_reply(&format!("TUNNEL_START\t{}", cfg.display()))
+            .ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())??;
+        if let Ok(mut channel) = state.active_channel.lock() {
+            *channel = "WARP + AmneziaWG → Cloudflare Worker (service)".into();
+        }
+        if let Ok(mut started) = state.started_at.lock() {
+            *started = Some(Instant::now());
+        }
+        return Ok("Туннель запущен: RoadShieldCoreService".into());
+    }
     let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
     if let Some(child) = guard.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
@@ -375,6 +441,12 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
 }
 
 fn do_fix(state: &SidecarState) -> Result<String, String> {
+    if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+        if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+            service_reply("TUNNEL_STOP")
+                .ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_STOP".to_string())??;
+        }
+    }
     {
         let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
         stop_locked(&mut guard, state)?;
@@ -431,10 +503,12 @@ async fn check_health(proxy_user: Option<String>, proxy_pass: Option<String>) ->
 
 #[tauri::command]
 async fn ping_service() -> Result<String, String> {
-    let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
-    pipe.request("PING")
-        .await
-        .map_err(|e| format!("RoadShieldCoreService недоступна: {e}"))
+    tauri::async_runtime::spawn_blocking(|| {
+        service::request_blocking(service::DEFAULT_PIPE_NAME, "PING")
+    })
+    .await
+    .map_err(|e| format!("RoadShieldCoreService недоступна: {e}"))?
+    .map_err(|e| format!("RoadShieldCoreService недоступна: {e}"))
 }
 
 #[tauri::command]
@@ -687,8 +761,10 @@ pub fn run() {
         .setup(|app| {
             #[cfg(windows)]
             {
-                let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
-                tauri::async_runtime::spawn(async move { pipe.run().await });
+                if service_reply("PING").is_none() {
+                    let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
+                    tauri::async_runtime::spawn(async move { pipe.run().await });
+                }
             }
             let toggle_item = tauri::menu::MenuItem::with_id(
                 app,
@@ -736,7 +812,11 @@ pub fn run() {
                             let _ = window.set_focus();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        let state = app.state::<SidecarState>();
+                        stop_everything(state.inner());
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .build(app)?;

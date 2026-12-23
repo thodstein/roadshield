@@ -41,6 +41,7 @@ if ($Uninstall) {
 if (-not $BinaryPath) {
     $root = Split-Path -Parent $PSScriptRoot
     $candidates = @(
+        (Join-Path $PSScriptRoot "roadshield-core-service.exe"),
         (Join-Path $root "desktop\src-tauri\target\release\roadshield-core-service.exe"),
         (Join-Path $root "roadshield-core-service.exe")
     )

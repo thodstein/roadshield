@@ -28,6 +28,13 @@ jobs:
       - name: Build frontend
         working-directory: desktop
         run: npm run build
+      - name: Build RoadShieldCoreService (Windows service binary)
+        shell: pwsh
+        run: |
+          Push-Location desktop/src-tauri
+          cargo build --release --bin roadshield-core-service
+          Copy-Item target/release/roadshield-core-service.exe binaries/roadshield-core-service.exe -Force
+          Pop-Location
       - name: Build NSIS installer
         working-directory: desktop
         run: npm run tauri -- build --bundles nsis
@@ -38,6 +45,9 @@ jobs:
           $portable = "artifacts/roadshield-portable"
           New-Item -ItemType Directory -Force -Path $portable, "artifacts" | Out-Null
           Copy-Item "$src/roadshield-desktop.exe" $portable -Force
+          Copy-Item "desktop/src-tauri/binaries/roadshield-core-service.exe" $portable -Force
+          Copy-Item "desktop/src-tauri/resources/install-core-service.ps1" $portable -Force
+          Copy-Item "desktop/src-tauri/resources/roadshield-windows-proxy.ps1" $portable -Force
           if (Test-Path "$src/sing-box.exe") {
             Copy-Item "$src/sing-box.exe" $portable -Force
           } else {

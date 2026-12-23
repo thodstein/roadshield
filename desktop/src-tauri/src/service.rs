@@ -4,7 +4,8 @@
 
 #[cfg(windows)]
 mod imp {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use super::TunnelHost;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 
     #[derive(Clone)]
@@ -26,7 +27,13 @@ mod imp {
         pub async fn accept_once(&self) -> std::io::Result<()> {
             let server = ServerOptions::new().create(&self.pipe_name)?;
             server.connect().await?;
-            handle(server).await
+            handle(server, None).await
+        }
+
+        pub async fn accept_once_with(&self, host: &TunnelHost) -> std::io::Result<()> {
+            let server = ServerOptions::new().create(&self.pipe_name)?;
+            server.connect().await?;
+            handle(server, Some(host)).await
         }
 
         pub async fn run(&self) {
@@ -50,20 +57,33 @@ mod imp {
         }
     }
 
-    async fn handle(mut pipe: NamedPipeServer) -> std::io::Result<()> {
-        let mut buffer = [0u8; 512];
-        let read = pipe.read(&mut buffer).await?;
-        let request = String::from_utf8_lossy(&buffer[..read]).trim().to_string();
-        let response = match request.as_str() {
-            "PING" => r#"{"status":"ok","service":"RoadShieldCoreService"}"#.to_string(),
-            other => format!(
+    async fn handle(pipe: NamedPipeServer, host: Option<&TunnelHost>) -> std::io::Result<()> {
+        let (reader, mut writer) = tokio::io::split(pipe);
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await?;
+        let request = line.trim().to_string();
+        let response = if read == 0 {
+            r#"{"status":"error","message":"empty request"}"#.to_string()
+        } else if request == "PING" {
+            r#"{"status":"ok","service":"RoadShieldCoreService"}"#.to_string()
+        } else if let Some(host) = host {
+            host.handle_command(&request)
+        } else {
+            format!(
                 r#"{{"status":"error","message":"unknown command: {}"}}"#,
-                other.replace('"', "'")
-            ),
+                request
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+                    .replace('"', "'")
+                    .replace('\r', " ")
+                    .replace('\n', " ")
+            )
         };
-        pipe.write_all(response.as_bytes()).await?;
-        pipe.write_all(b"\n").await?;
-        pipe.flush().await?;
+        writer.write_all(response.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        writer.flush().await?;
         Ok(())
     }
 }
@@ -110,6 +130,208 @@ pub use imp::PipeService;
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\RoadShieldCore";
 
+/// Process host owned by RoadShieldCoreService: starts/stops sing-box (TUN/wintun requires
+/// elevation) on request from the unprivileged Tauri UI over the Named Pipe.
+pub struct TunnelHost {
+    sing_box: std::path::PathBuf,
+    workdir: std::path::PathBuf,
+    child: std::sync::Mutex<Option<(std::process::Child, std::time::Instant)>>,
+}
+
+impl TunnelHost {
+    pub fn new(sing_box: std::path::PathBuf, workdir: std::path::PathBuf) -> Self {
+        Self {
+            sing_box,
+            workdir,
+            child: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn from_service_exe() -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let sing_box = std::env::var("ROADSHIELD_SINGBOX_PATH")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|candidate| candidate.is_file())
+            .or_else(|| {
+                ["sing-box.exe", "binaries/sing-box.exe"]
+                    .iter()
+                    .map(|relative| exe_dir.join(relative))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or_else(|| exe_dir.join("sing-box.exe"));
+        let workdir = if exe_dir.join("rules").is_dir() {
+            exe_dir.clone()
+        } else {
+            exe_dir
+        };
+        Self::new(sing_box, workdir)
+    }
+
+    fn reap_locked(slot: &mut Option<(std::process::Child, std::time::Instant)>) -> bool {
+        let exited = match slot.as_mut() {
+            Some((child, _)) => !matches!(child.try_wait(), Ok(None)),
+            None => false,
+        };
+        if exited {
+            *slot = None;
+        }
+        slot.is_some()
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        let mut guard = match self.child.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return serde_json::json!({
+                    "status": "error",
+                    "message": "tunnel state lock poisoned"
+                })
+            }
+        };
+        let running = Self::reap_locked(&mut guard);
+        let (pid, uptime_seconds) = match guard.as_ref() {
+            Some((child, started)) => (Some(child.id()), started.elapsed().as_secs()),
+            None => (None, 0),
+        };
+        serde_json::json!({
+            "status": "ok",
+            "running": running,
+            "pid": pid,
+            "uptime_seconds": uptime_seconds,
+            "core": self.sing_box.display().to_string(),
+        })
+    }
+
+    fn start_json(&self, config_path: &str) -> serde_json::Value {
+        let config_path = config_path.trim();
+        if config_path.is_empty()
+            || config_path.contains('\t')
+            || config_path.contains('\r')
+            || config_path.contains('\n')
+        {
+            return serde_json::json!({"status": "error", "message": "invalid config path"});
+        }
+        let config = std::path::Path::new(config_path);
+        if !config.is_file() {
+            return serde_json::json!({
+                "status": "error",
+                "message": format!("config file not found: {config_path}"),
+            });
+        }
+        if !self.sing_box.is_file() {
+            return serde_json::json!({
+                "status": "error",
+                "message": format!("sing-box.exe not found: {}", self.sing_box.display()),
+            });
+        }
+        let mut guard = match self.child.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return serde_json::json!({
+                    "status": "error",
+                    "message": "tunnel state lock poisoned"
+                })
+            }
+        };
+        if Self::reap_locked(&mut guard) {
+            let pid = guard.as_ref().map(|(child, _)| child.id());
+            return serde_json::json!({
+                "status": "ok",
+                "running": true,
+                "already_running": true,
+                "pid": pid,
+            });
+        }
+        match std::process::Command::new(&self.sing_box)
+            .arg("run")
+            .arg("-D")
+            .arg(&self.workdir)
+            .arg("-c")
+            .arg(config)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                let pid = child.id();
+                *guard = Some((child, std::time::Instant::now()));
+                serde_json::json!({"status": "ok", "running": true, "pid": pid})
+            }
+            Err(err) => serde_json::json!({
+                "status": "error",
+                "message": format!("sing-box spawn failed: {err}"),
+            }),
+        }
+    }
+
+    fn stop_json(&self) -> serde_json::Value {
+        let mut guard = match self.child.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return serde_json::json!({
+                    "status": "error",
+                    "message": "tunnel state lock poisoned"
+                })
+            }
+        };
+        let stopped = match guard.take() {
+            Some((mut child, _)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                true
+            }
+            None => false,
+        };
+        serde_json::json!({"status": "ok", "stopped": stopped, "running": false})
+    }
+
+    pub fn handle_command(&self, command: &str) -> String {
+        let trimmed = command.trim();
+        let value = if trimmed == "TUNNEL_STATUS" {
+            self.status_json()
+        } else if trimmed == "TUNNEL_STOP" {
+            self.stop_json()
+        } else if let Some(rest) = trimmed.strip_prefix("TUNNEL_START") {
+            let config = rest.trim_start_matches(|c| c == ' ' || c == '\t');
+            self.start_json(config)
+        } else {
+            serde_json::json!({
+                "status": "error",
+                "message": format!("unknown command: {}", trimmed.chars().take(80).collect::<String>()),
+            })
+        };
+        value.to_string()
+    }
+}
+
+#[cfg(windows)]
+pub fn request_blocking(pipe_name: &str, command: &str) -> std::io::Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_name)?;
+    stream.write_all(format!("{command}\n").as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+#[cfg(not(windows))]
+pub fn request_blocking(_pipe_name: &str, _command: &str) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows Named Pipes are only available on Windows",
+    ))
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -135,5 +357,40 @@ mod tests {
         }
         assert!(response.contains("\"status\":\"ok\""), "unexpected response: {response}");
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn tunnel_host_reports_status_and_rejects_bad_requests() {
+        let host = TunnelHost::new(
+            std::path::PathBuf::from("missing-sing-box.exe"),
+            std::path::PathBuf::from("."),
+        );
+        let status: serde_json::Value =
+            serde_json::from_str(&host.handle_command("TUNNEL_STATUS")).expect("status json");
+        assert_eq!(status["status"], "ok");
+        assert_eq!(status["running"], false);
+        let empty: serde_json::Value =
+            serde_json::from_str(&host.handle_command("TUNNEL_START\t")).expect("empty json");
+        assert_eq!(empty["status"], "error");
+        let missing = std::env::temp_dir().join("roadshield-missing-config.json");
+        let missing_reply: serde_json::Value = serde_json::from_str(&host.handle_command(&format!(
+            "TUNNEL_START\t{}",
+            missing.display()
+        )))
+        .expect("missing json");
+        assert_eq!(missing_reply["status"], "error");
+        let unknown: serde_json::Value =
+            serde_json::from_str(&host.handle_command("NOPE")).expect("unknown json");
+        assert_eq!(unknown["status"], "error");
+        let stopped: serde_json::Value =
+            serde_json::from_str(&host.handle_command("TUNNEL_STOP")).expect("stop json");
+        assert_eq!(stopped["status"], "ok");
+        assert_eq!(stopped["running"], false);
+    }
+
+    #[test]
+    fn blocking_client_reports_missing_service() {
+        let name = format!(r"\\.\pipe\RoadShieldMissing{}", std::process::id());
+        assert!(request_blocking(&name, "PING").is_err());
     }
 }

@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 mod windows_service_impl {
-    use roadshield_desktop_lib::service::{PipeService, DEFAULT_PIPE_NAME};
+    use roadshield_desktop_lib::service::{PipeService, TunnelHost, DEFAULT_PIPE_NAME};
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -53,10 +53,11 @@ mod windows_service_impl {
             .enable_all()
             .build()?;
         let pipe = PipeService::new(DEFAULT_PIPE_NAME);
+        let host = TunnelHost::from_service_exe();
         runtime.block_on(async {
             let serve = async {
                 loop {
-                    if let Err(err) = pipe.accept_once().await {
+                    if let Err(err) = pipe.accept_once_with(&host).await {
                         if !err.to_string().is_empty() {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
@@ -73,6 +74,7 @@ mod windows_service_impl {
                 _ = wait_stop => {},
             }
         });
+        let _ = host.handle_command("TUNNEL_STOP");
 
         status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
