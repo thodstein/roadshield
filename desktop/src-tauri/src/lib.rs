@@ -861,9 +861,10 @@ async fn sync_as_client(
     sync::validate_pin(&pin)?;
     let profile = load_saved_sync_profile()?;
     let meta_path = sync_meta_file();
+    let worker_meta_path = meta_path.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<sync::SyncRecord>, ProfileInput, Vec<String>, profile_sync::SyncMetaFile, String), String> {
         let now = sync_now_secs();
-        let meta = profile_sync::load_meta(&meta_path);
+        let meta = profile_sync::load_meta(&worker_meta_path);
         let records = profile_sync::build_local_records(&profile, &meta, now);
         let identity = sync::PairingIdentity::generate();
         let stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
@@ -902,9 +903,10 @@ async fn sync_as_server(
     sync::validate_pin(&pin)?;
     let profile = load_saved_sync_profile()?;
     let meta_path = sync_meta_file();
+    let worker_meta_path = meta_path.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<sync::SyncRecord>, ProfileInput, Vec<String>, profile_sync::SyncMetaFile, String), String> {
         let now = sync_now_secs();
-        let meta = profile_sync::load_meta(&meta_path);
+        let meta = profile_sync::load_meta(&worker_meta_path);
         let records = profile_sync::build_local_records(&profile, &meta, now);
         let identity = sync::PairingIdentity::generate();
         let listener = std::net::TcpListener::bind(("0.0.0.0", port.unwrap_or(sync::SYNC_PORT)))

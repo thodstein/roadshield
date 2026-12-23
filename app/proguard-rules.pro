@@ -17,6 +17,11 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 
+# EdDSA-Java (Ed25519 signatures for local Wi-Fi sync handshake)
+-keep class net.i2p.crypto.eddsa.** { *; }
+-dontwarn net.i2p.crypto.eddsa.**
+-dontwarn sun.security.x509.**
+
 # libbox (sing-box gomobile AAR, AmneziaWG build) — keep generated Java bindings.
 -keep class libbox.** { *; }
 -keep interface libbox.** { *; }
