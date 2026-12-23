@@ -589,7 +589,7 @@ mod tests {
             let (stream, _) = listener.accept().expect("accept");
             let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
             let mut tls = crate::tls::accept(stream, &tls_identity).expect("tls accept");
-            let result = perform_sync_server_with_iters(&mut tls, &server_identity, server_local, "123456", 2_000, 2_000);
+            let result = perform_sync_server_with_iters(&mut tls, &server_identity, server_local, "123456", 2_000, 10_000);
             let version = tls.conn.protocol_version();
             tls.conn.send_close_notify();
             let _ = std::io::Write::flush(&mut tls);
@@ -606,7 +606,7 @@ mod tests {
         let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
         let mut tls = crate::tls::connect(stream, &tls_identity).expect("tls connect");
         let (client_merged, client_pin) =
-            perform_sync_client_with_iters(&mut tls, &client_identity, client_local.clone(), "123456", 2_000, 2_000)
+            perform_sync_client_with_iters(&mut tls, &client_identity, client_local.clone(), "123456", 2_000, 10_000)
                 .expect("client sync");
         assert_eq!(tls.conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
         let (server_result, server_version) = server.join().expect("server thread");
@@ -641,7 +641,7 @@ mod tests {
                 value: serde_json::json!("server-secret"),
                 updated_at: 1,
             }];
-            perform_sync_server_with_iters(&mut stream, &server_identity, server_local, "123456", 1_000, 1_000)
+            perform_sync_server_with_iters(&mut stream, &server_identity, server_local, "123456", 1_000, 10_000)
         });
         let client_identity = PairingIdentity::generate();
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -653,7 +653,7 @@ mod tests {
             vec![SyncRecord { key: "domains".into(), value: serde_json::json!("client-only"), updated_at: 2 }],
             "654321",
             1_000,
-            1_000,
+            10_000,
         );
         drop(stream);
         assert!(client_result.is_err(), "wrong PIN must fail client proof verification");
