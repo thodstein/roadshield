@@ -138,3 +138,11 @@
 - **Проверка:** CI run `51207894937` (commit `6bc1b73`) — все 4 job'а success; Desktop: `npm run build`, `cargo check`, `cargo test` → **28 passed**; локально `desktop: npm run build` PASS; gates PASS (116 файлов); vpn-toolkit 51/51.
 - **Грабли:** `wintun.net` крайне медленный на этой машине; `sing-box-ext-build` релиз `latest` — rolling-тег, SHA256SUMS содержит актуальный хеш; проверять перед скачиванием. В Rust `windows-sys` `LocalFree` импортирован из `Win32::System::Memory` и успешно компилируется на windows-latest.
 - **Последствие:** остались mDNS/mTLS-транспорт синхронизации, Windows-служба `RoadShieldCoreService` (регистрация сервиса), трей/горячая клавиша/сон/упаковка MSI/NSIS+portable, `wintun.dll`, `libbox.aar` и device smoke test.
+
+## 2026-12-23 — Desktop: локальная синхронизация TCP + sidecar workdir
+
+- **Факт:** `sync.rs` реализует `perform_sync_client`/`perform_sync_server` по TCP (порт `SYNC_PORT = 45873`): клиент шлёт `SyncHandshake { nonce(16), public_key(32), signature(64) }` (Ed25519), сервер проверяет подпись и отвечает своим handshake на тот же nonce; обе стороны выводят PIN `pairing_pin(client_pub, server_pub, nonce)`; клиент отправляет записи в `.rshield` (PBKDF2 100k + AES-256-GCM), сервер расшифровывает, делает `merge_records`, возвращает объединённый набор в `.rshield`; клиент расшифровывает и мержит. Фреймы: 4 байта big-endian длина + JSON/бинарь (лимит 4 МБ). Тест `sync::tests::tcp_sync_exchange_merges_records_and_verifies_pairing` поднимает `TcpListener` на `127.0.0.1:0`.
+- **Факт:** Tauri-команды `sync_as_client(host, port?, local_json)` и `sync_as_server(port?, local_json, timeout_secs?)` (`spawn_blocking`, accept с таймаутом через nonblocking-цикл), UI-секция «Локальная синхронизация» на вкладке «Синхр.».
+- **Факт:** `toggle_tunnel` запускает `sing-box.exe run -D <каталог sidecar> -c <config>`, чтобы `./rules/*.srs` резолвились из `binaries/rules`; `sing-box.exe` и правила лежат локально (gitignored), `wintun.dll` не скачан из-за таймаута wintun.net.
+- **Проверка:** CI run `51209714923` (commit `eb7d334`) — все 4 job'а success; локально `desktop: npm run build` PASS; gates PASS (116 файлов); vpn-toolkit 51/51.
+- **Отличие от ТЗ:** транспорт синхронизации — TCP + Ed25519 + PIN-шифрование `.rshield`, без TLS 1.3/mTLS и без mDNS-обнаружения (остаются следующими шагами).
