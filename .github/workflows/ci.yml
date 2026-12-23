@@ -130,6 +130,14 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run build
+      - name: Build RoadShieldCoreService binary for Tauri resources
+        if: steps.detect.outputs.present == 'true'
+        working-directory: desktop/src-tauri
+        shell: bash
+        run: |
+          cargo build --bin roadshield-core-service
+          mkdir -p binaries
+          cp target/debug/roadshield-core-service.exe binaries/roadshield-core-service.exe
       - name: Cargo check & test
         if: steps.detect.outputs.present == 'true'
         working-directory: desktop/src-tauri

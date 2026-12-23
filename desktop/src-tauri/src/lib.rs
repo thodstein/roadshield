@@ -172,6 +172,27 @@ fn load_profile() -> Result<String, String> {
     String::from_utf8(raw).map_err(|e| e.to_string())
 }
 
+fn toggle_tray_mode() -> String {
+    let raw = match load_profile() {
+        Ok(raw) => raw,
+        Err(err) => return format!("Режим не изменён: {err}"),
+    };
+    let mut profile: ProfileInput = match serde_json::from_str(&raw) {
+        Ok(profile) => profile,
+        Err(err) => return format!("Режим не изменён: {err}"),
+    };
+    profile.full_tunnel_mode = !profile.full_tunnel_mode;
+    let label = if profile.full_tunnel_mode { "Весь трафик" } else { "Умный" };
+    let json = match serde_json::to_string(&profile) {
+        Ok(json) => json,
+        Err(err) => return format!("Режим не изменён: {err}"),
+    };
+    match save_profile(json) {
+        Ok(_) => format!("Режим: {label}"),
+        Err(err) => format!("Режим не изменён: {err}"),
+    }
+}
+
 #[tauri::command]
 fn profile_configured() -> bool {
     profile_file().is_file()
@@ -780,13 +801,20 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let mode_item = tauri::menu::MenuItem::with_id(
+                app,
+                "mode",
+                "Режим: Умный / Весь трафик",
+                true,
+                None::<&str>,
+            )?;
             let show_item =
                 tauri::menu::MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)?;
             let quit_item =
                 tauri::menu::MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
             let menu = tauri::menu::Menu::with_items(
                 app,
-                &[&toggle_item, &fix_item, &show_item, &quit_item],
+                &[&toggle_item, &fix_item, &mode_item, &show_item, &quit_item],
             )?;
             let icon = tauri::image::Image::new_owned(
                 include_bytes!("../icons/icon_rgba.bin").to_vec(),
@@ -805,6 +833,9 @@ pub fn run() {
                     "fix" => {
                         let state = app.state::<SidecarState>();
                         let _ = do_fix(state.inner());
+                    }
+                    "mode" => {
+                        let _ = toggle_tray_mode();
                     }
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {

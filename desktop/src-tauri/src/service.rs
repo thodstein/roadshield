@@ -25,13 +25,13 @@ mod imp {
         }
 
         pub async fn accept_once(&self) -> std::io::Result<()> {
-            let server = ServerOptions::new().create(&self.pipe_name)?;
+            let server = create_server(&self.pipe_name)?;
             server.connect().await?;
             handle(server, None).await
         }
 
         pub async fn accept_once_with(&self, host: &TunnelHost) -> std::io::Result<()> {
-            let server = ServerOptions::new().create(&self.pipe_name)?;
+            let server = create_server(&self.pipe_name)?;
             server.connect().await?;
             handle(server, Some(host)).await
         }
@@ -55,6 +55,50 @@ mod imp {
             reader.read_line(&mut line).await?;
             Ok(line.trim().to_string())
         }
+    }
+
+    /// Creates the pipe with an explicit DACL so an unelevated interactive user can talk to
+    /// RoadShieldCoreService (LocalSystem default DACL would deny access), while remote clients
+    /// remain rejected and only SYSTEM/Administrators get full control.
+    fn create_server(pipe_name: &str) -> std::io::Result<NamedPipeServer> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+        let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        let mut options = ServerOptions::new();
+        options.reject_remote_clients(true);
+        if ok == 0 || descriptor.is_null() {
+            return options.create(pipe_name);
+        }
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = unsafe {
+            options.create_with_security_attributes_raw(
+                pipe_name,
+                &mut attrs as *mut SECURITY_ATTRIBUTES as *mut c_void,
+            )
+        };
+        unsafe {
+            LocalFree(descriptor);
+        }
+        result
     }
 
     async fn handle(pipe: NamedPipeServer, host: Option<&TunnelHost>) -> std::io::Result<()> {
