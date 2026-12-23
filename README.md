@@ -101,32 +101,37 @@ npm run deploy
 
 Реализовано в `desktop/` (Rust + Tauri v2, React + TypeScript + Tailwind, окно 420×680):
 
-- **Профиль и ядро:** поля WARP (private key, IPv6, endpoint, jc/jmin/jmax, reserved), Cloudflare Worker (host/domain, UUID, ProxyIP), Smart DNS, Clash secret, раздача прокси, режимы «Умный/Весь трафик», Data Saver, AI Geo-Leak Guard, YouTube-канал, пользовательские домены и `.exe`-процессы. Профиль сохраняется в `%APPDATA%\RoadShield\profile.dpapi` (DPAPI), конфиг `sing-box` генерируется детерминированно (`config.rs`) с `process_name` Split Tunneling (`Telegram.exe`, `Antigravity.exe`, выбранные `.exe`); sidecar запускается `sing-box.exe run -D <sidecar dir> -c config.json`.
+- **Профиль и ядро:** поля WARP (private key, IPv6, endpoint, jc/jmin/jmax, reserved), Cloudflare Worker (host/domain, UUID, ProxyIP), Smart DNS, Clash secret, раздача прокси, режимы «Умный/Весь трафик», Data Saver, AI Geo-Leak Guard, YouTube-канал, пользовательские домены и `.exe`-процессы. Профиль сохраняется в `%APPDATA%\RoadShield\profile.dpapi` (DPAPI); при включённой защите Windows Hello доступ к ключам/бэкапам требует `UserConsentVerifier`. Конфиг `sing-box` генерируется детерминированно (`config.rs`) с `process_name` Split Tunneling (`Telegram.exe`, `Antigravity.exe`, выбранные `.exe`); sidecar запускается `sing-box.exe run -D <sidecar dir> -c <config>`.
 - **Диагностика:** «Светофор» 5 сервисов через локальный mixed-proxy `127.0.0.1:10808`, Claude Safety, IP & DNS Audit, Live Domain Sniffer (Clash API), многопоточный сканер WARP (топ-5, ≤300 мс, бюджет 4 с, Smart Quarantine 24 ч, Network-Aware Profiles), FailoverEngine (WARP → Worker → Smart DNS → ручной, ≤8 с), обновление `.srs` через туннель с SHA-256, генератор PAC и команда PowerShell.
-- **Синхронизация:** mDNS `_roadshield-sync._tcp.local.` (advertise + discover), TCP `:45873` с Ed25519-handshake, 6-значным PIN и шифрованием `.rshield` (PBKDF2 + AES-256-GCM, совместим с Android), двусторонний merge по timestamp.
-- **Безопасность:** DPAPI (`CryptProtectData`/`CryptUnprotectData`), Windows Hello (`UserConsentVerifier`), `.rshield`-бэкап.
-- **Системная интеграция:** системный трей с меню (подключить/отключить, починить связь, показать окно, выход), глобальная горячая клавиша `Ctrl+Alt+R`, автоперезапуск туннеля после выхода из сна, Named Pipe IPC `RoadShieldCoreService` (`\\.\pipe\RoadShieldCore`).
+- **Служба `RoadShieldCoreService`:** отдельный workspace-крейт `desktop/src-tauri/core-service` (Windows SCM-служба, `windows-service`), Named Pipe `\\.\pipe\RoadShieldCore` с явным DACL (SYSTEM/Administrators + SID пользователя из `--allowed-sid`); принимает только валидированные конфиги схемы RoadShield, копирует их в защищённый `%ProgramData%\RoadShield` и запускает `sing-box.exe` от LocalSystem без повторных UAC. Установка: `scripts/install-core-service.ps1` (копирует бинарник и зависимости в `Program Files\RoadShieldCore`, выставляет ACL, проверяет опциональный SHA-256, регистрирует службу).
+- **Fallback без администратора:** локальный запуск `sing-box.exe` из каталога приложения + `scripts/roadshield-windows-proxy.ps1` (`HKCU\...\Internet Settings`), локальный PAC-сервер `127.0.0.1:10809/proxy.pac` (fail-closed при ошибке генерации, лимит одновременных соединений) и mixed-proxy `127.0.0.1:10808`.
+- **Синхронизация:** mDNS `_roadshield-sync._tcp.local.` (advertise + discover), TLS 1.3 + Ed25519 + разовый 6-значный PIN с HMAC-подтверждением обеих сторон (PBKDF2 600k), зашифрованный `.rshield` (AES-256-GCM, ключ сессии выводится из PIN-транспорта), двусторонний merge по timestamp с отсечением записей из будущего.
+- **Системная интеграция:** системный трей с меню (подключить/отключить, починить связь, режим, показать окно, выход), глобальная горячая клавиша `Ctrl+Alt+R`, автоперезапуск туннеля после выхода из сна, очистка системного прокси при отключении/выходе.
 
 ### Сборка Desktop
 
 ```powershell
-# 1. Sidecar sing-box (AmneziaWG-сборка) + wintun.dll + правила .srs (каталог в .gitignore)
+# 1. Sidecar sing-box (AmneziaWG-сборка) + wintun.dll + правила .srs (каталог в .gitignore; SHA-256 закреплены в скрипте)
 powershell -ExecutionPolicy Bypass -File .\scripts\fetch-desktop-binaries.ps1
 
-# 2. Frontend и приложение
+# 2. Frontend, служба и приложение
 cd desktop
 npm install
 npm run build
+cd src-tauri
+cargo build --release -p roadshield-core-service --bin roadshield-core-service
+cd ..
 npm run tauri -- build --bundles nsis
 ```
 
-Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow): артефакт `roadshield-desktop-installer` содержит `RoadShield_1.2.1_x64-setup.exe` и `roadshield-portable.zip`. Проверено: run `51315929908` — success (артефакт ~81 МБ).
+Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow): артефакт `roadshield-desktop-installer` содержит `RoadShield_1.2.1_x64-setup.exe` (~22.6 МБ), `roadshield-portable.zip` (~32.7 МБ с `roadshield-core-service.exe`, `install-core-service.ps1`, `roadshield-windows-proxy.ps1`, `sing-box.exe`, `wintun.dll`, 6 `.srs`). Проверено: run `51407405960` — success; portable-приложение запущено на Windows, PAC-сервер `127.0.0.1:10809/proxy.pac` ответил 200 и процесс завершился чисто.
 
 ### Требования и ограничения Desktop
 
-- Полный TUN-режим требует прав администратора/установленной службы; без них доступен fallback через системный прокси Windows (`scripts/roadshield-windows-proxy.ps1`).
-- Транспорт синхронизации — TCP + Ed25519 + PIN-шифрование `.rshield` (без TLS 1.3/mTLS); обнаружение — mDNS.
-- `libbox.aar` (Android) требует сборки AmneziaWG-форка sing-box через gomobile/NDK; см. `PROGRESS.md`.
+- Полный TUN-режим требует прав администратора (установленная служба `RoadShieldCoreService`); без неё доступен fallback через системный прокси Windows и локальный sidecar.
+- Android-сторона локальной mDNS/mTLS-синхронизации (клиент на смартфоне) пока не реализована: на Android доступны ручной экспорт/импорт `.rshield`; Desktop-протокол и mDNS/mTLS-транспорт готовы.
+- Реальные ключи WARP/Worker не входят в репозиторий; сквозной туннель требует ввода профиля в UI.
+- Release APK подписывается только при заданных `ROADSHIELD_KEYSTORE_*`/GitHub Secrets; эфемерная подпись (v2) проверена локально, production-keystore — внешний шаг.
 
 ## Жёсткие правила
 
