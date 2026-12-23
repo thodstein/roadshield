@@ -135,7 +135,7 @@ jobs:
         working-directory: desktop/src-tauri
         shell: bash
         run: |
-          cargo build --bin roadshield-core-service
+          cargo build -p roadshield-core-service --bin roadshield-core-service
           mkdir -p binaries
           cp target/debug/roadshield-core-service.exe binaries/roadshield-core-service.exe
       - name: Cargo check & test
@@ -143,5 +143,5 @@ jobs:
         working-directory: desktop/src-tauri
         shell: bash
         run: |
-          cargo check
-          cargo test
+          cargo check --workspace
+          cargo test --workspace

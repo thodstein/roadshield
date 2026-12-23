@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 mod windows_service_impl {
-    use roadshield_desktop_lib::service::{PipeService, TunnelHost, DEFAULT_PIPE_NAME};
+    use roadshield_core_service::{PipeService, TunnelHost, DEFAULT_PIPE_NAME};
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;

@@ -6,7 +6,7 @@ pub mod mdns;
 pub mod pac;
 pub mod pac_server;
 pub mod platform;
-pub mod service;
+pub use roadshield_core_service as service;
 pub mod sync;
 pub mod tls;
 pub mod warp;

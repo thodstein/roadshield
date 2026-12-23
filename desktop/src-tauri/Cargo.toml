@@ -1,3 +1,7 @@
+[workspace]
+members = ["core-service"]
+resolver = "2"
+
 [package]
 name = "roadshield-desktop"
 version = "1.2.1"
@@ -14,16 +18,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "roadshield-desktop"
 path = "src/main.rs"
 
-[[bin]]
-name = "roadshield-core-service"
-path = "src/bin/roadshield_core_service.rs"
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
+roadshield-core-service = { path = "core-service" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "io-util", "sync", "time"] }
@@ -39,6 +40,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = "0.13"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
 windows = { version = "0.58", features = ["Security_Credentials_UI", "Foundation"] }
-windows-service = "0.8"

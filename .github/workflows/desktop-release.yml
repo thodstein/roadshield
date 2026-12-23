@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           Push-Location desktop/src-tauri
-          cargo build --release --bin roadshield-core-service
+          cargo build --release -p roadshield-core-service --bin roadshield-core-service
           Copy-Item target/release/roadshield-core-service.exe binaries/roadshield-core-service.exe -Force
           Pop-Location
       - name: Build NSIS installer

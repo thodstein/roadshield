@@ -1,0 +1,24 @@
+[package]
+name = "roadshield-core-service"
+version = "1.2.1"
+description = "RoadShieldCoreService - Windows SCM service hosting local Named Pipe IPC and sing-box TUN"
+authors = ["RoadShield"]
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+[lib]
+name = "roadshield_core_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "roadshield-core-service"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "io-util", "sync", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
+windows-service = "0.8"
