@@ -374,6 +374,7 @@ pub fn check_claude_safety(proxy_user: Option<&str>, proxy_pass: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn audit_parsers_handle_valid_and_broken_json() {
