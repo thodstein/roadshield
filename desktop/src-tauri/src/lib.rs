@@ -248,6 +248,9 @@ fn hello_lock_state() -> bool {
 }
 
 fn toggle_tray_mode() -> String {
+    if let Err(err) = require_hello() {
+        return format!("Режим не изменён: {err}");
+    }
     let raw = match load_profile_raw() {
         Ok(raw) => raw,
         Err(err) => return format!("Режим не изменён: {err}"),
@@ -510,10 +513,9 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         }
         require_hello()?;
         let cfg = ensure_config_from_profile()?;
-        let result = service_reply(&format!("TUNNEL_START\t{}", cfg.display()))
-            .ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())?;
+        let response = service_reply(&format!("TUNNEL_START\t{}", cfg.display()));
         let _ = std::fs::remove_file(&cfg);
-        result?;
+        response.ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())??;
         if let Ok(mut channel) = state.active_channel.lock() {
             *channel = "WARP + AmneziaWG → Cloudflare Worker (service)".into();
         }
@@ -547,7 +549,7 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
     } else {
         base_dir
     };
-    let child = Command::new(&sidecar)
+    let child_result = Command::new(&sidecar)
         .arg("run")
         .arg("-D")
         .arg(&workdir)
@@ -556,8 +558,14 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить sing-box.exe: {e}"))?;
+        .spawn();
+    let child = match child_result {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = std::fs::remove_file(&cfg);
+            return Err(format!("Не удалось запустить sing-box.exe: {err}"));
+        }
+    };
     *guard = Some(child);
     let cleanup_cfg = cfg.clone();
     std::thread::spawn(move || {
@@ -679,12 +687,20 @@ async fn run_ip_dns_audit(proxy_user: Option<String>, proxy_pass: Option<String>
 
 #[tauri::command]
 async fn fetch_sniffer(clash_secret: String) -> Result<Vec<SniffedDomain>, String> {
+    let secret = if clash_secret.trim().is_empty() {
+        let raw = load_profile_raw()?;
+        let profile: ProfileInput =
+            serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
+        profile.clash_secret
+    } else {
+        clash_secret
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        LiveDomainSniffer::fetch_from_clash_api(&clash_secret, now)
+        LiveDomainSniffer::fetch_from_clash_api(&secret, now)
     })
     .await
     .map_err(|e| format!("sniffer failed: {e}"))?
@@ -796,8 +812,9 @@ fn open_rshield_backup(container_b64: String, password: String) -> Result<String
 fn merge_sync_payloads(local_json: String, remote_json: String) -> Result<String, String> {
     let local: Vec<sync::SyncRecord> =
         serde_json::from_str(&local_json).map_err(|e| format!("local records: {e}"))?;
-    let remote: Vec<sync::SyncRecord> =
+    let mut remote: Vec<sync::SyncRecord> =
         serde_json::from_str(&remote_json).map_err(|e| format!("remote records: {e}"))?;
+    sync::sanitize_records(&mut remote);
     serde_json::to_string(&sync::merge_records(local, remote)).map_err(|e| e.to_string())
 }
 
@@ -927,6 +944,7 @@ pub fn run() {
         )
         .manage(SidecarState::default())
         .setup(|app| {
+            let _ = std::fs::remove_file(generated_config_file());
             let toggle_item = tauri::menu::MenuItem::with_id(
                 app,
                 "toggle",
@@ -1004,6 +1022,12 @@ pub fn run() {
             }
             spawn_resume_watcher(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_status,

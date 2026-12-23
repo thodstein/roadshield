@@ -35,8 +35,16 @@ if (-not $isAdmin) {
 
 function Set-ProtectedAcl {
     param([string]$Path)
+    & icacls.exe $Path "/setowner" "*S-1-5-18" | Out-Null
     & icacls.exe $Path "/inheritance:r" "/grant:r" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls не смог выставить ACL для $Path" }
+}
+
+function Set-PrivateAcl {
+    param([string]$Path)
+    & icacls.exe $Path "/setowner" "*S-1-5-18" | Out-Null
+    & icacls.exe $Path "/inheritance:r" "/grant:r" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls не смог выставить приватный ACL для $Path" }
 }
 
 if ($Uninstall) {
@@ -84,6 +92,9 @@ if ($existing) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Set-ProtectedAcl -Path $InstallDir
+$dataDir = Join-Path $InstallDir "data"
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+Set-PrivateAcl -Path $dataDir
 $destExe = Join-Path $InstallDir "roadshield-core-service.exe"
 Copy-Item $sourceExe $destExe -Force
 foreach ($dependency in @("sing-box.exe", "wintun.dll")) {

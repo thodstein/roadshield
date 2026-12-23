@@ -173,7 +173,12 @@ pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8])
 
 /// Generates a one-time 6-digit pairing PIN; the user enters it on the peer device.
 pub fn generate_pin() -> String {
-    format!("{:06}", OsRng.next_u32() % 1_000_000)
+    loop {
+        let value = OsRng.next_u32();
+        if value < 4_294_000_000 {
+            return format!("{:06}", value % 1_000_000);
+        }
+    }
 }
 
 pub fn validate_pin(pin: &str) -> Result<(), String> {
@@ -289,6 +294,10 @@ fn sanitize_remote_records(records: &mut Vec<SyncRecord>) {
             && record.key.len() <= 128
             && record.updated_at <= max_allowed
     });
+}
+
+pub fn sanitize_records(records: &mut Vec<SyncRecord>) {
+    sanitize_remote_records(records);
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

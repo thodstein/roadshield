@@ -26,10 +26,11 @@ core-warp/           # X25519, WARP-регистрация, AmneziaWG-пресе
 core-health/         # Светофор, Claude Safety, «Починить связь», IP & DNS Audit, сниффер, .srs, PAC-сервер
 core-storage/        # Keystore, .rshield (PBKDF2 + AES-256-GCM), маскирование логов, DataStore
 worker/              # Cloudflare Worker (TypeScript) + wrangler.toml + README по деплою
-scripts/             # vpn-gates.mjs, test-vpn-toolkit.mjs, roadshield-windows-proxy.ps1, setup-dev-env.ps1
+desktop/             # Windows-компаньон: Tauri v2 (React+TS+Tailwind), Rust-ядро, core-service (SCM + Named Pipes)
+scripts/             # vpn-gates.mjs, test-vpn-toolkit.mjs, PowerShell-скрипты сборки/установки, roadshield-windows-proxy.ps1
 docs/                # requirements/ (ТЗ), reference/ (эталоны), AGENTS-MEMORY.md
 .opencode/           # агенты, команды (/max, /stage, /check …), навыки, плагин vpn-toolkit
-.github/workflows/   # CI (push/PR) и Build (сборка по кнопке workflow_dispatch)
+.github/workflows/   # CI (push/PR), Build (кнопка) и Desktop Release (NSIS + portable)
 ```
 
 ## Быстрый старт
@@ -80,8 +81,9 @@ $env:ROADSHIELD_KEY_PASSWORD = '<пароль ключа>'
 
 ### CI и сборка по кнопке
 
-- **CI** (`.github/workflows/ci.yml`): на `push`/`pull_request` — гейты и self-test `vpn-toolkit`, `worker: npm run typecheck`, Android `testDebugUnitTest assembleDebug assembleRelease` с загрузкой APK-артефактов, опционально desktop (если появится `desktop/src-tauri/Cargo.toml`).
+- **CI** (`.github/workflows/ci.yml`): на `push`/`pull_request` — гейты и self-test `vpn-toolkit`, `worker: npm run typecheck`, Android `testDebugUnitTest assembleDebug assembleRelease` с загрузкой APK-артефактов и Desktop job на `windows-latest` (сборка `roadshield-core-service`, `cargo check/test --workspace`, `npm run build`).
 - **Build (manual)** (`.github/workflows/build.yml`): кнопка **Run workflow** (`workflow_dispatch`) — собирает debug APK и (опционально) release APK, прикладывает их к артефактам `roadshield-apk-<run_number>`.
+- **Desktop Release** (`.github/workflows/desktop-release.yml`): кнопка **Run workflow** — собирает `roadshield-core-service.exe`, NSIS-установщик и portable zip; артефакт `roadshield-desktop-installer`.
 
 ## Деплой Cloudflare Worker
 
@@ -103,7 +105,7 @@ npm run deploy
 
 - **Профиль и ядро:** поля WARP (private key, IPv6, endpoint, jc/jmin/jmax, reserved), Cloudflare Worker (host/domain, UUID, ProxyIP), Smart DNS, Clash secret, раздача прокси, режимы «Умный/Весь трафик», Data Saver, AI Geo-Leak Guard, YouTube-канал, пользовательские домены и `.exe`-процессы. Профиль сохраняется в `%APPDATA%\RoadShield\profile.dpapi` (DPAPI); при включённой защите Windows Hello доступ к ключам/бэкапам требует `UserConsentVerifier`. Конфиг `sing-box` генерируется детерминированно (`config.rs`) с `process_name` Split Tunneling (`Telegram.exe`, `Antigravity.exe`, выбранные `.exe`); sidecar запускается `sing-box.exe run -D <sidecar dir> -c <config>`.
 - **Диагностика:** «Светофор» 5 сервисов через локальный mixed-proxy `127.0.0.1:10808`, Claude Safety, IP & DNS Audit, Live Domain Sniffer (Clash API), многопоточный сканер WARP (топ-5, ≤300 мс, бюджет 4 с, Smart Quarantine 24 ч, Network-Aware Profiles), FailoverEngine (WARP → Worker → Smart DNS → ручной, ≤8 с), обновление `.srs` через туннель с SHA-256, генератор PAC и команда PowerShell.
-- **Служба `RoadShieldCoreService`:** отдельный workspace-крейт `desktop/src-tauri/core-service` (Windows SCM-служба, `windows-service`), Named Pipe `\\.\pipe\RoadShieldCore` с явным DACL (SYSTEM/Administrators + SID пользователя из `--allowed-sid`); принимает только валидированные конфиги схемы RoadShield, копирует их в защищённый `%ProgramData%\RoadShield` и запускает `sing-box.exe` от LocalSystem без повторных UAC. Установка: `scripts/install-core-service.ps1` (копирует бинарник и зависимости в `Program Files\RoadShieldCore`, выставляет ACL, проверяет опциональный SHA-256, регистрирует службу).
+- **Служба `RoadShieldCoreService`:** отдельный workspace-крейт `desktop/src-tauri/core-service` (Windows SCM-служба, `windows-service`), Named Pipe `\\.\pipe\RoadShieldCore` с явным DACL (SYSTEM/Administrators + SID пользователя из `--allowed-sid`); принимает только валидированные конфиги схемы RoadShield, копирует их в защищённый `Program Files\RoadShieldCore\data` (владелец SYSTEM, ACL только SYSTEM/Administrators, запрет reparse point) и запускает `sing-box.exe` от LocalSystem без повторных UAC. Установка: `scripts/install-core-service.ps1` (копирует бинарник и зависимости в `Program Files\RoadShieldCore`, выставляет ACL, проверяет опциональный SHA-256, регистрирует службу).
 - **Fallback без администратора:** локальный запуск `sing-box.exe` из каталога приложения + `scripts/roadshield-windows-proxy.ps1` (`HKCU\...\Internet Settings`), локальный PAC-сервер `127.0.0.1:10809/proxy.pac` (fail-closed при ошибке генерации, лимит одновременных соединений) и mixed-proxy `127.0.0.1:10808`.
 - **Синхронизация:** mDNS `_roadshield-sync._tcp.local.` (advertise + discover), TLS 1.3 + Ed25519 + разовый 6-значный PIN с HMAC-подтверждением обеих сторон (PBKDF2 600k), зашифрованный `.rshield` (AES-256-GCM, ключ сессии выводится из PIN-транспорта), двусторонний merge по timestamp с отсечением записей из будущего.
 - **Системная интеграция:** системный трей с меню (подключить/отключить, починить связь, режим, показать окно, выход), глобальная горячая клавиша `Ctrl+Alt+R`, автоперезапуск туннеля после выхода из сна, очистка системного прокси при отключении/выходе.

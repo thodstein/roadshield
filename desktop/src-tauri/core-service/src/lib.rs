@@ -30,10 +30,16 @@ pub fn set_allowed_sid(sid: String) {
 }
 
 fn pipe_trustee() -> String {
-    ALLOWED_SID
-        .get()
-        .cloned()
-        .unwrap_or_else(|| "IU".to_string())
+    if let Some(sid) = ALLOWED_SID.get() {
+        return sid.clone();
+    }
+    if cfg!(test) {
+        // Unit tests run as the same user as the in-process test client.
+        "IU".to_string()
+    } else {
+        // Fail closed for service runs without --allowed-sid: only SYSTEM/Administrators.
+        "BA".to_string()
+    }
 }
 
 #[cfg(windows)]
@@ -120,7 +126,10 @@ mod imp {
         let mut options = ServerOptions::new();
         options.reject_remote_clients(true);
         if ok == 0 || descriptor.is_null() {
-            return options.create(pipe_name);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "failed to build pipe security descriptor",
+            ));
         }
         let mut attrs = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -486,26 +495,47 @@ impl TunnelHost {
 }
 
 fn service_data_dir() -> PathBuf {
-    if let Ok(overridden) = std::env::var("ROADSHIELD_SERVICE_DATA_DIR") {
-        if !overridden.trim().is_empty() {
-            return PathBuf::from(overridden);
-        }
-    }
-    let base = std::env::var("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
-    base.join("RoadShield")
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    exe_dir.join("data")
 }
 
 #[cfg(windows)]
 fn prepare_protected_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {e}"))?;
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(format!("create data directory: {err}")),
+    }
+    let metadata = std::fs::symlink_metadata(dir).map_err(|e| format!("data directory: {e}"))?;
+    if !metadata.is_dir() {
+        return Err("service data path is not a directory".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("service data directory must not be a reparse point".into());
+        }
+    }
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let icacls = PathBuf::from(system_root).join(r"System32\icacls.exe");
     if !icacls.is_file() {
         return Err("icacls.exe not found".to_string());
     }
-    let output = Command::new(&icacls)
+    let owner = Command::new(&icacls)
+        .arg(dir)
+        .args(["/setowner", "*S-1-5-18"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("icacls setowner failed: {e}"))?;
+    if !owner.status.success() {
+        return Err("icacls setowner failed".to_string());
+    }
+    let acl = Command::new(&icacls)
         .arg(dir)
         .args([
             "/inheritance:r",
@@ -516,11 +546,8 @@ fn prepare_protected_dir(dir: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("icacls failed: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "icacls failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    if !acl.status.success() {
+        return Err("icacls hardening failed".to_string());
     }
     Ok(())
 }
@@ -599,6 +626,10 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                 .ok_or("clash_api.external_controller is required")?;
             if !controller.starts_with("127.0.0.1:") {
                 return Err("clash_api.external_controller must bind 127.0.0.1".into());
+            }
+            let secret = api.get("secret").and_then(|v| v.as_str()).unwrap_or("");
+            if secret.is_empty() {
+                return Err("clash_api.secret is required".into());
             }
         }
     }
