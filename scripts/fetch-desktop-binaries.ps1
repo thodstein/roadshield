@@ -24,6 +24,9 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $singBoxUrl = "https://github.com/sing-box-ext-build/sing-box-ext-build/releases/download/latest/sing-box-windows-amd64.exe"
 $sumsUrl = "https://github.com/sing-box-ext-build/sing-box-ext-build/releases/download/latest/SHA256SUMS"
 $wintunUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
+# Pinned hashes (reviewed): update together after verifying a new upstream release.
+$PinnedSingBoxSha256 = "0f1c55f13ca5b0e69c6a499612c6af343a7730f65ce2dcb92cb435e6548830b6"
+$PinnedWintunSha256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
 
 function Download-File {
     param([string]$Uri, [string]$OutFile)
@@ -51,10 +54,18 @@ if ($Force -or -not (Test-Path $singBoxExe)) {
         Remove-Item $exePath -Force -ErrorAction SilentlyContinue
         throw "SHA-256 sing-box.exe не совпал: ожидалось $expected, получено $actual"
     }
+    if (($expected -ne $PinnedSingBoxSha256) -or ($actual -ne $PinnedSingBoxSha256)) {
+        Remove-Item $exePath -Force -ErrorAction SilentlyContinue
+        throw "sing-box.exe не совпадает с закреплённым SHA-256 $PinnedSingBoxSha256 (получено $actual); проверьте обновление вручную"
+    }
     Move-Item -Force $exePath $singBoxExe
     Remove-Item $sumsPath -Force -ErrorAction SilentlyContinue
     Write-Host "[ok] sing-box.exe проверен по SHA-256 ($actual)" -ForegroundColor Green
 } else {
+    $existingHash = (Get-FileHash $singBoxExe -Algorithm SHA256).Hash.ToLower()
+    if ($existingHash -ne $PinnedSingBoxSha256) {
+        throw "Существующий sing-box.exe не совпадает с закреплённым SHA-256 $PinnedSingBoxSha256 (получено $existingHash)"
+    }
     Write-Host "[skip] sing-box.exe уже существует (используйте -Force для обновления)"
 }
 
@@ -87,8 +98,17 @@ if ($Force -or -not (Test-Path $wintunDll)) {
         $size = (Get-Item $wintunDll).Length
         if ($size -ne 427552) { throw "Неожиданный размер wintun.dll: $size (ожидалось 427552)" }
     }
-    Write-Host "[ok] wintun.dll установлен" -ForegroundColor Green
+    $wintunHash = (Get-FileHash $wintunDll -Algorithm SHA256).Hash.ToLower()
+    if ($wintunHash -ne $PinnedWintunSha256) {
+        Remove-Item $wintunDll -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 wintun.dll не совпал с закреплённым $PinnedWintunSha256 (получено $wintunHash)"
+    }
+    Write-Host "[ok] wintun.dll установлен (SHA-256 $wintunHash)" -ForegroundColor Green
 } else {
+    $existingWintunHash = (Get-FileHash $wintunDll -Algorithm SHA256).Hash.ToLower()
+    if ($existingWintunHash -ne $PinnedWintunSha256) {
+        throw "Существующий wintun.dll не совпадает с закреплённым SHA-256 $PinnedWintunSha256 (получено $existingWintunHash)"
+    }
     Write-Host "[skip] wintun.dll уже существует"
 }
 

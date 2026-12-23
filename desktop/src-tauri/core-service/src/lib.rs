@@ -1,11 +1,45 @@
 //! RoadShieldCoreService IPC over Windows Named Pipes (ТЗ §11.1).
-//! The pipe server is intended to run inside the elevated Windows service; the Tauri UI
-//! talks to it through `PipeService::request`.
+//! The pipe server runs inside the elevated Windows service; the Tauri UI talks to it
+//! through `request_blocking`. Tunnel configs are validated and copied into a protected
+//! directory before `sing-box.exe` is started as LocalSystem.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_COMMAND_BYTES: usize = 4096;
+const MAX_CONFIG_BYTES: usize = 512 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+static ALLOWED_SID: OnceLock<String> = OnceLock::new();
+
+/// SID of the user allowed to talk to the service pipe, passed by the installer as a
+/// service argument (`--allowed-sid S-1-5-...`). Falls back to Interactive Users (IU)
+/// for portable/dev runs without an installed service.
+pub fn set_allowed_sid(sid: String) {
+    let trimmed = sid.trim();
+    let valid = trimmed.starts_with("S-1-")
+        && trimmed.len() <= 80
+        && trimmed[4..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-');
+    if valid {
+        let _ = ALLOWED_SID.set(trimmed.to_string());
+    }
+}
+
+fn pipe_trustee() -> String {
+    ALLOWED_SID
+        .get()
+        .cloned()
+        .unwrap_or_else(|| "IU".to_string())
+}
 
 #[cfg(windows)]
 mod imp {
-    use super::TunnelHost;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use super::{pipe_trustee, TunnelHost, IO_TIMEOUT, MAX_COMMAND_BYTES};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 
     #[derive(Clone)]
@@ -40,7 +74,7 @@ mod imp {
             loop {
                 if let Err(err) = self.accept_once().await {
                     eprintln!("RoadShieldCoreService pipe error: {err}");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         }
@@ -48,7 +82,7 @@ mod imp {
         pub async fn request(&self, command: &str) -> std::io::Result<String> {
             let client = ClientOptions::new().open(&self.pipe_name)?;
             let (reader, mut writer) = tokio::io::split(client);
-            let mut reader = BufReader::new(reader);
+            let mut reader = tokio::io::BufReader::new(reader);
             writer.write_all(format!("{command}\n").as_bytes()).await?;
             writer.flush().await?;
             let mut line = String::new();
@@ -57,16 +91,20 @@ mod imp {
         }
     }
 
-    /// Creates the pipe with an explicit DACL so an unelevated interactive user can talk to
-    /// RoadShieldCoreService (LocalSystem default DACL would deny access), while remote clients
-    /// remain rejected and only SYSTEM/Administrators get full control.
+    use std::time::Duration;
+
+    /// Creates the pipe with an explicit DACL so the allowed interactive user can reach
+    /// RoadShieldCoreService while remote clients stay rejected. SYSTEM/Administrators keep
+    /// full control; when the installer passes `--allowed-sid`, only that user gets access.
     fn create_server(pipe_name: &str) -> std::io::Result<NamedPipeServer> {
         use std::ffi::c_void;
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
-        let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+        let trustee = pipe_trustee();
+        let sddl_text = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{trustee})");
+        let sddl: Vec<u16> = sddl_text
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -101,13 +139,41 @@ mod imp {
         result
     }
 
+    async fn read_command<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<String> {
+        let mut buf = Vec::with_capacity(128);
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            for &byte in &chunk[..read] {
+                if byte == b'\n' {
+                    return Ok(String::from_utf8_lossy(&buf).trim().to_string());
+                }
+                if byte == b'\r' {
+                    continue;
+                }
+                if buf.len() >= MAX_COMMAND_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "command too long",
+                    ));
+                }
+                buf.push(byte);
+            }
+        }
+        Ok(String::from_utf8_lossy(&buf).trim().to_string())
+    }
+
     async fn handle(pipe: NamedPipeServer, host: Option<&TunnelHost>) -> std::io::Result<()> {
-        let (reader, mut writer) = tokio::io::split(pipe);
-        let mut reader = BufReader::new(reader);
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        let request = line.trim().to_string();
-        let response = if read == 0 {
+        let (mut reader, mut writer) = tokio::io::split(pipe);
+        let request = match tokio::time::timeout(IO_TIMEOUT, read_command(&mut reader)).await {
+            Ok(Ok(command)) => command,
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => return Ok(()),
+        };
+        let response = if request.is_empty() {
             r#"{"status":"error","message":"empty request"}"#.to_string()
         } else if request == "PING" {
             r#"{"status":"ok","service":"RoadShieldCoreService"}"#.to_string()
@@ -125,9 +191,12 @@ mod imp {
                     .replace('\n', " ")
             )
         };
-        writer.write_all(response.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
+        let write_all = async {
+            writer.write_all(response.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await
+        };
+        let _ = tokio::time::timeout(IO_TIMEOUT, write_all).await;
         Ok(())
     }
 }
@@ -174,31 +243,37 @@ pub use imp::PipeService;
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\RoadShieldCore";
 
+#[derive(Default)]
+struct HostState {
+    child: Option<(Child, Instant)>,
+    run_config: Option<PathBuf>,
+}
+
 /// Process host owned by RoadShieldCoreService: starts/stops sing-box (TUN/wintun requires
 /// elevation) on request from the unprivileged Tauri UI over the Named Pipe.
 pub struct TunnelHost {
-    sing_box: std::path::PathBuf,
-    workdir: std::path::PathBuf,
-    child: std::sync::Mutex<Option<(std::process::Child, std::time::Instant)>>,
+    sing_box: PathBuf,
+    workdir: PathBuf,
+    state: Mutex<HostState>,
 }
 
 impl TunnelHost {
-    pub fn new(sing_box: std::path::PathBuf, workdir: std::path::PathBuf) -> Self {
+    pub fn new(sing_box: PathBuf, workdir: PathBuf) -> Self {
         Self {
             sing_box,
             workdir,
-            child: std::sync::Mutex::new(None),
+            state: Mutex::new(HostState::default()),
         }
     }
 
     pub fn from_service_exe() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
-            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
         let sing_box = std::env::var("ROADSHIELD_SINGBOX_PATH")
             .ok()
-            .map(std::path::PathBuf::from)
+            .map(PathBuf::from)
             .filter(|candidate| candidate.is_file())
             .or_else(|| {
                 ["sing-box.exe", "binaries/sing-box.exe"]
@@ -215,20 +290,32 @@ impl TunnelHost {
         Self::new(sing_box, workdir)
     }
 
-    fn reap_locked(slot: &mut Option<(std::process::Child, std::time::Instant)>) -> bool {
-        let exited = match slot.as_mut() {
-            Some((child, _)) => !matches!(child.try_wait(), Ok(None)),
-            None => false,
+    fn reap_locked(state: &mut HostState) -> bool {
+        let status = match state.child.as_mut() {
+            Some((child, _)) => child.try_wait(),
+            None => return false,
         };
-        if exited {
-            *slot = None;
+        match status {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                state.child = None;
+                false
+            }
+            // Do not drop the handle on transient query errors: killing it on stop is safer
+            // than leaving an orphaned SYSTEM process behind.
+            Err(_) => true,
         }
-        slot.is_some()
+    }
+
+    fn cleanup_run_config(state: &mut HostState) {
+        if let Some(path) = state.run_config.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn status_json(&self) -> serde_json::Value {
-        let mut guard = match self.child.lock() {
-            Ok(guard) => guard,
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
             Err(_) => {
                 return serde_json::json!({
                     "status": "error",
@@ -236,8 +323,8 @@ impl TunnelHost {
                 })
             }
         };
-        let running = Self::reap_locked(&mut guard);
-        let (pid, uptime_seconds) = match guard.as_ref() {
+        let running = Self::reap_locked(&mut state);
+        let (pid, uptime_seconds) = match state.child.as_ref() {
             Some((child, started)) => (Some(child.id()), started.elapsed().as_secs()),
             None => (None, 0),
         };
@@ -246,7 +333,6 @@ impl TunnelHost {
             "running": running,
             "pid": pid,
             "uptime_seconds": uptime_seconds,
-            "core": self.sing_box.display().to_string(),
         })
     }
 
@@ -256,24 +342,54 @@ impl TunnelHost {
             || config_path.contains('\t')
             || config_path.contains('\r')
             || config_path.contains('\n')
+            || config_path.starts_with(r"\\")
+            || config_path.starts_with("//")
         {
             return serde_json::json!({"status": "error", "message": "invalid config path"});
         }
-        let config = std::path::Path::new(config_path);
-        if !config.is_file() {
+        let config = Path::new(config_path);
+        if !config.is_absolute() {
+            return serde_json::json!({"status": "error", "message": "config path must be absolute"});
+        }
+        if config.file_name().and_then(|name| name.to_str()) != Some("config.json") {
+            return serde_json::json!({"status": "error", "message": "config file name must be config.json"});
+        }
+        let metadata = match std::fs::metadata(config) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                return serde_json::json!({"status": "error", "message": "config file not found"})
+            }
+        };
+        if !metadata.is_file() || metadata.len() as usize > MAX_CONFIG_BYTES {
+            return serde_json::json!({"status": "error", "message": "config file invalid or too large"});
+        }
+        let text = match std::fs::read_to_string(config) {
+            Ok(text) => text,
+            Err(_) => {
+                return serde_json::json!({"status": "error", "message": "config read failed"})
+            }
+        };
+        if let Err(err) = validate_config_text(&text) {
             return serde_json::json!({
                 "status": "error",
-                "message": format!("config file not found: {config_path}"),
+                "message": format!("config rejected: {err}"),
             });
         }
         if !self.sing_box.is_file() {
             return serde_json::json!({
                 "status": "error",
-                "message": format!("sing-box.exe not found: {}", self.sing_box.display()),
+                "message": "sing-box.exe not found next to RoadShieldCoreService",
             });
         }
-        let mut guard = match self.child.lock() {
-            Ok(guard) => guard,
+        let data_dir = service_data_dir();
+        if let Err(err) = prepare_protected_dir(&data_dir) {
+            return serde_json::json!({
+                "status": "error",
+                "message": format!("service data directory error: {err}"),
+            });
+        }
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
             Err(_) => {
                 return serde_json::json!({
                     "status": "error",
@@ -281,8 +397,8 @@ impl TunnelHost {
                 })
             }
         };
-        if Self::reap_locked(&mut guard) {
-            let pid = guard.as_ref().map(|(child, _)| child.id());
+        if Self::reap_locked(&mut state) {
+            let pid = state.child.as_ref().map(|(child, _)| child.id());
             return serde_json::json!({
                 "status": "ok",
                 "running": true,
@@ -290,32 +406,47 @@ impl TunnelHost {
                 "pid": pid,
             });
         }
-        match std::process::Command::new(&self.sing_box)
+        Self::cleanup_run_config(&mut state);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let run_path = data_dir.join(format!("run-{}-{stamp}.json", std::process::id()));
+        if std::fs::write(&run_path, text.as_bytes()).is_err() {
+            return serde_json::json!({"status": "error", "message": "failed to write runtime config"});
+        }
+        match Command::new(&self.sing_box)
             .arg("run")
             .arg("-D")
             .arg(&self.workdir)
             .arg("-c")
-            .arg(config)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .arg(&run_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
         {
             Ok(child) => {
                 let pid = child.id();
-                *guard = Some((child, std::time::Instant::now()));
+                state.child = Some((child, Instant::now()));
+                state.run_config = Some(run_path.clone());
+                let cleanup_path = run_path;
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let _ = std::fs::remove_file(&cleanup_path);
+                });
                 serde_json::json!({"status": "ok", "running": true, "pid": pid})
             }
-            Err(err) => serde_json::json!({
-                "status": "error",
-                "message": format!("sing-box spawn failed: {err}"),
-            }),
+            Err(_) => {
+                let _ = std::fs::remove_file(&run_path);
+                serde_json::json!({"status": "error", "message": "sing-box spawn failed"})
+            }
         }
     }
 
     fn stop_json(&self) -> serde_json::Value {
-        let mut guard = match self.child.lock() {
-            Ok(guard) => guard,
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
             Err(_) => {
                 return serde_json::json!({
                     "status": "error",
@@ -323,7 +454,7 @@ impl TunnelHost {
                 })
             }
         };
-        let stopped = match guard.take() {
+        let stopped = match state.child.take() {
             Some((mut child, _)) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -331,6 +462,7 @@ impl TunnelHost {
             }
             None => false,
         };
+        Self::cleanup_run_config(&mut state);
         serde_json::json!({"status": "ok", "stopped": stopped, "running": false})
     }
 
@@ -353,19 +485,372 @@ impl TunnelHost {
     }
 }
 
+fn service_data_dir() -> PathBuf {
+    if let Ok(overridden) = std::env::var("ROADSHIELD_SERVICE_DATA_DIR") {
+        if !overridden.trim().is_empty() {
+            return PathBuf::from(overridden);
+        }
+    }
+    let base = std::env::var("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
+    base.join("RoadShield")
+}
+
+#[cfg(windows)]
+fn prepare_protected_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {e}"))?;
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let icacls = PathBuf::from(system_root).join(r"System32\icacls.exe");
+    if !icacls.is_file() {
+        return Err("icacls.exe not found".to_string());
+    }
+    let output = Command::new(&icacls)
+        .arg(dir)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("icacls failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "icacls failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn prepare_protected_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {e}"))
+}
+
+/// Validates a generated RoadShield sing-box config before it is handed to sing-box.exe
+/// running as LocalSystem. Only the documented RoadShield schema is accepted; file-writing
+/// features (`log.output`, arbitrary cache path, external web UI, non-local rule sets) are
+/// rejected so an unprivileged pipe client cannot turn the service into a file-write/LPE
+/// primitive.
+pub fn validate_config_text(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.len() > MAX_CONFIG_BYTES {
+        return Err("config size out of range".into());
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid json: {e}"))?;
+    let obj = root.as_object().ok_or("config root must be an object")?;
+    let allowed_top = ["log", "experimental", "dns", "inbounds", "outbounds", "route"];
+    for key in obj.keys() {
+        if !allowed_top.contains(&key.as_str()) {
+            return Err(format!("unexpected top-level key: {key}"));
+        }
+    }
+    for required in ["inbounds", "outbounds", "route"] {
+        if !obj.contains_key(required) {
+            return Err(format!("missing {required}"));
+        }
+    }
+    if let Some(log) = obj.get("log") {
+        let log = log.as_object().ok_or("log must be an object")?;
+        for key in log.keys() {
+            if !matches!(key.as_str(), "level" | "timestamp" | "disable_color") {
+                return Err(format!("log.{key} is not allowed"));
+            }
+        }
+    }
+    if let Some(experimental) = obj.get("experimental") {
+        let experimental = experimental.as_object().ok_or("experimental must be an object")?;
+        for key in experimental.keys() {
+            if !matches!(key.as_str(), "cache_file" | "clash_api") {
+                return Err(format!("experimental.{key} is not allowed"));
+            }
+        }
+        if let Some(cache) = experimental.get("cache_file") {
+            let cache = cache.as_object().ok_or("cache_file must be an object")?;
+            for key in cache.keys() {
+                if !matches!(key.as_str(), "enabled" | "path" | "store_fakeip") {
+                    return Err(format!("cache_file.{key} is not allowed"));
+                }
+            }
+            if let Some(path) = cache.get("path").and_then(|v| v.as_str()) {
+                if path.is_empty()
+                    || path.contains('/')
+                    || path.contains('\\')
+                    || path.contains("..")
+                    || path.contains(':')
+                {
+                    return Err("cache_file.path must be a plain file name".into());
+                }
+            }
+        }
+        if let Some(api) = experimental.get("clash_api") {
+            let api = api.as_object().ok_or("clash_api must be an object")?;
+            for key in api.keys() {
+                if !matches!(key.as_str(), "external_controller" | "secret") {
+                    return Err(format!("clash_api.{key} is not allowed"));
+                }
+            }
+            let controller = api
+                .get("external_controller")
+                .and_then(|v| v.as_str())
+                .ok_or("clash_api.external_controller is required")?;
+            if !controller.starts_with("127.0.0.1:") {
+                return Err("clash_api.external_controller must bind 127.0.0.1".into());
+            }
+        }
+    }
+    if let Some(dns) = obj.get("dns") {
+        let dns = dns.as_object().ok_or("dns must be an object")?;
+        for key in dns.keys() {
+            if !matches!(
+                key.as_str(),
+                "servers" | "rules" | "final" | "strategy" | "independent_cache"
+            ) {
+                return Err(format!("dns.{key} is not allowed"));
+            }
+        }
+        if let Some(servers) = dns.get("servers") {
+            let servers = servers.as_array().ok_or("dns.servers must be an array")?;
+            if servers.is_empty() || servers.len() > 16 {
+                return Err("dns.servers count invalid".into());
+            }
+            for server in servers {
+                let server = server.as_object().ok_or("dns server must be an object")?;
+                for key in server.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "tag" | "address" | "address_resolver" | "strategy" | "detour"
+                    ) {
+                        return Err(format!("dns.server.{key} is not allowed"));
+                    }
+                }
+                let address = server.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                let ip_like = !address.is_empty()
+                    && address
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':');
+                if !(address.starts_with("https://") || address.starts_with("rcode://") || ip_like) {
+                    return Err("dns.server.address is not allowed".into());
+                }
+            }
+        }
+    }
+    let inbounds = obj
+        .get("inbounds")
+        .and_then(|v| v.as_array())
+        .ok_or("inbounds must be an array")?;
+    if inbounds.is_empty() || inbounds.len() > 16 {
+        return Err("inbounds count invalid".into());
+    }
+    for inbound in inbounds {
+        let inbound = inbound.as_object().ok_or("inbound must be an object")?;
+        let kind = inbound.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "tun" => {
+                if inbound.get("interface_name").and_then(|v| v.as_str()) != Some("RoadShield-TUN") {
+                    return Err("tun.interface_name must be RoadShield-TUN".into());
+                }
+                for key in inbound.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "type"
+                            | "tag"
+                            | "interface_name"
+                            | "address"
+                            | "mtu"
+                            | "auto_route"
+                            | "strict_route"
+                            | "stack"
+                    ) {
+                        return Err(format!("tun.{key} is not allowed"));
+                    }
+                }
+            }
+            "mixed" => {
+                let listen = inbound.get("listen").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(listen, "0.0.0.0" | "127.0.0.1") {
+                    return Err("mixed.listen is not allowed".into());
+                }
+                if inbound
+                    .get("set_system_proxy")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    return Err("mixed.set_system_proxy must be false".into());
+                }
+                let users = inbound
+                    .get("users")
+                    .and_then(|v| v.as_array())
+                    .ok_or("mixed.users is required")?;
+                if users.is_empty() || users.len() > 16 {
+                    return Err("mixed.users count invalid".into());
+                }
+                for user in users {
+                    let user = user.as_object().ok_or("mixed user must be an object")?;
+                    for key in user.keys() {
+                        if !matches!(key.as_str(), "username" | "password") {
+                            return Err(format!("mixed user.{key} is not allowed"));
+                        }
+                    }
+                    let name = user.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                    let pass = user.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                    if name.is_empty() || pass.is_empty() {
+                        return Err("mixed user credentials are required".into());
+                    }
+                }
+                for key in inbound.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "type" | "tag" | "listen" | "listen_port" | "users" | "set_system_proxy"
+                    ) {
+                        return Err(format!("mixed.{key} is not allowed"));
+                    }
+                }
+            }
+            other => return Err(format!("inbound type not allowed: {other}")),
+        }
+    }
+    let outbounds = obj
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .ok_or("outbounds must be an array")?;
+    if outbounds.is_empty() || outbounds.len() > 64 {
+        return Err("outbounds count invalid".into());
+    }
+    for outbound in outbounds {
+        let outbound = outbound.as_object().ok_or("outbound must be an object")?;
+        let kind = outbound.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(
+            kind,
+            "urltest" | "selector" | "wireguard" | "vless" | "direct" | "block"
+        ) {
+            return Err(format!("outbound type not allowed: {kind}"));
+        }
+    }
+    let route = obj
+        .get("route")
+        .and_then(|v| v.as_object())
+        .ok_or("route must be an object")?;
+    for key in route.keys() {
+        if !matches!(
+            key.as_str(),
+            "auto_detect_interface" | "final" | "rules" | "rule_set" | "default_domain_resolver"
+        ) {
+            return Err(format!("route.{key} is not allowed"));
+        }
+    }
+    if let Some(rule_sets) = route.get("rule_set") {
+        let rule_sets = rule_sets.as_array().ok_or("route.rule_set must be an array")?;
+        if rule_sets.len() > 32 {
+            return Err("too many rule_sets".into());
+        }
+        for rule_set in rule_sets {
+            let rule_set = rule_set.as_object().ok_or("rule_set must be an object")?;
+            for key in rule_set.keys() {
+                if !matches!(key.as_str(), "tag" | "type" | "format" | "path") {
+                    return Err(format!("rule_set.{key} is not allowed"));
+                }
+            }
+            if rule_set.get("type").and_then(|v| v.as_str()) != Some("local") {
+                return Err("rule_set.type must be local".into());
+            }
+            if rule_set.get("format").and_then(|v| v.as_str()) != Some("binary") {
+                return Err("rule_set.format must be binary".into());
+            }
+            let path = rule_set.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let file = path
+                .strip_prefix("./rules/")
+                .ok_or("rule_set.path must be under ./rules/")?;
+            if file.is_empty()
+                || !file.ends_with(".srs")
+                || file.contains('/')
+                || file.contains('\\')
+                || file.contains("..")
+                || !file
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err("rule_set.path is not allowed".into());
+            }
+            let tag = rule_set.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if !tag.starts_with("rs-")
+                || !tag
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                return Err("rule_set.tag is not allowed".into());
+            }
+        }
+    }
+    reject_dangerous_keys(&root)?;
+    Ok(())
+}
+
+fn reject_dangerous_keys(value: &serde_json::Value) -> Result<(), String> {
+    const FORBIDDEN: [&str; 7] = [
+        "output",
+        "external_ui",
+        "exec",
+        "script",
+        "shell",
+        "command",
+        "args",
+    ];
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if FORBIDDEN.contains(&key.as_str()) {
+                    return Err(format!("forbidden key: {key}"));
+                }
+                reject_dangerous_keys(child)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                reject_dangerous_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(windows)]
 pub fn request_blocking(pipe_name: &str, command: &str) -> std::io::Result<String> {
-    use std::io::{BufRead, BufReader, Write};
-    let mut stream = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pipe_name)?;
-    stream.write_all(format!("{command}\n").as_bytes())?;
-    stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    fn request_once(pipe_name: &str, command: &str) -> std::io::Result<String> {
+        let mut stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_name)?;
+        stream.write_all(format!("{command}\n").as_bytes())?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let read = std::io::Read::take(reader.by_ref(), 64 * 1024);
+        BufReader::new(read).read_line(&mut line)?;
+        Ok(line.trim().to_string())
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned_name = pipe_name.to_string();
+    let owned_command = command.to_string();
+    std::thread::spawn(move || {
+        let result = request_once(&owned_name, &owned_command);
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(IO_TIMEOUT) {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "RoadShieldCoreService pipe timeout",
+        )),
+    }
 }
 
 #[cfg(not(windows))]
@@ -379,7 +864,78 @@ pub fn request_blocking(_pipe_name: &str, _command: &str) -> std::io::Result<Str
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    fn sample_config() -> serde_json::Value {
+        serde_json::json!({
+            "log": { "level": "info", "timestamp": true },
+            "experimental": {
+                "cache_file": { "enabled": true, "path": "cache.db", "store_fakeip": false },
+                "clash_api": { "external_controller": "127.0.0.1:9090", "secret": "test-secret" }
+            },
+            "dns": {
+                "servers": [
+                    { "tag": "dns-bootstrap", "address": "77.88.8.8", "detour": "direct-out" },
+                    { "tag": "dns-proxy", "address": "https://1.1.1.1/dns-query", "address_resolver": "dns-bootstrap", "detour": "primary-auto-out" }
+                ],
+                "rules": [],
+                "final": "dns-direct",
+                "strategy": "prefer_ipv4",
+                "independent_cache": true
+            },
+            "inbounds": [
+                { "type": "tun", "tag": "tun-in", "interface_name": "RoadShield-TUN", "address": ["172.19.0.1/30"], "mtu": 1280, "auto_route": true, "strict_route": true, "stack": "mixed" },
+                { "type": "mixed", "tag": "mixed-lan-in", "listen": "0.0.0.0", "listen_port": 10808, "users": [{ "username": "rsuser", "password": "test-pass" }], "set_system_proxy": false }
+            ],
+            "outbounds": [
+                { "type": "selector", "tag": "youtube-out", "outbounds": ["warp-amnezia-out", "direct-out"] },
+                { "type": "direct", "tag": "direct-out" }
+            ],
+            "route": {
+                "auto_detect_interface": true,
+                "final": "direct-out",
+                "rules": [],
+                "rule_set": [
+                    { "tag": "rs-telegram", "type": "local", "format": "binary", "path": "./rules/rs-telegram.srs" }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn config_validator_accepts_roadshield_schema_and_rejects_dangerous_fields() {
+        let valid = sample_config().to_string();
+        validate_config_text(&valid).expect("valid config");
+
+        let mut log_output = sample_config();
+        log_output["log"]["output"] = serde_json::json!("C:\\Windows\\Temp\\evil.log");
+        assert!(validate_config_text(&log_output.to_string()).is_err());
+
+        let mut absolute_cache = sample_config();
+        absolute_cache["experimental"]["cache_file"]["path"] =
+            serde_json::json!("C:\\Windows\\Temp\\cache.db");
+        assert!(validate_config_text(&absolute_cache.to_string()).is_err());
+
+        let mut external_ui = sample_config();
+        external_ui["experimental"]["clash_api"]["external_ui"] =
+            serde_json::json!("C:\\Windows\\System32");
+        assert!(validate_config_text(&external_ui.to_string()).is_err());
+
+        let mut bad_rule = sample_config();
+        bad_rule["route"]["rule_set"][0]["path"] = serde_json::json!("./rules/../../evil.srs");
+        assert!(validate_config_text(&bad_rule.to_string()).is_err());
+
+        let mut bad_inbound = sample_config();
+        bad_inbound["inbounds"][1]["type"] = serde_json::json!("shadowsocks");
+        assert!(validate_config_text(&bad_inbound.to_string()).is_err());
+
+        let mut bad_outbound = sample_config();
+        bad_outbound["outbounds"][0]["type"] = serde_json::json!("tor");
+        assert!(validate_config_text(&bad_outbound.to_string()).is_err());
+
+        let mut system_proxy = sample_config();
+        system_proxy["inbounds"][1]["set_system_proxy"] = serde_json::json!(true);
+        assert!(validate_config_text(&system_proxy.to_string()).is_err());
+    }
 
     #[tokio::test]
     async fn named_pipe_ping_roundtrip() {
@@ -406,8 +962,8 @@ mod tests {
     #[test]
     fn tunnel_host_reports_status_and_rejects_bad_requests() {
         let host = TunnelHost::new(
-            std::path::PathBuf::from("missing-sing-box.exe"),
-            std::path::PathBuf::from("."),
+            PathBuf::from("missing-sing-box.exe"),
+            PathBuf::from("."),
         );
         let status: serde_json::Value =
             serde_json::from_str(&host.handle_command("TUNNEL_STATUS")).expect("status json");

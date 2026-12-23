@@ -102,14 +102,14 @@ export default function App() {
   const [scan, setScan] = useState<ScanResult | null>(null);
   const [preset, setPreset] = useState<Preset | null>(null);
   const [srs, setSrs] = useState<SrsResult | null>(null);
-  const [secret, setSecret] = useState("warp-private-key-placeholder");
-  const [protectedSecret, setProtectedSecret] = useState("");
   const [backupPassword, setBackupPassword] = useState("");
   const [backupPayload, setBackupPayload] = useState(
     JSON.stringify([{ key: "domains", value: ["claude.ai"], updated_at: Date.now() }], null, 2),
   );
   const [backupBlob, setBackupBlob] = useState("");
   const [peerHost, setPeerHost] = useState("192.168.43.1");
+  const [syncPin, setSyncPin] = useState("");
+  const [helloLock, setHelloLock] = useState(false);
   const [syncResult, setSyncResult] = useState("");
   const [peers, setPeers] = useState<{ fullname: string; addresses: string[]; port: number; version: string | null }[]>([]);
 
@@ -117,6 +117,7 @@ export default function App() {
     try {
       setStatus(await invoke<TunnelStatus>("get_status"));
       setProfileSaved(await invoke<boolean>("profile_configured"));
+      setHelloLock(await invoke<boolean>("hello_lock_state"));
     } catch (err) {
       setMessage(`Нет связи с ядром Tauri: ${String(err)}`);
     }
@@ -187,23 +188,27 @@ export default function App() {
       setSrs(await invoke<SrsResult>("update_srs", { targetDir: "rules" }));
     });
 
-  const protect = () =>
-    run("DPAPI", async () => {
-      const result = await invoke<string>("protect_secret", { value: secret });
-      setProtectedSecret(result);
-      setMessage("Секрет защищён DPAPI");
-    });
-
-  const unprotect = () =>
-    run("DPAPI", async () => {
-      setSecret(await invoke<string>("unprotect_secret", { protectedB64: protectedSecret }));
-      setMessage("Секрет расшифрован DPAPI");
-    });
-
   const hello = () =>
     run("Windows Hello", async () => {
       const ok = await invoke<boolean>("verify_windows_hello");
       setMessage(ok ? "Windows Hello подтверждён" : "Windows Hello недоступен или отменён");
+    });
+
+  const enableHelloLock = () =>
+    run("Windows Hello", async () => {
+      setMessage(await invoke<string>("enable_hello_lock"));
+      setHelloLock(true);
+    });
+
+  const disableHelloLock = () =>
+    run("Windows Hello", async () => {
+      setMessage(await invoke<string>("disable_hello_lock"));
+      setHelloLock(false);
+    });
+
+  const generateSyncPin = () =>
+    run("PIN", async () => {
+      setSyncPin(await invoke<string>("generate_sync_pin"));
     });
 
   const createBackup = () =>
@@ -220,14 +225,22 @@ export default function App() {
 
   const syncAsServer = () =>
     run("Синхронизация (ожидание)", async () => {
-      const result = await invoke<unknown>("sync_as_server", { localJson: backupPayload, timeoutSecs: 60 });
+      if (!/^\d{6}$/.test(syncPin)) {
+        setMessage("Введите или сгенерируйте 6-значный PIN");
+        return;
+      }
+      const result = await invoke<unknown>("sync_as_server", { localJson: backupPayload, timeoutSecs: 60, pin: syncPin });
       setSyncResult(JSON.stringify(result, null, 2));
       setMessage("Синхронизация с телефоном завершена");
     });
 
   const syncAsClient = () =>
     run("Синхронизация с ПК", async () => {
-      const result = await invoke<unknown>("sync_as_client", { host: peerHost, localJson: backupPayload });
+      if (!/^\d{6}$/.test(syncPin)) {
+        setMessage("Введите 6-значный PIN, показанный на втором устройстве");
+        return;
+      }
+      const result = await invoke<unknown>("sync_as_client", { host: peerHost, localJson: backupPayload, pin: syncPin });
       setSyncResult(JSON.stringify(result, null, 2));
       setMessage("Синхронизация с ПК завершена");
     });
@@ -445,25 +458,24 @@ export default function App() {
       {tab === "sync" && (
         <div className="flex flex-1 flex-col gap-2 overflow-y-auto text-xs">
           <section className="rounded-xl bg-rs-surface p-3">
-            <h2 className="mb-2 text-sm font-semibold">DPAPI и Windows Hello</h2>
-            <input
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-              placeholder="Секрет"
-              className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
-            />
+            <h2 className="mb-2 text-sm font-semibold">Windows Hello</h2>
+            <p className="mb-2 text-[10px] text-slate-500">
+              При включённой защите доступ к ключам, профилю и .rshield требует подтверждения Windows Hello.
+            </p>
             <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={() => void protect()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                DPAPI protect
-              </button>
-              <button type="button" onClick={() => void unprotect()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                DPAPI unprotect
-              </button>
               <button type="button" onClick={() => void hello()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Windows Hello
+                Проверить Windows Hello
               </button>
+              {helloLock ? (
+                <button type="button" onClick={() => void disableHelloLock()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                  Отключить защиту
+                </button>
+              ) : (
+                <button type="button" onClick={() => void enableHelloLock()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                  Включить защиту
+                </button>
+              )}
             </div>
-            {protectedSecret && <p className="mt-2 break-all text-[10px] text-slate-500">DPAPI: {protectedSecret}</p>}
           </section>
           <section className="rounded-xl bg-rs-surface p-3">
             <h2 className="mb-2 text-sm font-semibold">.rshield (PBKDF2 + AES-256-GCM)</h2>
@@ -501,9 +513,21 @@ export default function App() {
             <input
               value={peerHost}
               onChange={(e) => setPeerHost(e.target.value)}
-              placeholder="IP телефона"
+              placeholder="IP второго устройства"
               className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
             />
+            <div className="mb-2 flex gap-2">
+              <input
+                value={syncPin}
+                onChange={(e) => setSyncPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="PIN из 6 цифр"
+                inputMode="numeric"
+                className="flex-1 rounded bg-slate-800 px-2 py-1 font-mono text-xs"
+              />
+              <button type="button" onClick={() => void generateSyncPin()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+                Сгенерировать PIN
+              </button>
+            </div>
             <div className="mb-2 flex flex-wrap gap-2">
               <button type="button" onClick={() => void discoverPeers()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
                 Найти устройства (mDNS)
@@ -533,8 +557,8 @@ export default function App() {
               <textarea readOnly value={syncResult} rows={5} className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
             )}
             <p className="text-[10px] text-slate-500">
-              Служба mDNS <code>_roadshield-sync._tcp.local.</code>, сопряжение Ed25519 + 6-значный PIN, транспорт TCP :45873 с
-              шифрованием .rshield (PBKDF2 + AES-256-GCM).
+              Служба mDNS <code>_roadshield-sync._tcp.local.</code>, разовый 6-значный PIN (PBKDF2 600k, HMAC-подтверждение
+              обеих сторон), TLS 1.3 и шифрованный .rshield (AES-256-GCM) по TCP :45873.
             </p>
           </section>
         </div>

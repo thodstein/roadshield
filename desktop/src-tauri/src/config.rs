@@ -527,4 +527,10 @@ mod tests {
         p.proxy_ip = "host?x=1".into();
         assert!(generate_config(&p).is_err());
     }
+
+    #[test]
+    fn generated_config_passes_service_validator() {
+        let cfg = generate_config(&test_profile()).expect("config");
+        crate::service::validate_config_text(&cfg).expect("service must accept generated config");
+    }
 }

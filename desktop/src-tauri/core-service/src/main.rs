@@ -18,7 +18,25 @@ mod windows_service_impl {
 
     define_windows_service!(ffi_service_main, roadshield_service_main);
 
-    fn roadshield_service_main(_arguments: Vec<OsString>) {
+    fn roadshield_service_main(arguments: Vec<OsString>) {
+        let mut allowed_sid: Option<String> = None;
+        let mut iter = arguments.iter();
+        while let Some(argument) = iter.next() {
+            match argument.to_str() {
+                Some("--allowed-sid") => {
+                    allowed_sid = iter.next().and_then(|value| value.to_str().map(str::to_string));
+                }
+                Some(value) => {
+                    if let Some(sid) = value.strip_prefix("--allowed-sid=") {
+                        allowed_sid = Some(sid.to_string());
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(sid) = allowed_sid {
+            roadshield_core_service::set_allowed_sid(sid);
+        }
         if let Err(err) = run_service() {
             eprintln!("RoadShieldCoreService failed: {err}");
         }

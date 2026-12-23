@@ -110,6 +110,12 @@ pub fn generate_pac(cfg: &PacConfig) -> Result<String, String> {
 
 /// One-line PowerShell command compatible with scripts/roadshield-windows-proxy.ps1.
 pub fn windows_proxy_command(phone_ip: &str, proxy_port: u16, pac_port: u16, user: &str, pass: &str) -> String {
+    let candidate = phone_ip.trim();
+    let phone_ip = if candidate.parse::<std::net::Ipv4Addr>().is_ok() {
+        candidate
+    } else {
+        "192.168.43.1"
+    };
     let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
     format!(
         "powershell -NoProfile -ExecutionPolicy Bypass -File .\\roadshield-windows-proxy.ps1 -PhoneIp {phone_ip} -ProxyPort {proxy_port} -PacPort {pac_port} -User {} -Pass {} -Mode Pac",

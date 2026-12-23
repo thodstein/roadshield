@@ -16,13 +16,15 @@ use diagnostics::{IpDnsAuditResult, LiveDomainSniffer, SniffedDomain};
 use health::HealthItem;
 use pac::PacConfig;
 use serde::Serialize;
-use service::PipeService;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{Manager, State};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+static HELLO_UNLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[derive(Default)]
 pub struct SidecarState {
@@ -30,6 +32,7 @@ pub struct SidecarState {
     active_channel: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
     mdns_daemon: Mutex<Option<mdns_sd::ServiceDaemon>>,
+    system_proxy_enabled: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -81,6 +84,9 @@ fn stop_everything(state: &SidecarState) {
     }
     if let Ok(mut guard) = state.child.lock() {
         let _ = stop_locked(&mut guard, state);
+    }
+    if state.system_proxy_enabled.swap(false, Ordering::SeqCst) {
+        let _ = clear_system_proxy_inner();
     }
 }
 
@@ -146,8 +152,40 @@ fn validate_real_profile(profile: &ProfileInput) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn save_profile(profile_json: String) -> Result<String, String> {
+fn hello_lock_file() -> PathBuf {
+    app_data_dir().join("hello.lock")
+}
+
+fn hello_lock_enabled() -> bool {
+    hello_lock_file().is_file()
+}
+
+fn mark_hello_unlocked() {
+    if let Ok(mut guard) = HELLO_UNLOCKED_UNTIL.lock() {
+        *guard = Some(Instant::now() + Duration::from_secs(300));
+    }
+}
+
+fn require_hello() -> Result<(), String> {
+    if !hello_lock_enabled() {
+        return Ok(());
+    }
+    if let Ok(guard) = HELLO_UNLOCKED_UNTIL.lock() {
+        if let Some(until) = *guard {
+            if Instant::now() < until {
+                return Ok(());
+            }
+        }
+    }
+    if platform::verify_windows_hello("Доступ к ключам и бэкапам RoadShield")? {
+        mark_hello_unlocked();
+        Ok(())
+    } else {
+        Err("Требуется подтверждение Windows Hello".into())
+    }
+}
+
+fn save_profile_raw(profile_json: String) -> Result<String, String> {
     use base64::Engine;
     let profile: ProfileInput =
         serde_json::from_str(&profile_json).map_err(|e| format!("Некорректный профиль: {e}"))?;
@@ -161,8 +199,7 @@ fn save_profile(profile_json: String) -> Result<String, String> {
     Ok("Профиль сохранён (DPAPI)".into())
 }
 
-#[tauri::command]
-fn load_profile() -> Result<String, String> {
+fn load_profile_raw() -> Result<String, String> {
     use base64::Engine;
     let protected = std::fs::read_to_string(profile_file()).map_err(|_| "Профиль не сохранён".to_string())?;
     let encoded = platform::unprotect_secret_base64(protected.trim())?;
@@ -172,8 +209,46 @@ fn load_profile() -> Result<String, String> {
     String::from_utf8(raw).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn save_profile(profile_json: String) -> Result<String, String> {
+    require_hello()?;
+    save_profile_raw(profile_json)
+}
+
+#[tauri::command]
+fn load_profile() -> Result<String, String> {
+    require_hello()?;
+    load_profile_raw()
+}
+
+#[tauri::command]
+fn enable_hello_lock() -> Result<String, String> {
+    if !platform::verify_windows_hello("Включение защиты ключей Windows Hello")? {
+        return Err("Windows Hello не подтверждён".into());
+    }
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(hello_lock_file(), b"enabled").map_err(|e| e.to_string())?;
+    mark_hello_unlocked();
+    Ok("Защита Windows Hello включена".into())
+}
+
+#[tauri::command]
+fn disable_hello_lock() -> Result<String, String> {
+    if hello_lock_enabled() {
+        require_hello()?;
+    }
+    let _ = std::fs::remove_file(hello_lock_file());
+    Ok("Защита Windows Hello отключена".into())
+}
+
+#[tauri::command]
+fn hello_lock_state() -> bool {
+    hello_lock_enabled()
+}
+
 fn toggle_tray_mode() -> String {
-    let raw = match load_profile() {
+    let raw = match load_profile_raw() {
         Ok(raw) => raw,
         Err(err) => return format!("Режим не изменён: {err}"),
     };
@@ -187,7 +262,7 @@ fn toggle_tray_mode() -> String {
         Ok(json) => json,
         Err(err) => return format!("Режим не изменён: {err}"),
     };
-    match save_profile(json) {
+    match save_profile_raw(json) {
         Ok(_) => format!("Режим: {label}"),
         Err(err) => format!("Режим не изменён: {err}"),
     }
@@ -198,23 +273,28 @@ fn profile_configured() -> bool {
     profile_file().is_file()
 }
 
+const FAIL_CLOSED_PAC: &str =
+    "function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:10808; SOCKS5 127.0.0.1:10808\"; }\n";
+
 fn pac_body() -> String {
-    let config = load_profile()
+    let profile = load_profile_raw()
         .ok()
-        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
-        .map(|profile| PacConfig {
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok());
+    let config = match profile {
+        Some(profile) => PacConfig {
             phone_ip: "127.0.0.1".into(),
             proxy_port: 10808,
             full_tunnel_mode: profile.full_tunnel_mode,
             ai_geo_leak_guard: true,
             youtube_proxy_enabled: profile.youtube_channel != "direct-out",
             custom_proxy_domains: profile.custom_proxy_domains,
-        })
-        .unwrap_or_else(|| PacConfig {
+        },
+        None => PacConfig {
             phone_ip: "127.0.0.1".into(),
             ..PacConfig::default()
-        });
-    pac::generate_pac(&config).unwrap_or_else(|_| "function FindProxyForURL(url, host) { return \"DIRECT\"; }".into())
+        },
+    };
+    pac::generate_pac(&config).unwrap_or_else(|_| FAIL_CLOSED_PAC.to_string())
 }
 
 fn find_proxy_script() -> Option<PathBuf> {
@@ -235,7 +315,7 @@ fn find_proxy_script() -> Option<PathBuf> {
 }
 
 fn load_hotspot_credentials() -> (String, String) {
-    let profile = load_profile()
+    let profile = load_profile_raw()
         .ok()
         .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok());
     match profile {
@@ -244,33 +324,21 @@ fn load_hotspot_credentials() -> (String, String) {
     }
 }
 
-#[tauri::command]
-fn set_system_proxy(mode: Option<String>) -> Result<String, String> {
-    let script = find_proxy_script().ok_or_else(|| {
-        "roadshield-windows-proxy.ps1 не найден рядом с приложением или в scripts/".to_string()
-    })?;
-    let mode = mode.unwrap_or_else(|| "Pac".into());
-    if !matches!(mode.as_str(), "Pac" | "Full" | "EnvOnly") {
-        return Err(format!("Неизвестный режим прокси: {mode}"));
+fn powershell_exe() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let candidate = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from("powershell.exe")
     }
-    let (user, pass) = load_hotspot_credentials();
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
-        .args([
-            "-PhoneIp",
-            "127.0.0.1",
-            "-ProxyPort",
-            "10808",
-            "-PacPort",
-            "10809",
-            "-User",
-            &user,
-            "-Pass",
-            &pass,
-            "-Mode",
-            &mode,
-        ])
+}
+
+fn run_proxy_script(script: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(powershell_exe())
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .args(args)
         .output()
         .map_err(|e| format!("Не удалось запустить roadshield-windows-proxy.ps1: {e}"))?;
     if output.status.success() {
@@ -284,21 +352,53 @@ fn set_system_proxy(mode: Option<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn clear_system_proxy() -> Result<String, String> {
+fn set_system_proxy(mode: Option<String>, state: State<'_, SidecarState>) -> Result<String, String> {
     let script = find_proxy_script().ok_or_else(|| {
         "roadshield-windows-proxy.ps1 не найден рядом с приложением или в scripts/".to_string()
     })?;
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
-        .arg("-Off")
-        .output()
-        .map_err(|e| format!("Не удалось запустить roadshield-windows-proxy.ps1: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    let mode = mode.unwrap_or_else(|| "Pac".into());
+    if !matches!(mode.as_str(), "Pac" | "Full" | "EnvOnly") {
+        return Err(format!("Неизвестный режим прокси: {mode}"));
     }
+    let (user, pass) = load_hotspot_credentials();
+    let args: Vec<String> = vec![
+        "-PhoneIp".into(),
+        "127.0.0.1".into(),
+        "-ProxyPort".into(),
+        "10808".into(),
+        "-PacPort".into(),
+        "10809".into(),
+        "-User".into(),
+        user,
+        "-Pass".into(),
+        pass,
+        "-Mode".into(),
+        mode,
+    ];
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = run_proxy_script(&script, &arg_refs)?;
+    state.system_proxy_enabled.store(true, Ordering::SeqCst);
+    Ok(result)
+}
+
+fn clear_system_proxy_inner() -> Result<String, String> {
+    let script = find_proxy_script().ok_or_else(|| {
+        "roadshield-windows-proxy.ps1 не найден рядом с приложением или в scripts/".to_string()
+    })?;
+    run_proxy_script(&script, &["-Off"])
+}
+
+fn disable_system_proxy_if_enabled(state: &SidecarState) {
+    if state.system_proxy_enabled.swap(false, Ordering::SeqCst) {
+        let _ = clear_system_proxy_inner();
+    }
+}
+
+#[tauri::command]
+fn clear_system_proxy(state: State<'_, SidecarState>) -> Result<String, String> {
+    let result = clear_system_proxy_inner();
+    state.system_proxy_enabled.store(false, Ordering::SeqCst);
+    result
 }
 
 fn ensure_config_from_profile() -> Result<PathBuf, String> {
@@ -309,7 +409,7 @@ fn ensure_config_from_profile() -> Result<PathBuf, String> {
     {
         return Ok(env_path);
     }
-    let raw = load_profile()?;
+    let raw = load_profile_raw()?;
     let profile: ProfileInput =
         serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
     validate_real_profile(&profile)?;
@@ -389,6 +489,7 @@ fn stop_locked(guard: &mut Option<Child>, state: &SidecarState) -> Result<(), St
     if let Ok(mut started) = state.started_at.lock() {
         *started = None;
     }
+    let _ = std::fs::remove_file(generated_config_file());
     Ok(())
 }
 
@@ -404,11 +505,15 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
             if let Ok(mut started) = state.started_at.lock() {
                 *started = None;
             }
+            disable_system_proxy_if_enabled(state);
             return Ok("Туннель остановлен: RoadShieldCoreService".into());
         }
+        require_hello()?;
         let cfg = ensure_config_from_profile()?;
-        service_reply(&format!("TUNNEL_START\t{}", cfg.display()))
-            .ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())??;
+        let result = service_reply(&format!("TUNNEL_START\t{}", cfg.display()))
+            .ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())?;
+        let _ = std::fs::remove_file(&cfg);
+        result?;
         if let Ok(mut channel) = state.active_channel.lock() {
             *channel = "WARP + AmneziaWG → Cloudflare Worker (service)".into();
         }
@@ -421,10 +526,12 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
     if let Some(child) = guard.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             stop_locked(&mut guard, state)?;
+            disable_system_proxy_if_enabled(state);
             return Ok("Туннель остановлен".into());
         }
         *guard = None;
     }
+    require_hello()?;
     let sidecar = find_sidecar().ok_or_else(|| {
         "sing-box.exe sidecar не найден: запустите scripts/fetch-desktop-binaries.ps1 (Windows amd64, AmneziaWG-сборка)".to_string()
     })?;
@@ -452,6 +559,11 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("Не удалось запустить sing-box.exe: {e}"))?;
     *guard = Some(child);
+    let cleanup_cfg = cfg.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = std::fs::remove_file(cleanup_cfg);
+    });
     if let Ok(mut channel) = state.active_channel.lock() {
         *channel = "WARP + AmneziaWG → Cloudflare Worker".into();
     }
@@ -594,6 +706,20 @@ async fn update_srs(
     proxy_pass: Option<String>,
     target_dir: String,
 ) -> Result<diagnostics::SrsUpdateResult, String> {
+    let relative = Path::new(target_dir.trim());
+    if target_dir.trim() != "rules"
+        || relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_))
+        })
+    {
+        return Err("target_dir must be the relative 'rules' directory".into());
+    }
+    let rules_dir = find_sidecar()
+        .and_then(|sidecar| sidecar.parent().map(|parent| parent.join("rules")))
+        .filter(|candidate| candidate.is_dir())
+        .unwrap_or_else(|| app_data_dir().join("rules"));
+    std::fs::create_dir_all(&rules_dir).map_err(|e| e.to_string())?;
     let manifest: diagnostics::SrsManifest =
         serde_json::from_str(include_str!("../../../app/src/main/assets/srs-manifest.json"))
             .map_err(|e| format!("manifest parse failed: {e}"))?;
@@ -602,9 +728,8 @@ async fn update_srs(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let dir = std::path::PathBuf::from(target_dir);
         diagnostics::update_srs(
-            &dir,
+            &rules_dir,
             &manifest.artifacts,
             |url| diagnostics::fetch_srs_through_tunnel(proxy_user.as_deref(), proxy_pass.as_deref(), url),
             now,
@@ -616,6 +741,7 @@ async fn update_srs(
 
 #[tauri::command]
 fn protect_secret(value: String) -> Result<String, String> {
+    require_hello()?;
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
     platform::protect_secret_base64(&encoded)
@@ -623,6 +749,7 @@ fn protect_secret(value: String) -> Result<String, String> {
 
 #[tauri::command]
 fn unprotect_secret(protected_b64: String) -> Result<String, String> {
+    require_hello()?;
     use base64::Engine;
     let encoded = platform::unprotect_secret_base64(&protected_b64)?;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -633,11 +760,17 @@ fn unprotect_secret(protected_b64: String) -> Result<String, String> {
 
 #[tauri::command]
 fn verify_windows_hello(reason: Option<String>) -> Result<bool, String> {
-    platform::verify_windows_hello(reason.as_deref().unwrap_or("Доступ к ключам и бэкапам RoadShield"))
+    let verified =
+        platform::verify_windows_hello(reason.as_deref().unwrap_or("Доступ к ключам и бэкапам RoadShield"))?;
+    if verified {
+        mark_hello_unlocked();
+    }
+    Ok(verified)
 }
 
 #[tauri::command]
 fn create_rshield_backup(payload_json: String, password: String) -> Result<String, String> {
+    require_hello()?;
     use base64::Engine;
     let container = sync::encrypt_rshield(
         payload_json.as_bytes(),
@@ -650,6 +783,7 @@ fn create_rshield_backup(payload_json: String, password: String) -> Result<Strin
 
 #[tauri::command]
 fn open_rshield_backup(container_b64: String, password: String) -> Result<String, String> {
+    require_hello()?;
     use base64::Engine;
     let raw = base64::engine::general_purpose::STANDARD
         .decode(container_b64.trim().as_bytes())
@@ -675,11 +809,18 @@ async fn discover_sync_peers(timeout_ms: Option<u64>) -> Result<Vec<mdns::Discov
 }
 
 #[tauri::command]
+fn generate_sync_pin() -> String {
+    sync::generate_pin()
+}
+
+#[tauri::command]
 async fn sync_as_client(
     host: String,
     port: Option<u16>,
     local_json: String,
+    pin: String,
 ) -> Result<serde_json::Value, String> {
+    sync::validate_pin(&pin)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let identity = sync::PairingIdentity::generate();
         let records: Vec<sync::SyncRecord> =
@@ -690,10 +831,10 @@ async fn sync_as_client(
         stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
         let tls_identity = tls::TlsIdentity::generate()?;
         let mut tls_stream = tls::connect(stream, &tls_identity)?;
-        let (merged, pin) = sync::perform_sync_client(&mut tls_stream, &identity, records)?;
+        let (merged, pin_used) = sync::perform_sync_client(&mut tls_stream, &identity, records, &pin)?;
         tls_stream.conn.send_close_notify();
         let _ = std::io::Write::flush(&mut tls_stream);
-        Ok(serde_json::json!({ "pin": pin, "records": merged, "tls": "1.3-mtls" }))
+        Ok(serde_json::json!({ "pin": pin_used, "records": merged, "tls": "1.3-mtls" }))
     })
     .await
     .map_err(|e| format!("sync client failed: {e}"))?
@@ -704,7 +845,9 @@ async fn sync_as_server(
     port: Option<u16>,
     local_json: String,
     timeout_secs: Option<u64>,
+    pin: String,
 ) -> Result<serde_json::Value, String> {
+    sync::validate_pin(&pin)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let identity = sync::PairingIdentity::generate();
         let records: Vec<sync::SyncRecord> =
@@ -730,10 +873,10 @@ async fn sync_as_server(
         stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
         let tls_identity = tls::TlsIdentity::generate()?;
         let mut tls_stream = tls::accept(stream, &tls_identity)?;
-        let (merged, pin) = sync::perform_sync_server(&mut tls_stream, &identity, records)?;
+        let (merged, pin_used) = sync::perform_sync_server(&mut tls_stream, &identity, records, &pin)?;
         tls_stream.conn.send_close_notify();
         let _ = std::io::Write::flush(&mut tls_stream);
-        Ok(serde_json::json!({ "pin": pin, "records": merged, "tls": "1.3-mtls" }))
+        Ok(serde_json::json!({ "pin": pin_used, "records": merged, "tls": "1.3-mtls" }))
     })
     .await
     .map_err(|e| format!("sync server failed: {e}"))?
@@ -749,14 +892,18 @@ fn spawn_resume_watcher(app: tauri::AppHandle) {
             // on resume restart the tunnel automatically (PBT_APMRESUMEAUTOMATIC behavior).
             if now.duration_since(last) > std::time::Duration::from_secs(30) {
                 let state = app.state::<SidecarState>();
-                let was_running = match state.child.lock() {
+                let local_running = match state.child.lock() {
                     Ok(mut guard) => match guard.as_mut() {
                         Some(child) => matches!(child.try_wait(), Ok(None)),
                         None => false,
                     },
                     Err(_) => false,
                 };
-                if was_running {
+                let service_running = matches!(
+                    service_reply("TUNNEL_STATUS"),
+                    Some(Ok(status)) if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false)
+                );
+                if local_running || service_running {
                     let _ = do_fix(state.inner());
                 }
             }
@@ -780,13 +927,6 @@ pub fn run() {
         )
         .manage(SidecarState::default())
         .setup(|app| {
-            #[cfg(windows)]
-            {
-                if service_reply("PING").is_none() {
-                    let pipe = PipeService::new(service::DEFAULT_PIPE_NAME);
-                    tauri::async_runtime::spawn(async move { pipe.run().await });
-                }
-            }
             let toggle_item = tauri::menu::MenuItem::with_id(
                 app,
                 "toggle",
@@ -851,8 +991,12 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
-            let _ = app.global_shortcut().register("Control+Alt+R");
-            let _ = pac_server::spawn(10809, pac_body);
+            if let Err(err) = app.global_shortcut().register("Control+Alt+R") {
+                eprintln!("Global shortcut register failed: {err}");
+            }
+            if let Err(err) = pac_server::spawn(10809, pac_body) {
+                eprintln!("PAC server bind failed: {err}");
+            }
             if let Ok(daemon) = mdns::advertise(mdns::SYNC_INSTANCE, sync::SYNC_PORT) {
                 if let Ok(mut guard) = app.state::<SidecarState>().mdns_daemon.lock() {
                     *guard = Some(daemon);
@@ -883,11 +1027,15 @@ pub fn run() {
             open_rshield_backup,
             merge_sync_payloads,
             discover_sync_peers,
+            generate_sync_pin,
             sync_as_client,
             sync_as_server,
             save_profile,
             load_profile,
             profile_configured,
+            enable_hello_lock,
+            disable_hello_lock,
+            hello_lock_state,
             set_system_proxy,
             clear_system_proxy
         ])

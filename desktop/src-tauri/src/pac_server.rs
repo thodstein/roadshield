@@ -2,8 +2,11 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+const MAX_CONCURRENT_REQUESTS: usize = 32;
 
 pub fn spawn(
     port: u16,
@@ -12,11 +15,18 @@ pub fn spawn(
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let bound = listener.local_addr()?.port();
     let provider: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(provider);
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            if active.load(Ordering::SeqCst) >= MAX_CONCURRENT_REQUESTS {
+                continue;
+            }
+            active.fetch_add(1, Ordering::SeqCst);
             let provider = Arc::clone(&provider);
+            let active = Arc::clone(&active);
             std::thread::spawn(move || {
                 let _ = handle(stream, provider.as_ref());
+                active.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });

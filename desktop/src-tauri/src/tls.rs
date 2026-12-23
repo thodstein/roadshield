@@ -112,8 +112,8 @@ pub fn server_config(identity: &TlsIdentity) -> Result<Arc<ServerConfig>, String
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(AcceptAnyClientCert(Arc::clone(&provider)));
     let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol versions: {e}"))?
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TLS 1.3 protocol versions: {e}"))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())
         .map_err(|e| format!("server TLS config: {e}"))?;
@@ -124,8 +124,8 @@ pub fn client_config(identity: &TlsIdentity) -> Result<Arc<ClientConfig>, String
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(AcceptAnyServerCert(Arc::clone(&provider)));
     let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol versions: {e}"))?
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TLS 1.3 protocol versions: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![identity.cert_der.clone()], identity.key_der.clone_key())
