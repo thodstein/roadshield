@@ -8,12 +8,13 @@ import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.model.RoutingMode
 import com.roadshield.core.network.model.SmartDnsConfig
+import com.roadshield.core.network.model.WARP_PEER_PUBLIC_KEY
 import com.roadshield.core.network.model.WarpConfig
 import com.roadshield.core.network.model.WorkerConfig
+import com.roadshield.core.warp.NetworkProfileRecord
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -50,6 +51,11 @@ data class SyncMetaEntry(
 @Serializable
 data class SyncMetaFile(
     val records: Map<String, SyncMetaEntry>,
+)
+
+@Serializable
+private data class NetworkProfilesEnvelope(
+    val records: List<NetworkProfileRecord>,
 )
 
 data class AppliedSync(
@@ -102,19 +108,17 @@ object ProfileSyncCodec {
                     put("password", profile.hotspot.password)
                 }
         }
-        if (profile.customDomains.isNotEmpty()) {
-            records[KEY_DOMAINS] =
-                buildJsonArray {
-                    profile.customDomains.forEach { rule ->
-                        add(
-                            buildJsonObject {
-                                put("domain", rule.domain)
-                                put("route", rule.route.name)
-                            },
-                        )
-                    }
+        records[KEY_DOMAINS] =
+            buildJsonArray {
+                profile.customDomains.forEach { rule ->
+                    add(
+                        buildJsonObject {
+                            put("domain", rule.domain)
+                            put("route", rule.route.name)
+                        },
+                    )
                 }
-        }
+            }
         records[KEY_ROUTING] =
             buildJsonObject {
                 put("routing_mode", profile.routingMode.name)
@@ -150,14 +154,25 @@ object ProfileSyncCodec {
                         require(byte in 0..255)
                         byte
                     }
+                val peerPublicKey =
+                    obj["peer_public_key"]?.jsonPrimitive?.contentOrNull ?: WARP_PEER_PUBLIC_KEY
+                require(peerPublicKey == WARP_PEER_PUBLIC_KEY)
+                val privateKey = obj.getValue("private_key").jsonPrimitive.content
+                val ipv6 = obj.getValue("ipv6_address").jsonPrimitive.content
+                val server = obj.getValue("server").jsonPrimitive.content
+                require(PRIVATE_KEY_REGEX.matches(privateKey))
+                require(
+                    ipv6.length in 2..45 &&
+                        ipv6.contains(':') &&
+                        ipv6.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' },
+                )
+                require(hostLike(server))
                 val warp =
                     WarpConfig(
-                        privateKey = obj.getValue("private_key").jsonPrimitive.content,
-                        ipv6Address = obj.getValue("ipv6_address").jsonPrimitive.content,
-                        peerPublicKey =
-                            obj["peer_public_key"]?.jsonPrimitive?.contentOrNull
-                                ?: com.roadshield.core.network.model.WARP_PEER_PUBLIC_KEY,
-                        server = obj.getValue("server").jsonPrimitive.content,
+                        privateKey = privateKey,
+                        ipv6Address = ipv6,
+                        peerPublicKey = peerPublicKey,
+                        server = server,
                         serverPort = obj.getValue("server_port").jsonPrimitive.intOrNull ?: 2408,
                         reserved = reserved,
                         preset =
@@ -183,6 +198,9 @@ object ProfileSyncCodec {
                         domain = obj.getValue("domain").jsonPrimitive.content,
                         proxyIp = obj.getValue("proxy_ip").jsonPrimitive.content,
                     )
+                require(hostLike(worker.server) && hostLike(worker.domain))
+                require(worker.proxyIp.length in 1..261 && hostLike(worker.proxyIp.substringBefore(':')))
+                require(worker.uuid.length in 16..64 && worker.uuid.none { it.isWhitespace() })
                 require(worker.validate().isEmpty())
                 updated = updated.copy(worker = worker)
                 applied += KEY_WORKER
@@ -197,7 +215,7 @@ object ProfileSyncCodec {
                                 .getValue("doh_host")
                                 .jsonPrimitive.content,
                     )
-                require(dns.validate().isEmpty())
+                require(hostLike(dns.dohHost) && dns.validate().isEmpty())
                 updated = updated.copy(smartDns = dns)
                 applied += KEY_SMART_DNS
             }
@@ -214,6 +232,9 @@ object ProfileSyncCodec {
                         password = obj.getValue("password").jsonPrimitive.content,
                     )
                 require(hotspot.validate().isEmpty())
+                require(hotspot.username.length in 1..128 && hotspot.password.length in 1..64)
+                require(hotspot.phoneIp != "0.0.0.0" && hotspot.phoneIp.matches(IPV4_REGEX))
+                require(hotspot.proxyPort in 1..65535 && hotspot.pacPort in 1..65535)
                 updated = updated.copy(hotspot = hotspot)
                 applied += KEY_HOTSPOT
             }
@@ -221,7 +242,7 @@ object ProfileSyncCodec {
         remote[KEY_DOMAINS]?.let { value ->
             runCatching {
                 val rules = parseDomainRules(value)
-                require(rules.all { RoadShieldProfile.DOMAIN_REGEX.matches(it.domain) })
+                require(rules.all { domainValid(it.domain) })
                 updated = updated.copy(customDomains = rules)
                 applied += KEY_DOMAINS
             }
@@ -280,7 +301,13 @@ object ProfileSyncCodec {
                     provided++
                 }
                 settings.excluded_packages?.let { packages ->
-                    candidate = candidate.copy(excludedPackages = packages.filter { it.isNotBlank() }.map { it.trim() })
+                    val cleaned =
+                        packages
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .onEach { require(it.length <= 255 && PACKAGE_REGEX.matches(it)) }
+                    require(cleaned.size <= 256)
+                    candidate = candidate.copy(excludedPackages = cleaned)
                     provided++
                 }
                 require(provided > 0)
@@ -291,10 +318,24 @@ object ProfileSyncCodec {
         var networkProfilesJson: String? = null
         remote[KEY_NETWORK_PROFILES]?.let { value ->
             val payload = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
-            if (!payload.isNullOrBlank()) {
+            if (!payload.isNullOrBlank() && payload.length <= 256 * 1024) {
                 runCatching {
-                    val root = Json.parseToJsonElement(payload).jsonObject
-                    require(root["records"] is JsonArray)
+                    val snapshot =
+                        json.decodeFromJsonElement(
+                            NetworkProfilesEnvelope.serializer(),
+                            Json.parseToJsonElement(payload),
+                        )
+                    require(snapshot.records.size <= 512)
+                    val allowedChannels = OutboundChannel.entries.map { it.outboundTag }.toSet()
+                    snapshot.records.forEach { record ->
+                        require(record.key.isNotBlank() && record.key.length <= 200)
+                        require(record.kind == "wifi" || record.kind == "mobile")
+                        require(record.bestChannel in allowedChannels)
+                        record.endpoint?.let { require(hostLike(it)) }
+                        record.endpointPort?.let { require(it in 1..65535) }
+                        record.preset?.let { require(it.validate().isEmpty()) }
+                        require(record.updatedAtMs >= 0)
+                    }
                     networkProfilesJson = payload
                     applied += KEY_NETWORK_PROFILES
                 }
@@ -334,6 +375,17 @@ object ProfileSyncCodec {
     private fun channel(tag: String): OutboundChannel =
         OutboundChannel.entries.firstOrNull { it.outboundTag == tag }
             ?: error("Unsupported outbound channel: $tag")
+
+    private val PRIVATE_KEY_REGEX = Regex("^[A-Za-z0-9+/_-]{43}=$")
+    private val IPV4_REGEX = Regex("^(25[0-5]|2[0-4]\\d|1?\\d?\\d)(\\.(25[0-5]|2[0-4]\\d|1?\\d?\\d)){3}$")
+    private val PACKAGE_REGEX = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
+
+    private fun hostLike(value: String): Boolean = value.length in 1..253 && value.none { it.isWhitespace() || it in "/?#&" }
+
+    private fun domainValid(domain: String): Boolean =
+        domain.length <= 253 &&
+            RoadShieldProfile.DOMAIN_REGEX.matches(domain) &&
+            domain.split('.').all { it.length in 1..63 }
 
     private fun warpValue(warp: WarpConfig): JsonObject =
         buildJsonObject {

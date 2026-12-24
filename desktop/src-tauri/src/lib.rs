@@ -842,6 +842,16 @@ fn sync_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_private_sync_peer(address: &std::net::SocketAddr) -> bool {
+    match address.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn load_saved_sync_profile() -> Result<ProfileInput, String> {
     require_hello()?;
     let raw = load_profile_raw()
@@ -878,16 +888,15 @@ async fn sync_as_client(
         let _ = std::io::Write::flush(&mut tls_stream);
         let (updated, applied) = profile_sync::apply_records(&profile, &merged);
         validate_real_profile(&updated)?;
-        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, now);
+        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, &applied, now);
         Ok((merged, updated, applied, next_meta, pin_used))
     })
     .await
     .map_err(|e| format!("sync client failed: {e}"))??;
-    let (merged, updated, applied, next_meta, pin_used) = result;
+    let (merged, updated, applied, next_meta, _pin_used) = result;
     save_profile_raw(serde_json::to_string(&updated).map_err(|e| e.to_string())?)?;
     profile_sync::save_meta(&meta_path, &next_meta)?;
     Ok(serde_json::json!({
-        "pin": pin_used,
         "applied": applied,
         "records": merged.len(),
         "tls": "1.3-mtls"
@@ -915,7 +924,12 @@ async fn sync_as_server(
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.unwrap_or(60));
         let mut stream = loop {
             match listener.accept() {
-                Ok((stream, _)) => break stream,
+                Ok((stream, peer)) => {
+                    if !is_private_sync_peer(&peer) {
+                        return Err("sync peer must be on a private/local network".into());
+                    }
+                    break stream;
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
                         return Err("sync timeout: no peer connected".into());
@@ -935,16 +949,15 @@ async fn sync_as_server(
         let _ = std::io::Write::flush(&mut tls_stream);
         let (updated, applied) = profile_sync::apply_records(&profile, &merged);
         validate_real_profile(&updated)?;
-        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, now);
+        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, &applied, now);
         Ok((merged, updated, applied, next_meta, pin_used))
     })
     .await
     .map_err(|e| format!("sync server failed: {e}"))??;
-    let (merged, updated, applied, next_meta, pin_used) = result;
+    let (merged, updated, applied, next_meta, _pin_used) = result;
     save_profile_raw(serde_json::to_string(&updated).map_err(|e| e.to_string())?)?;
     profile_sync::save_meta(&meta_path, &next_meta)?;
     Ok(serde_json::json!({
-        "pin": pin_used,
         "applied": applied,
         "records": merged.len(),
         "tls": "1.3-mtls"

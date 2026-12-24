@@ -28,19 +28,32 @@ class SyncNsdManager(
     @Volatile
     private var registrationListener: NsdManager.RegistrationListener? = null
 
+    private var timeoutRunnable: Runnable? = null
+    private var generation: Int = 0
+
     @Synchronized
     fun discover(
         timeoutMs: Long,
         onResult: (List<SyncPeer>) -> Unit,
     ) {
-        stopDiscovery()
+        stopDiscoveryInternal()
+        val token = ++generation
+        var delivered = false
+        val finishOnce = { peers: List<SyncPeer> ->
+            synchronized(this) {
+                if (!delivered && token == generation) {
+                    delivered = true
+                    onResult(peers)
+                }
+            }
+        }
         discovered.clear()
         val listener =
             object : NsdManager.DiscoveryListener {
                 override fun onDiscoveryStarted(regType: String) = Unit
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                    discovered.add(serviceInfo)
+                    if (token == generation) discovered.add(serviceInfo)
                 }
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
@@ -51,8 +64,8 @@ class SyncNsdManager(
                     serviceType: String,
                     errorCode: Int,
                 ) {
-                    stopDiscovery()
-                    onResult(emptyList())
+                    stopDiscoveryInternal()
+                    finishOnce(emptyList())
                 }
 
                 override fun onStopDiscoveryFailed(
@@ -65,26 +78,36 @@ class SyncNsdManager(
             nsd.discoverServices(SyncProtocol.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (_: Exception) {
             discoveryListener = null
-            onResult(emptyList())
+            finishOnce(emptyList())
             return
         }
-        mainHandler.postDelayed({
-            stopDiscovery()
-            val snapshot = synchronized(discovered) { discovered.toList().distinctBy { it.serviceName } }
-            mainHandler.postDelayed({
-                resolveAll(snapshot, 0, mutableListOf(), onResult)
-            }, 150)
-        }, timeoutMs)
+        val runnable =
+            Runnable {
+                synchronized(this@SyncNsdManager) {
+                    if (token != generation) return@Runnable
+                    stopDiscoveryInternal()
+                    val snapshot = synchronized(discovered) { discovered.toList().distinctBy { it.serviceName } }
+                    mainHandler.postDelayed({
+                        if (token == generation) {
+                            resolveAll(snapshot, 0, mutableListOf(), token, finishOnce)
+                        }
+                    }, 150)
+                }
+            }
+        timeoutRunnable = runnable
+        mainHandler.postDelayed(runnable, timeoutMs)
     }
 
     private fun resolveAll(
         pending: List<NsdServiceInfo>,
         index: Int,
         peers: MutableList<SyncPeer>,
-        onResult: (List<SyncPeer>) -> Unit,
+        token: Int,
+        finishOnce: (List<SyncPeer>) -> Unit,
     ) {
+        if (token != generation) return
         if (index >= pending.size) {
-            onResult(peers.toList())
+            finishOnce(peers.toList())
             return
         }
         val info = pending[index]
@@ -94,30 +117,39 @@ class SyncNsdManager(
                     serviceInfo: NsdServiceInfo,
                     errorCode: Int,
                 ) {
-                    resolveAll(pending, index + 1, peers, onResult)
+                    if (token == generation) resolveAll(pending, index + 1, peers, token, finishOnce)
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    if (token != generation) return
                     @Suppress("DEPRECATION")
                     val address = serviceInfo.host?.hostAddress
                     if (!address.isNullOrBlank() && serviceInfo.port > 0) {
                         peers.add(SyncPeer(serviceInfo.serviceName, address, serviceInfo.port))
                     }
-                    resolveAll(pending, index + 1, peers, onResult)
+                    resolveAll(pending, index + 1, peers, token, finishOnce)
                 }
             }
         try {
             nsd.resolveService(info, listener)
         } catch (_: Exception) {
-            resolveAll(pending, index + 1, peers, onResult)
+            resolveAll(pending, index + 1, peers, token, finishOnce)
         }
     }
 
     @Synchronized
-    fun stopDiscovery() {
+    private fun stopDiscoveryInternal() {
+        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnable = null
         val listener = discoveryListener ?: return
         discoveryListener = null
         runCatching { nsd.stopServiceDiscovery(listener) }
+    }
+
+    @Synchronized
+    fun stopDiscovery() {
+        generation++
+        stopDiscoveryInternal()
     }
 
     @Synchronized

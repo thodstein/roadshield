@@ -52,6 +52,7 @@ type ProfileForm = {
   ai_guard_openai: boolean;
   ai_guard_gemini: boolean;
   custom_proxy_domains: string;
+  custom_direct_domains: string;
 };
 
 const initialStatus: TunnelStatus = {
@@ -90,6 +91,7 @@ export default function App() {
     ai_guard_openai: true,
     ai_guard_gemini: true,
     custom_proxy_domains: "",
+    custom_direct_domains: "",
   });
   const [profileSaved, setProfileSaved] = useState(false);
   const [status, setStatus] = useState<TunnelStatus>(initialStatus);
@@ -274,6 +276,7 @@ export default function App() {
     process_proxy: profile.process_proxy.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
     process_direct: profile.process_direct.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
     custom_proxy_domains: profile.custom_proxy_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    custom_direct_domains: profile.custom_direct_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
   });
 
   const saveProfile = () =>
@@ -294,6 +297,7 @@ export default function App() {
         process_proxy: parsed.process_proxy ?? prev.process_proxy,
         process_direct: parsed.process_direct ?? prev.process_direct,
         custom_proxy_domains: parsed.custom_proxy_domains ?? prev.custom_proxy_domains,
+        custom_direct_domains: parsed.custom_direct_domains ?? prev.custom_direct_domains,
       }));
       setMessage("Профиль загружен (DPAPI)");
     });
@@ -636,7 +640,8 @@ export default function App() {
               <input value={profile.hotspot_user} onChange={(e) => setField("hotspot_user", e.target.value)} placeholder="Hotspot user" className="w-1/2 rounded bg-slate-800 px-2 py-1 text-[10px]" />
               <input value={profile.hotspot_password} onChange={(e) => setField("hotspot_password", e.target.value)} placeholder="Hotspot password" className="w-1/2 rounded bg-slate-800 px-2 py-1 text-[10px]" />
             </div>
-            <input value={profile.custom_proxy_domains} onChange={(e) => setField("custom_proxy_domains", e.target.value)} placeholder="Доп. домены в туннель (через запятую)" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.custom_proxy_domains} onChange={(e) => setField("custom_proxy_domains", e.target.value)} placeholder="Доп. домены в туннель (через запятую)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.custom_direct_domains} onChange={(e) => setField("custom_direct_domains", e.target.value)} placeholder="Доп. домены напрямую (через запятую)" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
           </section>
           <section className="rounded-xl bg-rs-surface p-2">
             <h2 className="mb-1 text-xs font-semibold">Маршрутизация и процессы</h2>

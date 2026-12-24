@@ -980,6 +980,7 @@ class RoadShieldRepository(
     }
 
     private suspend fun applySyncResult(result: SyncSessionResult): Int {
+        val previousMeta = loadSyncMeta()
         val remote = result.records.associate { it.key to it.value }
         val applied: AppliedSync = ProfileSyncCodec.applyRecords(_profile.value, remote)
         if (applied.appliedKeys.isNotEmpty()) {
@@ -997,8 +998,14 @@ class RoadShieldRepository(
         val now = System.currentTimeMillis() / 1000
         val meta =
             finalValues.mapValues { (key, value) ->
-                val updatedAt = mergedByKey[key]?.updatedAt?.takeIf { it <= now + 86_400 } ?: now
-                SyncMetaEntry(sha256Hex(value.toString()), updatedAt)
+                val hash = sha256Hex(value.toString())
+                val updatedAt =
+                    if (key in applied.appliedKeys) {
+                        mergedByKey[key]?.updatedAt?.takeIf { it <= now + 86_400 } ?: now
+                    } else {
+                        previousMeta[key]?.takeIf { it.hash == hash }?.updatedAt ?: now
+                    }
+                SyncMetaEntry(hash, updatedAt)
             }
         saveSyncMeta(meta)
         return result.records.size

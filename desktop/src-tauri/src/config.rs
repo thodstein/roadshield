@@ -102,6 +102,8 @@ pub struct ProfileInput {
     pub ai_guard_gemini: bool,
     #[serde(default)]
     pub custom_proxy_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_direct_domains: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -142,6 +144,7 @@ impl ProfileInput {
             ai_guard_openai: true,
             ai_guard_gemini: true,
             custom_proxy_domains: vec![],
+            custom_direct_domains: vec![],
         }
     }
 
@@ -150,7 +153,7 @@ impl ProfileInput {
         if self.youtube_channel != "warp-amnezia-out" && self.youtube_channel != "direct-out" {
             problems.push("youtube-out must be warp-amnezia-out or direct-out (never Cloudflare Worker)".into());
         }
-        for domain in &self.custom_proxy_domains {
+        for domain in self.custom_proxy_domains.iter().chain(self.custom_direct_domains.iter()) {
             let ok = !domain.is_empty()
                 && domain.len() <= 253
                 && domain
@@ -252,6 +255,9 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
     if p.data_saver_enabled {
         route_rules.insert(3, json!({ "rule_set": ["rs-ads-block"], "action": "reject" }));
     }
+    if !p.custom_direct_domains.is_empty() {
+        route_rules.push(json!({ "domain_suffix": p.custom_direct_domains, "outbound": direct_tag }));
+    }
     if !p.custom_proxy_domains.is_empty() {
         route_rules.push(json!({ "domain_suffix": p.custom_proxy_domains, "outbound": primary_tag }));
     }
@@ -284,6 +290,9 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         dns_rules.push(json!({ "rule_set": ["rs-ads-block"], "server": "dns-block", "disable_cache": true }));
     }
     dns_rules.push(json!({ "domain_suffix": DIRECT_TLDS, "server": "dns-direct" }));
+    if !p.custom_direct_domains.is_empty() {
+        dns_rules.push(json!({ "domain_suffix": p.custom_direct_domains, "server": "dns-direct" }));
+    }
     dns_rules.push(json!({ "domain_suffix": dns_proxy_domains, "server": "dns-proxy" }));
 
     let mut ai_general_outbounds: Vec<Value> = vec![
@@ -397,6 +406,7 @@ mod tests {
             ai_guard_openai: true,
             ai_guard_gemini: true,
             custom_proxy_domains: vec![],
+            custom_direct_domains: vec![],
         }
     }
 

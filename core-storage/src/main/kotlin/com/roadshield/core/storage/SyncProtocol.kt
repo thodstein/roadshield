@@ -1,5 +1,6 @@
 package com.roadshield.core.storage
 
+import com.roadshield.core.warp.X25519
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -11,6 +12,8 @@ import net.i2p.crypto.eddsa.spec.EdDSAPrivateKeySpec
 import net.i2p.crypto.eddsa.spec.EdDSAPublicKeySpec
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -45,6 +48,7 @@ object SyncProtocol {
     const val PIN_ITERATIONS: Int = 600_000
     const val PAYLOAD_ITERATIONS: Int = 100_000
     const val MAX_FRAME_BYTES: Int = 4 * 1024 * 1024
+    private const val MAX_HANDSHAKE_BYTES: Int = 4096
     private const val MAX_FUTURE_SKEW_SECS: Long = 86_400L
     private const val HANDSHAKE_LABEL = "roadshield-sync-v1"
     private val random = SecureRandom()
@@ -60,6 +64,7 @@ object SyncProtocol {
     private data class ClientHelloDto(
         val nonce: List<Int>,
         @SerialName("public_key") val publicKey: List<Int>,
+        @SerialName("ecdh_public_key") val ecdhPublicKey: List<Int>,
         val signature: List<Int>,
     )
 
@@ -68,6 +73,7 @@ object SyncProtocol {
         val nonce: List<Int>,
         @SerialName("echo_nonce") val echoNonce: List<Int>,
         @SerialName("public_key") val publicKey: List<Int>,
+        @SerialName("ecdh_public_key") val ecdhPublicKey: List<Int>,
         val signature: List<Int>,
         val proof: List<Int>,
     )
@@ -119,8 +125,12 @@ object SyncProtocol {
                 } catch (_: SocketTimeoutException) {
                     throw SyncProtocolException("sync timeout: no peer connected")
                 }
+            if (!isPrivatePeer(socket.inetAddress)) {
+                runCatching { socket.close() }
+                throw SyncProtocolException("sync peer must be on a private/local network")
+            }
             socket.use { sslSocket ->
-                sslSocket.soTimeout = timeoutMs
+                sslSocket.soTimeout = minOf(timeoutMs, 20_000)
                 return runServerSession(sslSocket, localRecords, pin)
             }
         }
@@ -134,18 +144,25 @@ object SyncProtocol {
         val local = sanitizeRecords(localRecords)
         val identity = newIdentity()
         val clientNonce = randomBytes(16)
+        val clientEcdhPrivate = X25519.generatePrivateKey(random)
+        val clientEcdhPublic = X25519.publicKey(clientEcdhPrivate)
         val clientHello =
             ClientHelloDto(
                 nonce = clientNonce.toIntList(),
                 publicKey = identity.publicKey.toIntList(),
-                signature = sign(identity.privateKey, clientHelloMessage(clientNonce, identity.publicKey)).toIntList(),
+                ecdhPublicKey = clientEcdhPublic.toIntList(),
+                signature =
+                    sign(
+                        identity.privateKey,
+                        clientHelloMessage(clientNonce, identity.publicKey, clientEcdhPublic),
+                    ).toIntList(),
             )
         writeFrame(socket.outputStream, json.encodeToString(ClientHelloDto.serializer(), clientHello).toByteArray(StandardCharsets.UTF_8))
 
         val serverHello =
             json.decodeFromString(
                 ServerHelloDto.serializer(),
-                String(readFrame(socket.inputStream), StandardCharsets.UTF_8),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES), StandardCharsets.UTF_8),
             )
         val echoNonce = serverHello.echoNonce.toBytesExact(16, "echo_nonce")
         if (!echoNonce.contentEquals(clientNonce)) {
@@ -156,8 +173,20 @@ object SyncProtocol {
         if (serverPublicKey.contentEquals(identity.publicKey)) {
             throw SyncProtocolException("reflected pairing key rejected")
         }
+        val serverEcdhPublic = serverHello.ecdhPublicKey.toBytesExact(32, "ecdh_public_key")
+        if (serverEcdhPublic.contentEquals(clientEcdhPublic)) {
+            throw SyncProtocolException("reflected ecdh key rejected")
+        }
         val serverSignature = serverHello.signature.toBytesExact(64, "signature")
-        val transcript = transcript(clientNonce, serverNonce, identity.publicKey, serverPublicKey)
+        val transcript =
+            transcript(
+                clientNonce,
+                serverNonce,
+                identity.publicKey,
+                serverPublicKey,
+                clientEcdhPublic,
+                serverEcdhPublic,
+            )
         if (!verify(serverPublicKey, serverHelloMessage(transcript), serverSignature)) {
             throw SyncProtocolException("pairing handshake verification failed")
         }
@@ -172,7 +201,8 @@ object SyncProtocol {
             json.encodeToString(ProofDto.serializer(), ProofDto(clientProof.toIntList())).toByteArray(StandardCharsets.UTF_8),
         )
 
-        val passwordChars = payloadPassword(key, transcript).toCharArray()
+        val sharedSecret = X25519.sharedSecret(clientEcdhPrivate, serverEcdhPublic)
+        val passwordChars = payloadPassword(key, transcript, sharedSecret).toCharArray()
         try {
             val container =
                 RshieldCrypto.encrypt(
@@ -201,25 +231,40 @@ object SyncProtocol {
         val clientHello =
             json.decodeFromString(
                 ClientHelloDto.serializer(),
-                String(readFrame(socket.inputStream), StandardCharsets.UTF_8),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES), StandardCharsets.UTF_8),
             )
         val clientNonce = clientHello.nonce.toBytesExact(16, "nonce")
         val clientPublicKey = clientHello.publicKey.toBytesExact(32, "public_key")
         if (clientPublicKey.contentEquals(identity.publicKey)) {
             throw SyncProtocolException("reflected pairing key rejected")
         }
+        val clientEcdhPublic = clientHello.ecdhPublicKey.toBytesExact(32, "ecdh_public_key")
         val clientSignature = clientHello.signature.toBytesExact(64, "signature")
-        if (!verify(clientPublicKey, clientHelloMessage(clientNonce, clientPublicKey), clientSignature)) {
+        if (!verify(clientPublicKey, clientHelloMessage(clientNonce, clientPublicKey, clientEcdhPublic), clientSignature)) {
             throw SyncProtocolException("pairing handshake verification failed")
         }
         val serverNonce = randomBytes(16)
-        val transcript = transcript(clientNonce, serverNonce, clientPublicKey, identity.publicKey)
+        val serverEcdhPrivate = X25519.generatePrivateKey(random)
+        val serverEcdhPublic = X25519.publicKey(serverEcdhPrivate)
+        if (serverEcdhPublic.contentEquals(clientEcdhPublic)) {
+            throw SyncProtocolException("reflected ecdh key rejected")
+        }
+        val transcript =
+            transcript(
+                clientNonce,
+                serverNonce,
+                clientPublicKey,
+                identity.publicKey,
+                clientEcdhPublic,
+                serverEcdhPublic,
+            )
         val key = derivePinKey(pin, transcript, PIN_ITERATIONS)
         val serverHello =
             ServerHelloDto(
                 nonce = serverNonce.toIntList(),
                 echoNonce = clientNonce.toIntList(),
                 publicKey = identity.publicKey.toIntList(),
+                ecdhPublicKey = serverEcdhPublic.toIntList(),
                 signature = sign(identity.privateKey, serverHelloMessage(transcript)).toIntList(),
                 proof = proof(key, "server-proof", transcript).toIntList(),
             )
@@ -231,13 +276,14 @@ object SyncProtocol {
         val clientProof =
             json.decodeFromString(
                 ProofDto.serializer(),
-                String(readFrame(socket.inputStream), StandardCharsets.UTF_8),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES), StandardCharsets.UTF_8),
             )
         val expectedClientProof = proof(key, "client-proof", transcript)
         if (!constantTimeEquals(expectedClientProof, clientProof.proof.toBytesAny("proof"))) {
             throw SyncProtocolException("pairing PIN verification failed")
         }
-        val passwordChars = payloadPassword(key, transcript).toCharArray()
+        val sharedSecret = X25519.sharedSecret(serverEcdhPrivate, clientEcdhPublic)
+        val passwordChars = payloadPassword(key, transcript, sharedSecret).toCharArray()
         try {
             val container = readFrame(socket.inputStream)
             val decrypted = String(RshieldCrypto.decrypt(container, passwordChars), StandardCharsets.UTF_8)
@@ -279,8 +325,13 @@ object SyncProtocol {
     internal fun payloadPassword(
         key: ByteArray,
         transcript: ByteArray,
+        sharedSecret: ByteArray,
     ): String {
-        val derived = hmacSha256(key, "roadshield-payload".toByteArray(StandardCharsets.US_ASCII) + transcript)
+        val derived =
+            hmacSha256(
+                key,
+                "roadshield-payload".toByteArray(StandardCharsets.US_ASCII) + transcript + sharedSecret,
+            )
         return java.util.Base64
             .getUrlEncoder()
             .withoutPadding()
@@ -292,17 +343,26 @@ object SyncProtocol {
         serverNonce: ByteArray,
         clientPublicKey: ByteArray,
         serverPublicKey: ByteArray,
+        clientEcdhPublic: ByteArray,
+        serverEcdhPublic: ByteArray,
     ): ByteArray =
         HANDSHAKE_LABEL.toByteArray(StandardCharsets.US_ASCII) +
             clientNonce +
             serverNonce +
             clientPublicKey +
-            serverPublicKey
+            serverPublicKey +
+            clientEcdhPublic +
+            serverEcdhPublic
 
     internal fun clientHelloMessage(
         clientNonce: ByteArray,
         clientPublicKey: ByteArray,
-    ): ByteArray = "client".toByteArray(StandardCharsets.US_ASCII) + clientNonce + clientPublicKey
+        clientEcdhPublic: ByteArray,
+    ): ByteArray =
+        "client".toByteArray(StandardCharsets.US_ASCII) +
+            clientNonce +
+            clientPublicKey +
+            clientEcdhPublic
 
     internal fun serverHelloMessage(transcript: ByteArray): ByteArray = "server".toByteArray(StandardCharsets.US_ASCII) + transcript
 
@@ -359,6 +419,13 @@ object SyncProtocol {
             engine.verify(signature)
         }.getOrDefault(false)
 
+    private fun isPrivatePeer(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress || address.isSiteLocalAddress || address.isLinkLocalAddress) {
+            return true
+        }
+        return address is Inet6Address && (address.address[0].toInt() and 0xFE) == 0xFC
+    }
+
     private fun randomBytes(size: Int): ByteArray = ByteArray(size).also(random::nextBytes)
 
     private fun ByteArray.toIntList(): List<Int> = map { it.toInt() and 0xFF }
@@ -388,11 +455,14 @@ object SyncProtocol {
         output.flush()
     }
 
-    private fun readFrame(input: InputStream): ByteArray {
+    private fun readFrame(
+        input: InputStream,
+        maxBytes: Int = MAX_FRAME_BYTES,
+    ): ByteArray {
         val header = ByteArray(4)
         readFully(input, header)
         val length = ByteBuffer.wrap(header).int
-        if (length < 0 || length > MAX_FRAME_BYTES) throw SyncProtocolException("frame too large")
+        if (length < 0 || length > maxBytes) throw SyncProtocolException("frame too large")
         val payload = ByteArray(length)
         readFully(input, payload)
         return payload

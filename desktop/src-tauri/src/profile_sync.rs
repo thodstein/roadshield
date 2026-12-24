@@ -127,14 +127,18 @@ fn encode_values(profile: &ProfileInput) -> Vec<(&'static str, Value)> {
             }),
         ));
     }
-    if !profile.custom_proxy_domains.is_empty() {
-        let domains: Vec<Value> = profile
-            .custom_proxy_domains
+    let mut domains: Vec<Value> = profile
+        .custom_proxy_domains
+        .iter()
+        .map(|domain| json!({ "domain": domain, "route": "PROXY" }))
+        .collect();
+    domains.extend(
+        profile
+            .custom_direct_domains
             .iter()
-            .map(|domain| json!({ "domain": domain, "route": "PROXY" }))
-            .collect();
-        values.push((KEY_DOMAINS, Value::Array(domains)));
-    }
+            .map(|domain| json!({ "domain": domain, "route": "DIRECT" })),
+    );
+    values.push((KEY_DOMAINS, Value::Array(domains)));
     let youtube_direct = profile.youtube_channel == "direct-out";
     values.push((
         KEY_ROUTING,
@@ -187,27 +191,34 @@ fn record_value<'a>(
         .map(|record| &record.value)
 }
 
-fn parse_domains(value: &Value) -> Option<Vec<String>> {
+fn parse_domains(value: &Value) -> Option<(Vec<String>, Vec<String>)> {
     let items = value.as_array()?;
-    let mut domains = BTreeSet::new();
+    let mut proxy = BTreeSet::new();
+    let mut direct = BTreeSet::new();
     for item in items {
-        let domain = if let Some(text) = item.as_str() {
-            Some(text)
+        let (domain, is_direct) = if let Some(text) = item.as_str() {
+            (text, false)
         } else if let Some(object) = item.as_object() {
-            if object.get("route").and_then(Value::as_str) == Some("DIRECT") {
-                continue;
-            }
-            object.get("domain").and_then(Value::as_str)
+            let is_direct = match object.get("route").and_then(Value::as_str) {
+                Some("DIRECT") => true,
+                Some("PROXY") | None => false,
+                Some(_) => return None,
+            };
+            (object.get("domain").and_then(Value::as_str)?, is_direct)
         } else {
             return None;
         };
-        let domain = domain?.trim().to_ascii_lowercase();
+        let domain = domain.trim().to_ascii_lowercase();
         if !valid_domain(&domain) {
             return None;
         }
-        domains.insert(domain);
+        if is_direct {
+            direct.insert(domain);
+        } else {
+            proxy.insert(domain);
+        }
     }
-    Some(domains.into_iter().collect())
+    Some((proxy.into_iter().collect(), direct.into_iter().collect()))
 }
 
 fn apply_routing(
@@ -281,9 +292,15 @@ fn apply_routing(
                     return false;
                 };
                 let text = text.trim();
+                if text.len() > 260 || text.chars().any(char::is_control) {
+                    return false;
+                }
                 if !text.is_empty() {
                     parsed.push(text.to_string());
                 }
+            }
+            if parsed.len() > 256 {
+                return false;
             }
             match key {
                 "process_proxy" => candidate.process_proxy = parsed,
@@ -397,8 +414,9 @@ pub fn apply_records(
         }
     }
     if let Some(value) = record_value(remote, KEY_DOMAINS) {
-        if let Some(domains) = parse_domains(value) {
-            updated.custom_proxy_domains = domains;
+        if let Some((proxy, direct)) = parse_domains(value) {
+            updated.custom_proxy_domains = proxy;
+            updated.custom_direct_domains = direct;
             applied.push(KEY_DOMAINS.to_string());
         }
     }
@@ -414,25 +432,28 @@ pub fn update_meta_after_merge(
     profile: &ProfileInput,
     previous: &SyncMetaFile,
     merged: &[SyncRecord],
+    applied: &[String],
     now: i64,
 ) -> SyncMetaFile {
     let max_allowed = now.saturating_add(MAX_FUTURE_SKEW_SECS);
     let mut records = BTreeMap::new();
     for (key, value) in encode_values(profile) {
         let hash = hash_value(&value);
-        let updated_at = merged
-            .iter()
-            .filter(|record| record.key == key && record.updated_at <= max_allowed)
-            .map(|record| record.updated_at)
-            .max()
-            .or_else(|| {
-                previous
-                    .records
-                    .get(key)
-                    .filter(|entry| entry.hash == hash)
-                    .map(|entry| entry.updated_at)
-            })
-            .unwrap_or(now);
+        let updated_at = if applied.iter().any(|applied_key| applied_key == key) {
+            merged
+                .iter()
+                .filter(|record| record.key == key && record.updated_at <= max_allowed)
+                .map(|record| record.updated_at)
+                .max()
+                .unwrap_or(now)
+        } else {
+            previous
+                .records
+                .get(key)
+                .filter(|entry| entry.hash == hash)
+                .map(|entry| entry.updated_at)
+                .unwrap_or(now)
+        };
         records.insert(key.to_string(), SyncMetaEntry { hash, updated_at });
     }
     SyncMetaFile { records }
@@ -469,6 +490,7 @@ mod tests {
             ai_guard_openai: true,
             ai_guard_gemini: true,
             custom_proxy_domains: vec!["api.example.org".into()],
+            custom_direct_domains: vec!["direct.example.org".into()],
         }
     }
 
@@ -478,13 +500,23 @@ mod tests {
         let meta = SyncMetaFile::default();
         let first = build_local_records(&profile, &meta, 1000);
         assert!(first.iter().all(|record| record.updated_at == 1000));
-        let meta = update_meta_after_merge(&profile, &SyncMetaFile::default(), &first, 1000);
+        let applied_keys: Vec<String> = first.iter().map(|record| record.key.clone()).collect();
+        let meta = update_meta_after_merge(&profile, &SyncMetaFile::default(), &first, &applied_keys, 1000);
         let second = build_local_records(&profile, &meta, 2000);
         assert!(second.iter().all(|record| record.updated_at == 1000));
         profile.custom_proxy_domains = vec!["new.example.org".into()];
         let third = build_local_records(&profile, &meta, 3000);
         let domains = third.iter().find(|record| record.key == KEY_DOMAINS).unwrap();
         assert_eq!(domains.updated_at, 3000);
+        let empty_domains = ProfileInput {
+            custom_proxy_domains: vec![],
+            custom_direct_domains: vec![],
+            ..profile.clone()
+        };
+        let cleared = build_local_records(&empty_domains, &SyncMetaFile::default(), 4000);
+        assert!(cleared
+            .iter()
+            .any(|record| record.key == KEY_DOMAINS && record.value.as_array().is_some_and(|items| items.is_empty())));
     }
 
     #[test]
@@ -523,7 +555,11 @@ mod tests {
             },
             SyncRecord {
                 key: KEY_DOMAINS.into(),
-                value: json!([{ "domain": "Claude.ai", "route": "PROXY" }, "api.example.org"]),
+                value: json!([
+                    { "domain": "Claude.ai", "route": "PROXY" },
+                    { "domain": "Direct.Example.org", "route": "DIRECT" },
+                    "api.example.org"
+                ]),
                 updated_at: 100,
             },
             SyncRecord {
@@ -559,6 +595,7 @@ mod tests {
         assert_eq!(updated.warp_private_key, "android-warp-key");
         assert_eq!(updated.worker_uuid, "android-uuid");
         assert_eq!(updated.custom_proxy_domains, vec!["api.example.org", "claude.ai"]);
+        assert_eq!(updated.custom_direct_domains, vec!["direct.example.org"]);
         assert_eq!(updated.smart_dns_host, "dns.google");
         assert!(updated.full_tunnel_mode);
         assert!(!updated.data_saver_enabled);

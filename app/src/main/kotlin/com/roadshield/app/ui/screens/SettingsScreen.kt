@@ -33,7 +33,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.roadshield.app.data.SyncPeer
 import com.roadshield.app.ui.RoadShieldViewModel
 import com.roadshield.app.ui.theme.RoadShieldMuted
 
@@ -244,7 +243,9 @@ fun SettingsScreen(
                 OutlinedButton(
                     onClick = {
                         val port = syncPort.toIntOrNull() ?: 45873
-                        vm.syncWithPeer(syncHost, port, syncPin)
+                        val pin = syncPin
+                        syncPin = ""
+                        vm.syncWithPeer(syncHost, port, pin)
                     },
                     enabled = !busy,
                 ) { Text("Синхронизировать с ПК") }

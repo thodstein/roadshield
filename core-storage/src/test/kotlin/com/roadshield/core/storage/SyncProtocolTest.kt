@@ -18,8 +18,8 @@ class SyncProtocolTest {
             SyncProtocol.proof(key, "server-proof", transcript).joinToString("") { "%02x".format(it) },
         )
         assertEquals(
-            "MLt2ltcCFPm7n5iMgQzCqvMhUXC4X5KAxaCGIZwePv4",
-            SyncProtocol.payloadPassword(key, transcript),
+            "-YsIqhTaokDUcxxILxH3Grh6ZG3deASfbKiw_6l4J8A",
+            SyncProtocol.payloadPassword(key, transcript, ByteArray(32) { (0xA0 + it).toByte() }),
         )
         assertEquals(
             "d6dbf32855f36a8246341872324b2697bff0615aa2713562a7be9708d95d4906",

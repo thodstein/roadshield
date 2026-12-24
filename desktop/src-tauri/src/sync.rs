@@ -7,6 +7,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 pub const RSHIELD_MAGIC: &[u8; 8] = b"RSHIELD1";
 pub const RSHIELD_VERSION: u8 = 1;
@@ -228,32 +229,43 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-fn transcript(nonce_client: &[u8], nonce_server: &[u8], client_pub: &[u8; 32], server_pub: &[u8; 32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HANDSHAKE_LABEL.len() + nonce_client.len() + nonce_server.len() + 64);
+fn transcript(
+    nonce_client: &[u8],
+    nonce_server: &[u8],
+    client_pub: &[u8; 32],
+    server_pub: &[u8; 32],
+    client_ecdh: &[u8],
+    server_ecdh: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        HANDSHAKE_LABEL.len() + nonce_client.len() + nonce_server.len() + 64 + 64,
+    );
     out.extend_from_slice(HANDSHAKE_LABEL);
     out.extend_from_slice(nonce_client);
     out.extend_from_slice(nonce_server);
     out.extend_from_slice(client_pub);
     out.extend_from_slice(server_pub);
+    out.extend_from_slice(client_ecdh);
+    out.extend_from_slice(server_ecdh);
     out
 }
 
-fn client_hello_message(nonce_client: &[u8], client_pub: &[u8; 32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + nonce_client.len() + 32);
+fn client_hello_message(
+    nonce_client: &[u8],
+    client_pub: &[u8; 32],
+    client_ecdh: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + nonce_client.len() + 32 + client_ecdh.len());
     out.extend_from_slice(b"client");
     out.extend_from_slice(nonce_client);
     out.extend_from_slice(client_pub);
+    out.extend_from_slice(client_ecdh);
     out
 }
 
-fn server_hello_message(
-    nonce_client: &[u8],
-    nonce_server: &[u8],
-    client_pub: &[u8; 32],
-    server_pub: &[u8; 32],
-) -> Vec<u8> {
+fn server_hello_message(transcript_bytes: &[u8]) -> Vec<u8> {
     let mut out = b"server".to_vec();
-    out.extend_from_slice(&transcript(nonce_client, nonce_server, client_pub, server_pub));
+    out.extend_from_slice(transcript_bytes);
     out
 }
 
@@ -274,11 +286,12 @@ fn proof(key: &[u8; 32], label: &[u8], transcript_bytes: &[u8]) -> Vec<u8> {
     hmac_sha256(key, &data).to_vec()
 }
 
-fn payload_password(key: &[u8; 32], transcript_bytes: &[u8]) -> String {
+fn payload_password(key: &[u8; 32], transcript_bytes: &[u8], shared_secret: &[u8; 32]) -> String {
     use base64::Engine;
-    let mut data = Vec::with_capacity(16 + transcript_bytes.len());
+    let mut data = Vec::with_capacity(18 + transcript_bytes.len() + 32);
     data.extend_from_slice(b"roadshield-payload");
     data.extend_from_slice(transcript_bytes);
+    data.extend_from_slice(shared_secret);
     let derived = hmac_sha256(key, &data);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(derived)
 }
@@ -304,6 +317,7 @@ pub fn sanitize_records(records: &mut Vec<SyncRecord>) {
 pub struct SyncHandshake {
     pub nonce: Vec<u8>,
     pub public_key: [u8; 32],
+    pub ecdh_public_key: Vec<u8>,
     pub signature: Vec<u8>,
 }
 
@@ -312,6 +326,7 @@ struct ServerHandshake {
     nonce: Vec<u8>,
     echo_nonce: Vec<u8>,
     public_key: [u8; 32],
+    ecdh_public_key: Vec<u8>,
     signature: Vec<u8>,
     proof: Vec<u8>,
 }
@@ -330,11 +345,17 @@ fn write_frame(stream: &mut dyn std::io::Write, payload: &[u8]) -> Result<(), St
     stream.write_all(payload).map_err(|e| e.to_string())
 }
 
+const MAX_HANDSHAKE_BYTES: usize = 4096;
+
 fn read_frame(stream: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
+    read_frame_limited(stream, MAX_FRAME_BYTES)
+}
+
+fn read_frame_limited(stream: &mut dyn std::io::Read, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > max_bytes {
         return Err("frame too large".into());
     }
     let mut payload = vec![0u8; len];
@@ -375,14 +396,17 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
     let mut nonce_client = [0u8; 16];
     OsRng.fill_bytes(&mut nonce_client);
     let client_pub = identity.public_key();
+    let client_ecdh_secret = X25519Secret::random_from_rng(OsRng);
+    let client_ecdh_public = X25519PublicKey::from(&client_ecdh_secret).to_bytes().to_vec();
     let hello = SyncHandshake {
         nonce: nonce_client.to_vec(),
         public_key: client_pub,
-        signature: identity.sign(&client_hello_message(&nonce_client, &client_pub)),
+        ecdh_public_key: client_ecdh_public.clone(),
+        signature: identity.sign(&client_hello_message(&nonce_client, &client_pub, &client_ecdh_public)),
     };
     write_frame(stream, &serde_json::to_vec(&hello).map_err(|e| e.to_string())?)?;
 
-    let server_raw = read_frame(stream)?;
+    let server_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES)?;
     let server: ServerHandshake = serde_json::from_slice(&server_raw).map_err(|e| e.to_string())?;
     if server.echo_nonce != nonce_client.to_vec() {
         return Err("pairing nonce echo mismatch".into());
@@ -393,10 +417,25 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
     if server.public_key == client_pub {
         return Err("reflected pairing key rejected".into());
     }
-    let transcript_bytes = transcript(&nonce_client, &server.nonce, &client_pub, &server.public_key);
+    let server_ecdh: [u8; 32] = server
+        .ecdh_public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid server ecdh key".to_string())?;
+    if server_ecdh.as_slice() == client_ecdh_public.as_slice() {
+        return Err("reflected ecdh key rejected".into());
+    }
+    let transcript_bytes = transcript(
+        &nonce_client,
+        &server.nonce,
+        &client_pub,
+        &server.public_key,
+        &client_ecdh_public,
+        &server.ecdh_public_key,
+    );
     if !verify_signature(
         &server.public_key,
-        &server_hello_message(&nonce_client, &server.nonce, &client_pub, &server.public_key),
+        &server_hello_message(&transcript_bytes),
         &server.signature,
     ) {
         return Err("pairing handshake verification failed".into());
@@ -412,7 +451,8 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
         &serde_json::to_vec(&ClientProof { proof: client_proof }).map_err(|e| e.to_string())?,
     )?;
 
-    let password = payload_password(&key, &transcript_bytes);
+    let shared = client_ecdh_secret.diffie_hellman(&X25519PublicKey::from(server_ecdh));
+    let password = payload_password(&key, &transcript_bytes, shared.as_bytes());
     let payload = serde_json::to_vec(&local_records).map_err(|e| e.to_string())?;
     let container = encrypt_rshield(&payload, &password, payload_iterations)
         .map_err(|e| format!("encrypt failed: {e:?}"))?;
@@ -458,7 +498,7 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
     validate_pin(pin)?;
     let mut local_records = local_records;
     sanitize_remote_records(&mut local_records);
-    let client_raw = read_frame(stream)?;
+    let client_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES)?;
     let client: SyncHandshake = serde_json::from_slice(&client_raw).map_err(|e| e.to_string())?;
     if client.nonce.len() != 16 {
         return Err("invalid client nonce".into());
@@ -467,27 +507,40 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
     if client.public_key == server_pub {
         return Err("reflected pairing key rejected".into());
     }
+    let client_ecdh: [u8; 32] = client
+        .ecdh_public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid client ecdh key".to_string())?;
     if !verify_signature(
         &client.public_key,
-        &client_hello_message(&client.nonce, &client.public_key),
+        &client_hello_message(&client.nonce, &client.public_key, &client.ecdh_public_key),
         &client.signature,
     ) {
         return Err("pairing handshake verification failed".into());
     }
     let mut nonce_server = [0u8; 16];
     OsRng.fill_bytes(&mut nonce_server);
-    let transcript_bytes = transcript(&client.nonce, &nonce_server, &client.public_key, &server_pub);
+    let server_ecdh_secret = X25519Secret::random_from_rng(OsRng);
+    let server_ecdh_public = X25519PublicKey::from(&server_ecdh_secret).to_bytes().to_vec();
+    if server_ecdh_public == client.ecdh_public_key {
+        return Err("reflected ecdh key rejected".into());
+    }
+    let transcript_bytes = transcript(
+        &client.nonce,
+        &nonce_server,
+        &client.public_key,
+        &server_pub,
+        &client.ecdh_public_key,
+        &server_ecdh_public,
+    );
     let key = derive_pin_key(pin, &transcript_bytes, pin_iterations);
     let server_hello = ServerHandshake {
         nonce: nonce_server.to_vec(),
         echo_nonce: client.nonce.clone(),
         public_key: server_pub,
-        signature: identity.sign(&server_hello_message(
-            &client.nonce,
-            &nonce_server,
-            &client.public_key,
-            &server_pub,
-        )),
+        ecdh_public_key: server_ecdh_public,
+        signature: identity.sign(&server_hello_message(&transcript_bytes)),
         proof: proof(&key, b"server-proof", &transcript_bytes),
     };
     write_frame(
@@ -495,14 +548,15 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
         &serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?,
     )?;
 
-    let client_proof_raw = read_frame(stream)?;
+    let client_proof_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES)?;
     let client_proof: ClientProof =
         serde_json::from_slice(&client_proof_raw).map_err(|e| e.to_string())?;
     let expected_client_proof = proof(&key, b"client-proof", &transcript_bytes);
     if !constant_time_eq(&expected_client_proof, &client_proof.proof) {
         return Err("pairing PIN verification failed".into());
     }
-    let password = payload_password(&key, &transcript_bytes);
+    let shared = server_ecdh_secret.diffie_hellman(&X25519PublicKey::from(client_ecdh));
+    let password = payload_password(&key, &transcript_bytes, shared.as_bytes());
     let container = read_frame(stream)?;
     let payload =
         decrypt_rshield(&container, &password).map_err(|e| format!("decrypt failed: {e:?}"))?;
@@ -724,5 +778,15 @@ mod tests {
         assert_eq!(SYNC_PIN_ITERATIONS, 600_000);
         assert_eq!(SYNC_PAYLOAD_ITERATIONS, 100_000);
         assert_eq!(SYNC_SERVICE_TYPE, "_roadshield-sync._tcp.local.");
+    }
+
+    #[test]
+    fn payload_password_matches_android_vector() {
+        let key: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let shared: [u8; 32] = std::array::from_fn(|index| 0xA0 + index as u8);
+        assert_eq!(
+            payload_password(&key, b"test-transcript", &shared),
+            "-YsIqhTaokDUcxxILxH3Grh6ZG3deASfbKiw_6l4J8A"
+        );
     }
 }

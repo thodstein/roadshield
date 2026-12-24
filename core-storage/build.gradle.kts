@@ -28,6 +28,7 @@ android {
 
 dependencies {
     implementation(project(":core-network"))
+    implementation(project(":core-warp"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.datastore.preferences)

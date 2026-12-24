@@ -27,7 +27,7 @@ class ProfileSyncTest {
         RoadShieldProfile(
             warp =
                 WarpConfig(
-                    privateKey = "warp-private-key",
+                    privateKey = "A".repeat(43) + "=",
                     ipv6Address = "2606:4700:110:8a36:df92:102a:9602:fa18",
                     reserved = listOf(1, 2, 3),
                     preset = AmneziaPreset(jc = 5, jmin = 45, jmax = 90),
@@ -65,7 +65,7 @@ class ProfileSyncTest {
         val values = ProfileSyncCodec.encodeRecords(source, """{"records":[]}""")
         assertEquals(setOf("warp", "worker", "smart_dns", "hotspot", "domains", "routing", "network_profiles"), values.keys)
         val warp = values.getValue("warp").jsonObject
-        assertEquals("warp-private-key", warp.getValue("private_key").jsonPrimitive.content)
+        assertEquals("A".repeat(43) + "=", warp.getValue("private_key").jsonPrimitive.content)
         assertEquals(
             2408,
             warp
@@ -89,7 +89,7 @@ class ProfileSyncTest {
         val applied = ProfileSyncCodec.applyRecords(empty, values)
         assertTrue(applied.appliedKeys.containsAll(setOf("warp", "worker", "smart_dns", "hotspot", "domains", "routing")))
         val result = applied.profile
-        assertEquals("warp-private-key", result.warp.privateKey)
+        assertEquals("A".repeat(43) + "=", result.warp.privateKey)
         assertEquals(5, result.warp.preset.jc)
         assertEquals(listOf(1, 2, 3), result.warp.reserved)
         assertEquals("worker.example.com", result.worker.server)
@@ -130,7 +130,7 @@ class ProfileSyncTest {
         assertEquals(OutboundChannel.WARP, applied.profile.youtubeChannel)
         // Channels omitted by the Desktop record stay untouched.
         assertEquals(OutboundChannel.WORKER, applied.profile.claudeChannel)
-        assertEquals("warp-private-key", applied.profile.warp.privateKey)
+        assertEquals("A".repeat(43) + "=", applied.profile.warp.privateKey)
     }
 
     @Test
@@ -159,5 +159,29 @@ class ProfileSyncTest {
                 .route,
         )
         assertEquals(OutboundChannel.DIRECT, applied.profile.youtubeChannel)
+    }
+
+    @Test
+    fun `clearing custom domains propagates as empty domains record and direct rules survive`() {
+        val source = profile().copy(customDomains = emptyList())
+        val values = ProfileSyncCodec.encodeRecords(source, null)
+        assertTrue((values.getValue("domains") as kotlinx.serialization.json.JsonArray).isEmpty())
+        val withDomains =
+            profile().copy(
+                customDomains =
+                    listOf(
+                        CustomDomainRule("claude.ai", DomainRoute.PROXY),
+                        CustomDomainRule("direct.example.org", DomainRoute.DIRECT),
+                    ),
+            )
+        val roundtrip = ProfileSyncCodec.applyRecords(withDomains, values)
+        assertTrue(roundtrip.appliedKeys.contains("domains"))
+        assertTrue(roundtrip.profile.customDomains.isEmpty())
+        val encoded = ProfileSyncCodec.encodeRecords(withDomains, null)
+        val decoded = ProfileSyncCodec.applyRecords(source, encoded)
+        assertEquals(
+            listOf("claude.ai" to DomainRoute.PROXY, "direct.example.org" to DomainRoute.DIRECT),
+            decoded.profile.customDomains.map { it.domain to it.route },
+        )
     }
 }
