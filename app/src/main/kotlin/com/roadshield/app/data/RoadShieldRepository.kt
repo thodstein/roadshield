@@ -34,6 +34,7 @@ import com.roadshield.core.network.model.WarpConfig
 import com.roadshield.core.network.model.WorkerConfig
 import com.roadshield.core.network.pac.WindowsProxyCommand
 import com.roadshield.core.network.singbox.SingboxConfigGenerator
+import com.roadshield.core.network.singbox.SingboxConfigMigrator
 import com.roadshield.core.storage.RingLogBuffer
 import com.roadshield.core.storage.SecretKeys
 import com.roadshield.core.storage.SecretStore
@@ -331,7 +332,9 @@ class RoadShieldRepository(
             return
         }
         val configJson =
-            runCatching { generator.generate(current) }.getOrElse { err ->
+            runCatching {
+                SingboxConfigMigrator.migrateToCurrentSchema(generator.generate(current))
+            }.getOrElse { err ->
                 _message.value = "Ошибка генерации конфигурации: ${err.message}"
                 return
             }

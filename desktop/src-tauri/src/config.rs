@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const WARP_PEER_PUBLIC_KEY: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 
@@ -375,6 +375,322 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
     serde_json::to_string_pretty(&config).map_err(|e| e.to_string())
 }
 
+fn map_legacy_dns_rcode(code: &str) -> Result<&'static str, String> {
+    match code.to_ascii_lowercase().as_str() {
+        "success" => Ok("NOERROR"),
+        "format_error" => Ok("FORMERR"),
+        "server_failure" => Ok("SERVFAIL"),
+        "name_error" => Ok("NXDOMAIN"),
+        "not_implemented" => Ok("NOTIMP"),
+        "refused" => Ok("REFUSED"),
+        _ => Err(format!(
+            "unsupported legacy dns rcode server: rcode://{code}"
+        )),
+    }
+}
+
+fn parse_dns_port(port: &str, original: &str) -> Result<u16, String> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid port in https dns address: {original}"));
+    }
+    let parsed: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid port in https dns address: {original}"))?;
+    if parsed == 0 {
+        return Err(format!("invalid port in https dns address: {original}"));
+    }
+    Ok(parsed)
+}
+
+fn parse_https_dns_address(
+    rest: &str,
+    original: &str,
+) -> Result<(String, Option<u16>, String), String> {
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let path = if path.is_empty() { "/dns-query" } else { path };
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let end = stripped
+            .find(']')
+            .ok_or_else(|| format!("invalid https dns address: {original}"))?;
+        let host = &stripped[..end];
+        let after = &stripped[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            Some(parse_dns_port(port_str, original)?)
+        } else {
+            return Err(format!("invalid https dns address: {original}"));
+        };
+        (host, port)
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(format!("invalid https dns address: {original}"));
+        }
+        (host, Some(parse_dns_port(port_str, original)?))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err(format!("invalid https dns address: {original}"));
+    }
+    Ok((host.to_string(), port, path.to_string()))
+}
+
+fn migrate_dns_server(
+    server_value: Value,
+    removed_servers: &mut std::collections::HashMap<String, String>,
+) -> Result<Option<Value>, String> {
+    if server_value.get("type").and_then(Value::as_str).is_some() {
+        return Ok(Some(server_value));
+    }
+    let server = server_value
+        .as_object()
+        .ok_or_else(|| "dns server must be an object".to_string())?;
+    let tag = server
+        .get("tag")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "legacy dns server requires tag and address".to_string())?;
+    let address = server
+        .get("address")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "legacy dns server requires tag and address".to_string())?;
+    if let Some(code) = address.strip_prefix("rcode://") {
+        removed_servers.insert(tag.to_string(), map_legacy_dns_rcode(code)?.to_string());
+        return Ok(None);
+    }
+    if tag == "dns-block" {
+        removed_servers.insert(tag.to_string(), "NOERROR".to_string());
+        return Ok(None);
+    }
+    let detour = server
+        .get("detour")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let mut migrated = Map::new();
+    if let Some(rest) = address.strip_prefix("https://") {
+        let (host, port, path) = parse_https_dns_address(rest, address)?;
+        migrated.insert("type".to_string(), Value::String("https".to_string()));
+        migrated.insert("tag".to_string(), Value::String(tag.to_string()));
+        migrated.insert("server".to_string(), Value::String(host));
+        if let Some(port) = port {
+            migrated.insert("server_port".to_string(), json!(port));
+        }
+        migrated.insert("path".to_string(), Value::String(path));
+        if let Some(resolver) = server
+            .get("address_resolver")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            migrated.insert(
+                "domain_resolver".to_string(),
+                Value::String(resolver.to_string()),
+            );
+        }
+        if let Some(detour) = detour {
+            migrated.insert("detour".to_string(), Value::String(detour.to_string()));
+        }
+    } else if address.contains("://") {
+        return Err(format!("unsupported dns server address scheme: {address}"));
+    } else {
+        migrated.insert("type".to_string(), Value::String("udp".to_string()));
+        migrated.insert("tag".to_string(), Value::String(tag.to_string()));
+        migrated.insert("server".to_string(), Value::String(address.to_string()));
+        if let Some(detour) = detour {
+            migrated.insert("detour".to_string(), Value::String(detour.to_string()));
+        }
+    }
+    Ok(Some(Value::Object(migrated)))
+}
+
+fn wireguard_outbound_to_endpoint(outbound: &Value) -> Result<Value, String> {
+    let raw = outbound
+        .as_object()
+        .ok_or_else(|| "wireguard outbound must be an object".to_string())?;
+    let required = |key: &str| -> Result<Value, String> {
+        raw.get(key)
+            .filter(|value| !value.is_null())
+            .cloned()
+            .ok_or_else(|| format!("legacy wireguard outbound missing {key}"))
+    };
+    let tag = required("tag")?;
+    let address = required("local_address")?;
+    let private_key = required("private_key")?;
+    let server = required("server")?;
+    let server_port = required("server_port")?;
+    let peer_public_key = required("peer_public_key")?;
+
+    let mut peer = Map::new();
+    peer.insert("address".to_string(), server);
+    peer.insert("port".to_string(), server_port);
+    peer.insert("public_key".to_string(), peer_public_key);
+    peer.insert("allowed_ips".to_string(), json!(["0.0.0.0/0", "::/0"]));
+    if let Some(reserved) = raw.get("reserved").filter(|value| !value.is_null()) {
+        peer.insert("reserved".to_string(), reserved.clone());
+    }
+
+    let mut endpoint = Map::new();
+    endpoint.insert("type".to_string(), Value::String("wireguard".to_string()));
+    endpoint.insert("tag".to_string(), tag);
+    if let Some(mtu) = raw.get("mtu").filter(|value| !value.is_null()) {
+        endpoint.insert("mtu".to_string(), mtu.clone());
+    }
+    endpoint.insert("address".to_string(), address);
+    endpoint.insert("private_key".to_string(), private_key);
+    endpoint.insert("peers".to_string(), Value::Array(vec![Value::Object(peer)]));
+    for key in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
+        if let Some(value) = raw.get(key).filter(|value| !value.is_null()) {
+            endpoint.insert(key.to_string(), value.clone());
+        }
+    }
+    Ok(Value::Object(endpoint))
+}
+
+/// Migrates the legacy v1.2.1 sing-box config schema to the schema accepted by sing-box 1.15:
+/// typed DNS servers (`https`/`udp`), removed `rcode://` servers and `dns-block`, DNS rules with
+/// explicit `action` (`route`/`predefined`), `route.default_domain_resolver`, deprecation cleanup
+/// of `dns.independent_cache`, and WireGuard outbounds moved to top-level `endpoints`.
+/// Idempotent: an already migrated config is returned unchanged.
+pub fn migrate_config_to_current_schema(mut config: Value) -> Result<Value, String> {
+    let root = config
+        .as_object_mut()
+        .ok_or_else(|| "config root must be an object".to_string())?;
+
+    let mut removed_servers: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut default_domain_resolver: Option<String> = None;
+
+    if let Some(dns_value) = root.get_mut("dns") {
+        let dns = dns_value
+            .as_object_mut()
+            .ok_or_else(|| "dns must be an object".to_string())?;
+        if let Some(servers_value) = dns.get_mut("servers") {
+            let servers = servers_value
+                .as_array_mut()
+                .ok_or_else(|| "dns.servers must be an array".to_string())?;
+            let mut migrated_servers: Vec<Value> = Vec::with_capacity(servers.len());
+            for server_value in servers.drain(..) {
+                if let Some(migrated) = migrate_dns_server(server_value, &mut removed_servers)? {
+                    migrated_servers.push(migrated);
+                }
+            }
+            *servers = migrated_servers;
+        }
+        if let Some(rules_value) = dns.get_mut("rules") {
+            let rules = rules_value
+                .as_array_mut()
+                .ok_or_else(|| "dns.rules must be an array".to_string())?;
+            let mut migrated_rules: Vec<Value> = Vec::with_capacity(rules.len());
+            for mut rule_value in rules.drain(..) {
+                let mut skip = false;
+                {
+                    let rule = rule_value
+                        .as_object_mut()
+                        .ok_or_else(|| "dns rule must be an object".to_string())?;
+                    let server_tag = rule
+                        .get("server")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let has_action = rule.contains_key("action");
+                    let is_legacy_default_rule = rule.get("outbound").and_then(Value::as_str)
+                        == Some("any")
+                        && server_tag.is_some();
+                    if is_legacy_default_rule {
+                        if default_domain_resolver.is_none() {
+                            default_domain_resolver = server_tag.clone();
+                        }
+                        if !has_action {
+                            skip = true;
+                        }
+                    }
+                    if !skip {
+                        if let Some(server_tag) = server_tag {
+                            if let Some(rcode) = removed_servers.get(&server_tag) {
+                                rule.remove("server");
+                                rule.remove("disable_cache");
+                                rule.insert(
+                                    "action".to_string(),
+                                    Value::String("predefined".to_string()),
+                                );
+                                rule.insert("rcode".to_string(), Value::String(rcode.clone()));
+                            } else if !has_action {
+                                rule.insert(
+                                    "action".to_string(),
+                                    Value::String("route".to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+                if !skip {
+                    migrated_rules.push(rule_value);
+                }
+            }
+            *rules = migrated_rules;
+        }
+        dns.remove("independent_cache");
+    }
+
+    if let Some(route_value) = root.get_mut("route") {
+        let route = route_value
+            .as_object_mut()
+            .ok_or_else(|| "route must be an object".to_string())?;
+        if !route.contains_key("default_domain_resolver") {
+            if let Some(resolver) = default_domain_resolver {
+                route.insert(
+                    "default_domain_resolver".to_string(),
+                    Value::String(resolver),
+                );
+            }
+        }
+    }
+
+    let mut new_endpoints: Vec<Value> = Vec::new();
+    if let Some(outbounds_value) = root.get_mut("outbounds") {
+        let outbounds = outbounds_value
+            .as_array_mut()
+            .ok_or_else(|| "outbounds must be an array".to_string())?;
+        let mut kept: Vec<Value> = Vec::with_capacity(outbounds.len());
+        for outbound in outbounds.drain(..) {
+            let is_wireguard = outbound.get("type").and_then(Value::as_str) == Some("wireguard");
+            if is_wireguard {
+                new_endpoints.push(wireguard_outbound_to_endpoint(&outbound)?);
+            } else {
+                kept.push(outbound);
+            }
+        }
+        *outbounds = kept;
+    }
+    if !new_endpoints.is_empty() {
+        if let Some(endpoints_value) = root.get_mut("endpoints") {
+            let endpoints = endpoints_value
+                .as_array_mut()
+                .ok_or_else(|| "endpoints must be an array".to_string())?;
+            endpoints.append(&mut new_endpoints);
+        } else {
+            root.insert("endpoints".to_string(), Value::Array(new_endpoints));
+        }
+    }
+
+    Ok(config)
+}
+
+/// Generates the sing-box config and migrates it to the current sing-box schema used at runtime.
+pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
+    let legacy = generate_config(p)?;
+    let value: Value = serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+    let migrated = migrate_config_to_current_schema(value)?;
+    serde_json::to_string_pretty(&migrated).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +858,243 @@ mod tests {
     fn generated_config_passes_service_validator() {
         let cfg = generate_config(&test_profile()).expect("config");
         crate::service::validate_config_text(&cfg).expect("service must accept generated config");
+    }
+
+    #[test]
+    fn runtime_config_migrates_to_current_singbox_schema() {
+        let legacy = parse(&test_profile());
+        let runtime_text = generate_runtime_config(&test_profile()).expect("runtime config");
+        let cfg: Value = serde_json::from_str(&runtime_text).expect("runtime json");
+
+        let endpoints = cfg["endpoints"].as_array().expect("endpoints");
+        assert_eq!(endpoints.len(), 1);
+        let warp = endpoints
+            .iter()
+            .find(|e| e["tag"] == "warp-amnezia-out")
+            .expect("warp endpoint");
+        assert_eq!(warp["type"], "wireguard");
+        assert_eq!(warp["mtu"], 1280);
+        assert_eq!(
+            warp["address"],
+            json!([
+                "172.16.0.2/32",
+                "2606:4700:110:8a36:df92:102a:9602:fa18/128"
+            ])
+        );
+        assert_eq!(warp["private_key"], "test-warp-private-key");
+        assert_eq!(warp["jc"], 4);
+        assert_eq!(warp["jmin"], 40);
+        assert_eq!(warp["jmax"], 80);
+        assert_eq!(warp["s1"], 0);
+        assert_eq!(warp["s2"], 0);
+        assert_eq!(warp["h1"], 1);
+        assert_eq!(warp["h2"], 2);
+        assert_eq!(warp["h3"], 3);
+        assert_eq!(warp["h4"], 4);
+        let peers = warp["peers"].as_array().expect("peers");
+        assert_eq!(peers.len(), 1);
+        let peer = &peers[0];
+        assert_eq!(peer["address"], "162.159.192.1");
+        assert_eq!(peer["port"], 2408);
+        assert_eq!(peer["public_key"], WARP_PEER_PUBLIC_KEY);
+        assert_eq!(peer["allowed_ips"], json!(["0.0.0.0/0", "::/0"]));
+        assert_eq!(peer["reserved"], json!([0, 0, 0]));
+
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        assert!(outbounds.iter().all(|o| o["type"] != "wireguard"));
+        let by_tag = |tag: &str| {
+            outbounds
+                .iter()
+                .find(|o| o["tag"] == tag)
+                .unwrap_or_else(|| panic!("missing {tag}"))
+        };
+        assert_eq!(
+            by_tag("youtube-out")["outbounds"],
+            json!(["warp-amnezia-out", "direct-out"])
+        );
+        assert_eq!(by_tag("claude-out")["default"], "cf-worker-vless-out");
+        assert_eq!(
+            by_tag("primary-auto-out")["outbounds"],
+            json!(["warp-amnezia-out", "cf-worker-vless-out"])
+        );
+        assert_eq!(cfg["route"]["final"], "direct-out");
+        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-bootstrap");
+        assert_eq!(cfg["inbounds"], legacy["inbounds"]);
+        assert_eq!(cfg["route"]["rule_set"], legacy["route"]["rule_set"]);
+        assert_eq!(cfg["route"]["rules"], legacy["route"]["rules"]);
+        assert_eq!(cfg["experimental"], legacy["experimental"]);
+        assert_eq!(cfg["log"], legacy["log"]);
+
+        let servers = cfg["dns"]["servers"].as_array().expect("dns servers");
+        assert_eq!(servers.len(), 4);
+        let server = |tag: &str| {
+            servers
+                .iter()
+                .find(|s| s["tag"] == tag)
+                .unwrap_or_else(|| panic!("missing dns server {tag}"))
+        };
+        assert!(servers.iter().all(|s| s.get("address").is_none()));
+        assert!(servers.iter().all(|s| s.get("address_resolver").is_none()));
+        assert!(servers.iter().all(|s| s.get("strategy").is_none()));
+        assert!(servers.iter().all(|s| s["tag"] != "dns-block"));
+        let proxy = server("dns-proxy");
+        assert_eq!(proxy["type"], "https");
+        assert_eq!(proxy["server"], "1.1.1.1");
+        assert_eq!(proxy["path"], "/dns-query");
+        assert_eq!(proxy["domain_resolver"], "dns-bootstrap");
+        assert_eq!(proxy["detour"], "primary-auto-out");
+        assert!(proxy.get("server_port").is_none());
+        let smart = server("dns-smart-ai");
+        assert_eq!(smart["type"], "https");
+        assert_eq!(smart["server"], "dns.example.com");
+        assert_eq!(smart["path"], "/dns-query");
+        let bootstrap = server("dns-bootstrap");
+        assert_eq!(bootstrap["type"], "udp");
+        assert_eq!(bootstrap["server"], "77.88.8.8");
+        assert_eq!(bootstrap["detour"], "direct-out");
+
+        assert!(cfg["dns"].get("independent_cache").is_none());
+        assert_eq!(cfg["dns"]["final"], "dns-direct");
+        assert_eq!(cfg["dns"]["strategy"], "prefer_ipv4");
+        let dns_rules = cfg["dns"]["rules"].as_array().expect("dns rules");
+        assert_eq!(dns_rules.len(), 3);
+        assert!(dns_rules.iter().all(|r| r.get("outbound").is_none()));
+        assert!(dns_rules.iter().all(|r| r.get("disable_cache").is_none()));
+        assert!(dns_rules.iter().all(|r| r["server"] != "dns-block"));
+        let predefined = dns_rules
+            .iter()
+            .find(|r| r["rule_set"] == json!(["rs-ads-block"]))
+            .expect("ads block dns rule");
+        assert_eq!(predefined["action"], "predefined");
+        assert_eq!(predefined["rcode"], "NOERROR");
+        assert!(predefined.get("server").is_none());
+        assert!(predefined.get("disable_cache").is_none());
+        let routed: Vec<&Value> = dns_rules
+            .iter()
+            .filter(|r| r.get("server").is_some())
+            .collect();
+        assert_eq!(routed.len(), 2);
+        for rule in routed {
+            assert_eq!(rule["action"], "route");
+            assert!(rule["server"] == "dns-direct" || rule["server"] == "dns-proxy");
+        }
+        assert!(dns_rules.iter().any(|r| {
+            r["server"] == "dns-proxy"
+                && r["domain_suffix"]
+                    .as_array()
+                    .map(|items| items.iter().any(|v| v == "claude.ai"))
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn migration_to_current_schema_is_idempotent() {
+        let legacy = parse(&test_profile());
+        let once = migrate_config_to_current_schema(legacy).expect("first migration");
+        let twice = migrate_config_to_current_schema(once.clone()).expect("second migration");
+        assert_eq!(once, twice);
+
+        let runtime_text = generate_runtime_config(&test_profile()).expect("runtime config");
+        let runtime_value: Value = serde_json::from_str(&runtime_text).expect("runtime json");
+        let remigrated =
+            migrate_config_to_current_schema(runtime_value.clone()).expect("remigrate");
+        assert_eq!(remigrated, runtime_value);
+    }
+
+    #[test]
+    fn migration_handles_dns_port_rcode_and_existing_resolver() {
+        let legacy = json!({
+            "dns": {
+                "servers": [
+                    {
+                        "tag": "dns-custom",
+                        "address": "https://dns.example.com:8443/custom-doh",
+                        "address_resolver": "dns-bootstrap",
+                        "strategy": "prefer_ipv4",
+                        "detour": "direct-out"
+                    },
+                    { "tag": "dns-blocked", "address": "rcode://refused" },
+                    { "tag": "dns-bootstrap", "address": "77.88.8.8", "detour": "direct-out" }
+                ],
+                "rules": [
+                    { "outbound": "any", "server": "dns-bootstrap" },
+                    { "domain_suffix": [".example"], "server": "dns-blocked" },
+                    {
+                        "domain_suffix": ["corp.example"],
+                        "server": "dns-custom",
+                        "disable_cache": true
+                    }
+                ],
+                "final": "dns-custom"
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct-out" }],
+            "route": { "final": "direct-out", "rules": [] }
+        });
+        let migrated = migrate_config_to_current_schema(legacy).expect("migrated");
+        let servers = migrated["dns"]["servers"].as_array().expect("servers");
+        assert_eq!(servers.len(), 2);
+        let custom = servers
+            .iter()
+            .find(|s| s["tag"] == "dns-custom")
+            .expect("custom dns server");
+        assert_eq!(custom["type"], "https");
+        assert_eq!(custom["server"], "dns.example.com");
+        assert_eq!(custom["server_port"], 8443);
+        assert_eq!(custom["path"], "/custom-doh");
+        assert_eq!(custom["domain_resolver"], "dns-bootstrap");
+        assert_eq!(custom["detour"], "direct-out");
+        assert!(!servers.iter().any(|s| s["tag"] == "dns-blocked"));
+
+        let rules = migrated["dns"]["rules"].as_array().expect("rules");
+        assert_eq!(rules.len(), 2);
+        assert!(!rules.iter().any(|r| r.get("outbound").is_some()));
+        let blocked = rules
+            .iter()
+            .find(|r| r["domain_suffix"] == json!([".example"]))
+            .expect("blocked rule");
+        assert_eq!(blocked["action"], "predefined");
+        assert_eq!(blocked["rcode"], "REFUSED");
+        assert!(blocked.get("server").is_none());
+        let custom_rule = rules
+            .iter()
+            .find(|r| r["server"] == "dns-custom")
+            .expect("custom rule");
+        assert_eq!(custom_rule["action"], "route");
+        assert_eq!(custom_rule["disable_cache"], true);
+        assert_eq!(
+            migrated["route"]["default_domain_resolver"],
+            "dns-bootstrap"
+        );
+        assert_eq!(migrated["dns"]["final"], "dns-custom");
+
+        let existing = json!({
+            "dns": {
+                "servers": [{ "tag": "dns-bootstrap", "address": "77.88.8.8" }],
+                "rules": [{ "outbound": "any", "server": "dns-bootstrap" }]
+            },
+            "route": { "default_domain_resolver": "custom-resolver" }
+        });
+        let kept = migrate_config_to_current_schema(existing).expect("kept resolver");
+        assert_eq!(kept["route"]["default_domain_resolver"], "custom-resolver");
+        assert_eq!(kept["dns"]["rules"].as_array().expect("rules").len(), 0);
+    }
+
+    #[test]
+    fn runtime_config_passes_service_validator() {
+        let cfg = generate_runtime_config(&test_profile()).expect("runtime config");
+        crate::service::validate_config_text(&cfg).expect("service must accept runtime config");
+    }
+
+    #[test]
+    fn runtime_preview_is_migrated_json() {
+        let text = generate_runtime_config(&ProfileInput::default()).expect("preview config");
+        let cfg: Value = serde_json::from_str(&text).expect("preview json");
+        assert!(cfg["endpoints"].is_array());
+        assert!(cfg["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .all(|o| o["type"] != "wireguard"));
+        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-bootstrap");
     }
 }

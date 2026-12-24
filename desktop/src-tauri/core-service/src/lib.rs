@@ -569,7 +569,15 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
     let root: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid json: {e}"))?;
     let obj = root.as_object().ok_or("config root must be an object")?;
-    let allowed_top = ["log", "experimental", "dns", "inbounds", "outbounds", "route"];
+    let allowed_top = [
+        "log",
+        "experimental",
+        "dns",
+        "inbounds",
+        "outbounds",
+        "route",
+        "endpoints",
+    ];
     for key in obj.keys() {
         if !allowed_top.contains(&key.as_str()) {
             return Err(format!("unexpected top-level key: {key}"));
@@ -650,21 +658,79 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
             }
             for server in servers {
                 let server = server.as_object().ok_or("dns server must be an object")?;
-                for key in server.keys() {
-                    if !matches!(
-                        key.as_str(),
-                        "tag" | "address" | "address_resolver" | "strategy" | "detour"
-                    ) {
-                        return Err(format!("dns.server.{key} is not allowed"));
+                if server.contains_key("type") {
+                    for key in server.keys() {
+                        if !matches!(
+                            key.as_str(),
+                            "tag"
+                                | "type"
+                                | "server"
+                                | "server_port"
+                                | "path"
+                                | "domain_resolver"
+                                | "detour"
+                        ) {
+                            return Err(format!("dns.server.{key} is not allowed"));
+                        }
                     }
-                }
-                let address = server.get("address").and_then(|v| v.as_str()).unwrap_or("");
-                let ip_like = !address.is_empty()
-                    && address
-                        .chars()
-                        .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':');
-                if !(address.starts_with("https://") || address.starts_with("rcode://") || ip_like) {
-                    return Err("dns.server.address is not allowed".into());
+                    let tag = server.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                    if tag.is_empty() {
+                        return Err("dns.server.tag is required".into());
+                    }
+                    let kind = server.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if !matches!(kind, "https" | "udp") {
+                        return Err("dns.server.type is not allowed".into());
+                    }
+                    let host = server.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                    if host.is_empty()
+                        || host
+                            .chars()
+                            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+                    {
+                        return Err("dns.server.server is not allowed".into());
+                    }
+                    if let Some(port) = server.get("server_port") {
+                        let port = port
+                            .as_u64()
+                            .ok_or("dns.server.server_port must be a number")?;
+                        if !(1..=65535u64).contains(&port) {
+                            return Err("dns.server.server_port out of range".into());
+                        }
+                    }
+                    if let Some(path) = server.get("path") {
+                        let path = path.as_str().ok_or("dns.server.path must be a string")?;
+                        if !path.starts_with('/') || path.contains('\n') || path.contains('\r') {
+                            return Err("dns.server.path is not allowed".into());
+                        }
+                    }
+                    if let Some(resolver) = server.get("domain_resolver") {
+                        let resolver = resolver
+                            .as_str()
+                            .ok_or("dns.server.domain_resolver must be a string")?;
+                        if resolver.is_empty() {
+                            return Err("dns.server.domain_resolver is empty".into());
+                        }
+                    }
+                } else {
+                    for key in server.keys() {
+                        if !matches!(
+                            key.as_str(),
+                            "tag" | "address" | "address_resolver" | "strategy" | "detour"
+                        ) {
+                            return Err(format!("dns.server.{key} is not allowed"));
+                        }
+                    }
+                    let address = server.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                    let ip_like = !address.is_empty()
+                        && address
+                            .chars()
+                            .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':');
+                    if !(address.starts_with("https://")
+                        || address.starts_with("rcode://")
+                        || ip_like)
+                    {
+                        return Err("dns.server.address is not allowed".into());
+                    }
                 }
             }
         }
@@ -761,6 +827,123 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
             return Err(format!("outbound type not allowed: {kind}"));
         }
     }
+    if let Some(endpoints) = obj.get("endpoints") {
+        let endpoints = endpoints.as_array().ok_or("endpoints must be an array")?;
+        if endpoints.is_empty() || endpoints.len() > 16 {
+            return Err("endpoints count invalid".into());
+        }
+        for endpoint in endpoints {
+            let endpoint = endpoint.as_object().ok_or("endpoint must be an object")?;
+            if endpoint.get("type").and_then(|v| v.as_str()) != Some("wireguard") {
+                return Err("endpoint type not allowed".into());
+            }
+            for key in endpoint.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "type"
+                        | "tag"
+                        | "mtu"
+                        | "address"
+                        | "private_key"
+                        | "peers"
+                        | "jc"
+                        | "jmin"
+                        | "jmax"
+                        | "s1"
+                        | "s2"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                ) {
+                    return Err(format!("endpoint.{key} is not allowed"));
+                }
+            }
+            let tag = endpoint.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if tag.is_empty() {
+                return Err("endpoint.tag is required".into());
+            }
+            if let Some(mtu) = endpoint.get("mtu") {
+                let mtu = mtu.as_u64().ok_or("endpoint.mtu must be a number")?;
+                if !(576..=1500u64).contains(&mtu) {
+                    return Err("endpoint.mtu out of range".into());
+                }
+            }
+            let address = endpoint
+                .get("address")
+                .and_then(|v| v.as_array())
+                .ok_or("endpoint.address must be an array")?;
+            if address.is_empty()
+                || address.len() > 8
+                || !address.iter().all(|v| v.as_str().is_some())
+            {
+                return Err("endpoint.address is invalid".into());
+            }
+            let private_key = endpoint
+                .get("private_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if private_key.is_empty() {
+                return Err("endpoint.private_key is required".into());
+            }
+            let peers = endpoint
+                .get("peers")
+                .and_then(|v| v.as_array())
+                .ok_or("endpoint.peers must be an array")?;
+            if peers.is_empty() || peers.len() > 8 {
+                return Err("endpoint.peers count invalid".into());
+            }
+            for peer in peers {
+                let peer = peer.as_object().ok_or("endpoint peer must be an object")?;
+                for key in peer.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "address" | "port" | "public_key" | "allowed_ips" | "reserved"
+                    ) {
+                        return Err(format!("endpoint peer.{key} is not allowed"));
+                    }
+                }
+                let peer_address = peer.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                if peer_address.is_empty() {
+                    return Err("endpoint peer.address is required".into());
+                }
+                let port = peer
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("endpoint peer.port is required")?;
+                if !(1..=65535u64).contains(&port) {
+                    return Err("endpoint peer.port out of range".into());
+                }
+                let public_key = peer
+                    .get("public_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if public_key.is_empty() {
+                    return Err("endpoint peer.public_key is required".into());
+                }
+                if let Some(allowed_ips) = peer.get("allowed_ips") {
+                    let allowed_ips = allowed_ips
+                        .as_array()
+                        .ok_or("endpoint peer.allowed_ips must be an array")?;
+                    if allowed_ips.is_empty() || !allowed_ips.iter().all(|v| v.as_str().is_some()) {
+                        return Err("endpoint peer.allowed_ips is invalid".into());
+                    }
+                }
+                if let Some(reserved) = peer.get("reserved") {
+                    let reserved = reserved
+                        .as_array()
+                        .ok_or("endpoint peer.reserved must be an array")?;
+                    if reserved.len() != 3
+                        || !reserved
+                            .iter()
+                            .all(|v| v.as_u64().map(|n| n <= 255).unwrap_or(false))
+                    {
+                        return Err("endpoint peer.reserved is invalid".into());
+                    }
+                }
+            }
+        }
+    }
     let route = obj
         .get("route")
         .and_then(|v| v.as_object())
@@ -771,6 +954,14 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
             "auto_detect_interface" | "final" | "rules" | "rule_set" | "default_domain_resolver"
         ) {
             return Err(format!("route.{key} is not allowed"));
+        }
+    }
+    if let Some(resolver) = route.get("default_domain_resolver") {
+        let resolver = resolver
+            .as_str()
+            .ok_or("route.default_domain_resolver must be a string")?;
+        if resolver.is_empty() {
+            return Err("route.default_domain_resolver is empty".into());
         }
     }
     if let Some(rule_sets) = route.get("rule_set") {
@@ -966,6 +1157,101 @@ mod tests {
         let mut system_proxy = sample_config();
         system_proxy["inbounds"][1]["set_system_proxy"] = serde_json::json!(true);
         assert!(validate_config_text(&system_proxy.to_string()).is_err());
+    }
+
+    fn sample_runtime_config() -> serde_json::Value {
+        serde_json::json!({
+            "log": { "level": "info", "timestamp": true },
+            "experimental": {
+                "cache_file": { "enabled": true, "path": "cache.db", "store_fakeip": false },
+                "clash_api": { "external_controller": "127.0.0.1:9090", "secret": "test-secret" }
+            },
+            "dns": {
+                "servers": [
+                    {
+                        "type": "https",
+                        "tag": "dns-proxy",
+                        "server": "1.1.1.1",
+                        "path": "/dns-query",
+                        "domain_resolver": "dns-bootstrap",
+                        "detour": "primary-auto-out"
+                    },
+                    { "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8", "detour": "direct-out" }
+                ],
+                "rules": [
+                    { "rule_set": ["rs-ads-block"], "action": "predefined", "rcode": "NOERROR" },
+                    { "domain_suffix": [".ru"], "server": "dns-bootstrap", "action": "route" }
+                ],
+                "final": "dns-bootstrap",
+                "strategy": "prefer_ipv4"
+            },
+            "inbounds": [
+                { "type": "tun", "tag": "tun-in", "interface_name": "RoadShield-TUN", "address": ["172.19.0.1/30"], "mtu": 1280, "auto_route": true, "strict_route": true, "stack": "mixed" },
+                { "type": "mixed", "tag": "mixed-lan-in", "listen": "0.0.0.0", "listen_port": 10808, "users": [{ "username": "rsuser", "password": "test-pass" }], "set_system_proxy": false }
+            ],
+            "outbounds": [
+                { "type": "selector", "tag": "youtube-out", "outbounds": ["warp-amnezia-out", "direct-out"] },
+                { "type": "direct", "tag": "direct-out" }
+            ],
+            "endpoints": [
+                {
+                    "type": "wireguard",
+                    "tag": "warp-amnezia-out",
+                    "mtu": 1280,
+                    "address": ["172.16.0.2/32", "2606:4700:110:8a36:df92:102a:9602:fa18/128"],
+                    "private_key": "test-private-key",
+                    "peers": [
+                        {
+                            "address": "162.159.192.1",
+                            "port": 2408,
+                            "public_key": "test-peer-public-key",
+                            "allowed_ips": ["0.0.0.0/0", "::/0"],
+                            "reserved": [0, 0, 0]
+                        }
+                    ],
+                    "jc": 4,
+                    "jmin": 40,
+                    "jmax": 80,
+                    "s1": 0,
+                    "s2": 0,
+                    "h1": 1,
+                    "h2": 2,
+                    "h3": 3,
+                    "h4": 4
+                }
+            ],
+            "route": {
+                "auto_detect_interface": true,
+                "final": "direct-out",
+                "default_domain_resolver": "dns-bootstrap",
+                "rules": [],
+                "rule_set": [
+                    { "tag": "rs-telegram", "type": "local", "format": "binary", "path": "./rules/rs-telegram.srs" }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn config_validator_accepts_current_dns_and_endpoint_schema() {
+        let valid = sample_runtime_config().to_string();
+        validate_config_text(&valid).expect("current schema config");
+
+        let mut bad_dns_path = sample_runtime_config();
+        bad_dns_path["dns"]["servers"][0]["path"] = serde_json::json!("C:\\evil");
+        assert!(validate_config_text(&bad_dns_path.to_string()).is_err());
+
+        let mut bad_endpoint_type = sample_runtime_config();
+        bad_endpoint_type["endpoints"][0]["type"] = serde_json::json!("tor");
+        assert!(validate_config_text(&bad_endpoint_type.to_string()).is_err());
+
+        let mut bad_endpoint_field = sample_runtime_config();
+        bad_endpoint_field["endpoints"][0]["output"] = serde_json::json!("C:\\evil");
+        assert!(validate_config_text(&bad_endpoint_field.to_string()).is_err());
+
+        let mut bad_peer = sample_runtime_config();
+        bad_peer["endpoints"][0]["peers"][0]["port"] = serde_json::json!(70000);
+        assert!(validate_config_text(&bad_peer.to_string()).is_err());
     }
 
     #[tokio::test]

@@ -417,7 +417,7 @@ fn ensure_config_from_profile() -> Result<PathBuf, String> {
     let profile: ProfileInput =
         serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
     validate_real_profile(&profile)?;
-    let config_text = config::generate_config(&profile)?;
+    let config_text = config::generate_runtime_config(&profile)?;
     let dir = app_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = generated_config_file();
@@ -609,7 +609,7 @@ fn fix_connection(state: State<'_, SidecarState>) -> Result<String, String> {
 
 #[tauri::command]
 fn get_config_preview(profile: Option<ProfileInput>) -> Result<String, String> {
-    config::generate_config(&profile.unwrap_or_default())
+    config::generate_runtime_config(&profile.unwrap_or_default())
 }
 
 #[tauri::command]
