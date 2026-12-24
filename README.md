@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/thodstein/roadshield/actions/workflows/ci.yml/badge.svg)](https://github.com/thodstein/roadshield/actions/workflows/ci.yml)
 [![Build (manual)](https://github.com/thodstein/roadshield/actions/workflows/build.yml/badge.svg)](https://github.com/thodstein/roadshield/actions/workflows/build.yml)
+[![RoadShield Release](https://github.com/thodstein/roadshield/actions/workflows/release.yml/badge.svg)](https://github.com/thodstein/roadshield/actions/workflows/release.yml)
+[GitHub Releases](https://github.com/thodstein/roadshield/releases)
 
 Личное автономное VPN/прокси-приложение для поездок (**Zero-VPS, Local-First**): Android 10+ (Kotlin, Jetpack Compose + Material 3, Clean Architecture + MVVM, Koin, `sing-box` через `libbox.aar`, AmneziaWG/WARP, VLESS over WebSocket + TLS через личный Cloudflare Worker), резервный Cloudflare Worker и Windows-компаньон (Tauri v2, Этап 2). Полное ТЗ — [`docs/requirements/TZ-v1.2.1.txt`](docs/requirements/TZ-v1.2.1.txt).
 
@@ -30,7 +32,7 @@ desktop/             # Windows-компаньон: Tauri v2 (React+TS+Tailwind),
 scripts/             # vpn-gates.mjs, test-vpn-toolkit.mjs, PowerShell-скрипты сборки/установки, roadshield-windows-proxy.ps1
 docs/                # requirements/ (ТЗ), reference/ (эталоны), AGENTS-MEMORY.md
 .opencode/           # агенты, команды (/max, /stage, /check …), навыки, плагин vpn-toolkit
-.github/workflows/   # CI (push/PR), Build (кнопка) и Desktop Release (NSIS + portable)
+.github/workflows/   # CI (push/PR), Build (кнопка), Desktop Release и RoadShield Release (релиз по кнопке → GitHub Releases)
 ```
 
 ## Быстрый старт
@@ -83,7 +85,8 @@ $env:ROADSHIELD_KEY_PASSWORD = '<пароль ключа>'
 
 - **CI** (`.github/workflows/ci.yml`): на `push`/`pull_request` — гейты и self-test `vpn-toolkit`, `worker: npm run typecheck`, Android `testDebugUnitTest assembleDebug assembleRelease` с загрузкой APK-артефактов и Desktop job на `windows-latest` (сборка `roadshield-core-service`, `cargo check/test --workspace`, `npm run build`).
 - **Build (manual)** (`.github/workflows/build.yml`): кнопка **Run workflow** (`workflow_dispatch`) — собирает debug APK и (опционально) release APK, прикладывает их к артефактам `roadshield-apk-<run_number>`.
-- **Desktop Release** (`.github/workflows/desktop-release.yml`): кнопка **Run workflow** — собирает `roadshield-core-service.exe`, NSIS-установщик и portable zip; артефакт `roadshield-desktop-installer`.
+- **Desktop Release** (`.github/workflows/desktop-release.yml`): кнопка **Run workflow** — собирает `roadshield-core-service.exe`, NSIS-установщик и portable zip; артефакт `roadshield-desktop-installer` (также вызывается из `release.yml` через `workflow_call`).
+- **RoadShield Release** (`.github/workflows/release.yml`): кнопка **Run workflow** (`workflow_dispatch`, input тега по умолчанию `v1.2.1`, опционально `prerelease`) — запускает проверки, собирает Android debug/release APK и Windows NSIS-установщик + portable zip, затем job `publish` (`permissions: contents: write`) создаёт или обновляет **GitHub Release** с тегом и прикрепляет 4 ассета. Релиз и вкладка **[Releases](https://github.com/thodstein/roadshield/releases)** появляются на GitHub; повторный запуск с тем же тегом перезаливает ассеты (`--clobber`). Проверено: run [`51562206266`](https://github.com/thodstein/roadshield/actions/runs/51562206266) → Release [`v1.2.1`](https://github.com/thodstein/roadshield/releases/tag/v1.2.1). В настройках репозитория Actions → Workflow permissions включён `write` (нужно для `GITHUB_TOKEN` при публикации; job `publish` ограничен `contents: write`).
 
 ## Деплой Cloudflare Worker
 
@@ -126,15 +129,15 @@ cd ..
 npm run tauri -- build --bundles nsis
 ```
 
-Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow): артефакт `roadshield-desktop-installer` содержит `RoadShield_1.2.1_x64-setup.exe` (~22.6 МБ), `roadshield-portable.zip` (~32.7 МБ с `roadshield-core-service.exe`, `install-core-service.ps1`, `roadshield-windows-proxy.ps1`, `sing-box.exe`, `wintun.dll`, 6 `.srs`). Проверено: финальный run `51479356067` (`12a1d7c`) — success, `51473457685`/`51476423973` ранее; portable-приложение запускалось на Windows, WebView UI загрузился под CSP, PAC-сервер `127.0.0.1:10809/proxy.pac` ответил 200; E2E синхронизации Android↔Desktop выполнен на эмуляторе API 36 + Windows portable (PIN, TLS 1.3, X25519, обмен записями в обе стороны).
+Готовый установщик NSIS и portable-архив собираются workflow **Desktop Release** (`.github/workflows/desktop-release.yml`, кнопка Run workflow) и публикуются в GitHub Release workflow **RoadShield Release** (`.github/workflows/release.yml`): проверено run `51562206266` (`820491b`) — **success**, Release [`v1.2.1`](https://github.com/thodstein/roadshield/releases/tag/v1.2.1) (`Latest`) с ассетами `roadshield-debug.apk` (53 055 929 Б), `roadshield-release-unsigned.apk` (17 910 841 Б), `RoadShield_1.2.1_x64-setup.exe` (22 582 769 Б) и `roadshield-portable.zip` (32 751 839 Б); ассеты скачиваются из приватного репозитория (SHA-256 release APK сверен). Portable-архив содержит `roadshield-desktop.exe`, `roadshield-core-service.exe`, `install-core-service.ps1`, `roadshield-windows-proxy.ps1`, `sing-box.exe`, `wintun.dll` и 6 `.srs`; portable-приложение запускалось на Windows, WebView UI загрузился под CSP, PAC-сервер `127.0.0.1:10809/proxy.pac` ответил 200; E2E синхронизации Android↔Desktop выполнен на эмуляторе API 36 + Windows portable (PIN, TLS 1.3, X25519, обмен записями в обе стороны).
 
 ### Требования и ограничения Desktop
 
 - Полный TUN-режим требует прав администратора (установленная служба `RoadShieldCoreService`); без неё доступен fallback через системный прокси Windows и локальный sidecar.
-- Локальная синхронизация Android↔Desktop реализована (`SyncProtocol.kt`/`SelfSignedTls.kt` + `sync.rs`/`tls.rs`/`profile_sync.rs`) и проверена E2E на эмуляторе API 36 + Windows portable (ручной адрес `10.0.2.2`, PIN, TLS 1.3, X25519): Android получил Worker host/UUID/ProxyIP, WARP (KeyStore) и кастомные домены PROXY+DIRECT; Desktop сохранил `custom_proxy_domains`/`custom_direct_domains` и получил Android hotspot/Smart DNS. Поиск устройств через mDNS (`NsdManager`) на реальной Wi-Fi-паре и sync в R8-сжатом release APK на физическом устройстве не проверялись — внешний блокер (нет реального устройства/второго Wi-Fi-хоста).
-- Остаточный риск (принят): 6-значный PIN по ТЗ и самоподписанный TLS без пиннинга; X25519 ECDH в transcript и mixing ключа payload не дают расшифровать перехваченный трафик офлайн по PIN, но клиент отправляет `ClientProof` раньше `ServerProof` — rogue-сервер может собрать его для одноразового офлайн-подбора PIN (без X25519 shared secret расшифровки payload нет); активный MITM, знающий PIN онлайн в пределах 10-секундного handshake, или повторное использование PIN остаются теоретическим риском; PIN отображается в UI для сопряжения. Для продакшена рекомендуется PAKE/QR/пиннинг устройства. Ручной `.rshield`-бэкап Android хранит JSON профиля, а Desktop sync — записи; основной кросс-платформенный перенос — синхронизация.
+- Локальная синхронизация Android↔Desktop реализована (`SyncProtocol.kt`/`SelfSignedTls.kt` + `sync.rs`/`tls.rs`/`profile_sync.rs`) и проверена E2E на эмуляторе API 36 + Windows portable (ручной адрес `10.0.2.2`, PIN, TLS 1.3, X25519): Android получил Worker host/UUID/ProxyIP, WARP (KeyStore) и кастомные домены PROXY+DIRECT; Desktop сохранил `custom_proxy_domains`/`custom_direct_domains` и получил Android hotspot/Smart DNS. Свежий Android и свежий Desktop без `sync-meta.json` не отправляют пустой `domains` (не затирают домены пира); после первой синхронизации очистка передаётся tombstone. Поиск устройств через mDNS (`NsdManager`) на реальной Wi-Fi-паре и sync в R8-сжатом release APK на физическом устройстве не проверялись — внешний блокер (нет реального устройства/второго Wi-Fi-хоста).
+- Остаточный риск (принят): 6-значный PIN по ТЗ и самоподписанный TLS без пиннинга; X25519 ECDH в transcript и mixing ключа payload не дают расшифровать перехваченный трафик офлайн по PIN, но клиент отправляет `ClientProof` раньше `ServerProof` — rogue-сервер может собрать его для одноразового офлайн-подбора PIN (без X25519 shared secret расшифровки payload нет); активный MITM, знающий PIN онлайн в пределах 10-секундного handshake, или повторное использование PIN остаются теоретическим риском; PIN отображается в UI для сопряжения. Постоянная mDNS-реклама Desktop и wildcard bind для LAN-синхронизации — принятый Low. Для продакшена рекомендуется PAKE/QR/пиннинг устройства. Ручной `.rshield`-бэкап Android хранит JSON профиля, а Desktop sync — записи; основной кросс-платформенный перенос — синхронизация.
 - Реальные ключи WARP/Worker не входят в репозиторий; сквозной туннель требует ввода профиля в UI.
-- Release APK подписывается только при заданных `ROADSHIELD_KEYSTORE_*`/GitHub Secrets; эфемерная подпись (v2) проверена локально, production-keystore — внешний шаг.
+- Release APK подписывается только при заданных `ROADSHIELD_KEYSTORE_*`/GitHub Secrets; эфемерная подпись (v2) проверена локально, production-keystore — внешний шаг. В GitHub Release `v1.2.1` сейчас приложен `roadshield-release-unsigned.apk` (секреты не заданы); после добавления 4 Secrets кнопка RoadShield Release начнёт прикладывать подписанный `roadshield-release.apk`.
 
 ## Жёсткие правила
 
