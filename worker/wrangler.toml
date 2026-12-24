@@ -2,6 +2,10 @@ name = "roadshield-relay"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
+[[kv_namespaces]]
+binding = "RELEASES"
+id = "06bb2cb777a34b0baf6a7546bde9a223"
+
 [vars]
 # Резервный ProxyIP для доступа к сайтам за Cloudflare (OpenAI, Anthropic и др.).
 # Можно переопределять через URL-путь клиента: /?proxyip=host:port

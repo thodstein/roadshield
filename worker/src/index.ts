@@ -12,6 +12,7 @@ import {
 export interface Env {
   UUID: string;
   PROXY_IP?: string;
+  RELEASES?: KVNamespace;
 }
 
 const WS_READY_STATE_OPEN = 1;
@@ -22,6 +23,11 @@ const MAX_DNS_MESSAGE_BYTES = 65535;
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
+      const url = new URL(request.url);
+      if (url.pathname === "/updates/latest.json" || url.pathname === "/updates/roadshield.apk") {
+        return await handleUpdateMirror(request, url.pathname, env);
+      }
+
       const upgradeHeader = request.headers.get("Upgrade");
       if (!isWebSocketUpgradeHeader(upgradeHeader)) {
         // Обычные HTTP-запросы не выдают наличие прокси
@@ -36,7 +42,6 @@ export default {
         return new Response("Misconfigured server", { status: 500 });
       }
 
-      const url = new URL(request.url);
       const fallbackProxyIp = resolveFallbackProxyIp(url.searchParams.get("proxyip"), env.PROXY_IP);
 
       return await handleVlessOverWebSocket(request, configuredUuid, fallbackProxyIp);
@@ -47,6 +52,41 @@ export default {
     }
   },
 };
+
+async function handleUpdateMirror(
+  request: Request,
+  pathname: string,
+  env: Env
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { allow: "GET, HEAD" },
+    });
+  }
+  if (!env.RELEASES) {
+    return new Response("Updates mirror is not configured", { status: 503 });
+  }
+  const isManifest = pathname === "/updates/latest.json";
+  const key = isManifest ? "updates/latest.json" : "updates/roadshield.apk";
+  const value = await env.RELEASES.get(key, { type: "stream" });
+  if (!value) {
+    return new Response("Update artifact not found", { status: 404 });
+  }
+  const headers = new Headers();
+  headers.set(
+    "content-type",
+    isManifest ? "application/json; charset=utf-8" : "application/vnd.android.package-archive"
+  );
+  headers.set("cache-control", isManifest ? "no-store" : "public, max-age=300");
+  if (!isManifest) {
+    headers.set("content-disposition", 'attachment; filename="roadshield.apk"');
+  }
+  return new Response(request.method === "HEAD" ? null : value, {
+    status: 200,
+    headers,
+  });
+}
 
 interface RemoteState {
   webSocket: WebSocket;

@@ -36,6 +36,7 @@ class RoadShieldViewModel(
     val networkProfileRecords = repository.networkProfileRecords
     val message = repository.message
     val busy = repository.busy
+    val updateState = repository.updateState
     val network = repository.network
     val lastSrsUpdate = repository.lastSrsUpdate
     val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
@@ -138,6 +139,8 @@ class RoadShieldViewModel(
     ) = repository.syncWithPeer(host, port, pin)
 
     fun forgetSyncPeer() = repository.forgetSyncPeer()
+
+    fun checkAutoUpdate() = repository.checkAutoUpdate()
 
     fun clearLogs() = repository.clearLogs()
 

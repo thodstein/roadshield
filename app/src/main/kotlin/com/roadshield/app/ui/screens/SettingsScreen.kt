@@ -31,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -38,8 +39,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.roadshield.app.BuildConfig
+import com.roadshield.app.data.UpdateInstaller
+import com.roadshield.app.data.UpdateState
 import com.roadshield.app.ui.RoadShieldViewModel
 import com.roadshield.app.ui.theme.RoadShieldMuted
+import com.roadshield.app.ui.theme.RoadShieldRed
 import kotlinx.coroutines.flow.first
 
 @Composable
@@ -56,6 +61,8 @@ fun SettingsScreen(
     val lockEnabled by vm.biometricLockEnabled.collectAsState()
     val unlocked by vm.settingsUnlocked.collectAsState()
     val message by vm.message.collectAsState()
+    val updateState by vm.updateState.collectAsState()
+    val context = LocalContext.current
 
     if (lockEnabled && !unlocked) {
         Column(
@@ -84,6 +91,7 @@ fun SettingsScreen(
     var syncHost by remember { mutableStateOf("") }
     var syncPort by remember { mutableStateOf("45873") }
     var showLogs by remember { mutableStateOf(false) }
+    var installMessage by remember { mutableStateOf<String?>(null) }
 
     val exportLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -222,6 +230,65 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = { importLauncher.launch(arrayOf("application/octet-stream", "*/*")) },
                     ) { Text("Импорт .rshield") }
+                }
+            }
+        }
+
+        val updateBusy = updateState == UpdateState.Checking || updateState is UpdateState.Downloading
+        val readyUpdate = updateState as? UpdateState.Ready
+        Card {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Автообновление", fontWeight = FontWeight.Bold)
+                Text(
+                    "Текущая версия: ${BuildConfig.VERSION_NAME} (код ${BuildConfig.VERSION_CODE})",
+                    fontSize = 13.sp,
+                )
+                Button(
+                    onClick = {
+                        installMessage = null
+                        vm.checkAutoUpdate()
+                    },
+                    enabled = !updateBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Автообновление") }
+                Text(
+                    "Проверить зеркало и скачать обновление",
+                    fontSize = 11.sp,
+                    color = RoadShieldMuted,
+                )
+                val updateStatus =
+                    when (val state = updateState) {
+                        UpdateState.Idle -> "Нажмите «Автообновление» для проверки зеркала"
+                        UpdateState.Checking -> "Проверка обновлений…"
+                        is UpdateState.UpToDate -> "Установлена последняя версия ${state.versionName}"
+                        is UpdateState.Available ->
+                            "Доступно обновление ${state.versionName}" +
+                                if (state.notes.isNotBlank()) ": ${state.notes}" else ""
+                        is UpdateState.Downloading -> "Загрузка ${state.versionName}: ${state.percent}%"
+                        is UpdateState.Ready -> "Обновление скачано: ${state.versionName}"
+                        is UpdateState.Error -> "Ошибка обновления: ${state.message}"
+                    }
+                Text(
+                    updateStatus,
+                    fontSize = 12.sp,
+                    color = if (updateState is UpdateState.Error) RoadShieldRed else RoadShieldMuted,
+                )
+                if (readyUpdate != null) {
+                    Button(
+                        onClick = {
+                            val started = UpdateInstaller.install(context, readyUpdate.filePath)
+                            installMessage =
+                                if (started) {
+                                    "Запущено окно установки обновления"
+                                } else {
+                                    "Разрешите установку из неизвестных источников для RoadShield и нажмите ещё раз"
+                                }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Установить обновление") }
+                }
+                installMessage?.let { text ->
+                    Text(text, fontSize = 11.sp, color = RoadShieldMuted)
                 }
             }
         }

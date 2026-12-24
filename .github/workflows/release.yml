@@ -117,3 +117,61 @@ jobs:
             gh release create "$TAG" "${ASSETS[@]}" "${args[@]}"
           fi
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url,isDraft,isPrerelease,assets
+
+  mirror:
+    name: Update mirror (Cloudflare KV)
+    needs: [android, desktop, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: roadshield-apk-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish APK and latest.json to update mirror
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Cloudflare mirror secrets are not configured; skipping update mirror publication"
+            exit 0
+          fi
+          if [ -f release-assets/roadshield-release.apk ]; then
+            APK=release-assets/roadshield-release.apk
+          else
+            APK=release-assets/roadshield-release-unsigned.apk
+          fi
+          if [ ! -f "$APK" ]; then
+            echo "Release APK is missing" >&2
+            exit 1
+          fi
+          VERSION_NAME="${TAG#v}"
+          VERSION_CODE=$(grep -E 'versionCode[[:space:]]*=' app/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
+          SHA256=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(stat -c%s "$APK")
+          MIRROR="https://roadshield-relay.roadshield-a14334134.workers.dev/updates"
+          cat > release-assets/latest.json <<EOF
+          {
+            "versionCode": ${VERSION_CODE},
+            "versionName": "${VERSION_NAME}",
+            "apkUrl": "${MIRROR}/roadshield.apk",
+            "sha256": "${SHA256}",
+            "sizeBytes": ${SIZE},
+            "notes": "RoadShield ${VERSION_NAME} APK (${TAG}), SHA-256 verified by the app before install.",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cd worker
+          npm ci --no-audit --no-fund
+          npx wrangler kv key put "updates/roadshield.apk" --binding=RELEASES --path "../$APK" --remote
+          npx wrangler kv key put "updates/latest.json" --binding=RELEASES --path "../release-assets/latest.json" --remote
+          echo "Update mirror published: ${MIRROR}/latest.json (versionCode ${VERSION_CODE})"

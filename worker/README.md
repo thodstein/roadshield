@@ -57,6 +57,15 @@ npm run deploy
 - `CLOUDFLARE_ACCOUNT_ID` — ID аккаунта Cloudflare;
 - `ROADSHIELD_WORKER_UUID` — UUID для `wrangler secret put UUID` (не хранится в репозитории).
 
+## Зеркало автообновлений Android
+
+Worker также отдаёт зеркало обновлений из KV namespace `RELEASES` (`binding = "RELEASES"` в `wrangler.toml`):
+
+- `GET /updates/latest.json` — манифест (`versionCode`, `versionName`, `apkUrl`, `sha256`, `sizeBytes`, `notes`, `publishedAt`);
+- `GET /updates/roadshield.apk` — APK (SHA-256 проверяется приложением перед установкой).
+
+Workflow `RoadShield Release` после публикации GitHub Release автоматически загружает APK и `latest.json` в KV. Кнопка «Автообновление» в Android-приложении обращается к этому зеркалу.
+
 ## Совместимость с клиентом (sing-box)
 
 - URL: `https://<WORKER_DOMAIN>`

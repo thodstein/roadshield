@@ -94,6 +94,10 @@ class RoadShieldRepository(
     private val logBuffer = RingLogBuffer()
     private val syncNsd = SyncNsdManager(context)
     private val syncIdentityStore = SyncIdentityStore(secretStore)
+    private val updateManager = UpdateManager(context)
+    private val updateInProgress =
+        java.util.concurrent.atomic
+            .AtomicBoolean(false)
 
     private val _profile = MutableStateFlow(buildDefaultProfile())
     val profile: StateFlow<RoadShieldProfile> = _profile
@@ -124,6 +128,9 @@ class RoadShieldRepository(
 
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy
+
+    private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _updateState
 
     private val _lastSrsUpdate = MutableStateFlow(0L)
     val lastSrsUpdate: StateFlow<Long> = _lastSrsUpdate
@@ -1118,6 +1125,47 @@ class RoadShieldRepository(
             .getInstance("SHA-256")
             .digest(text.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
+
+    fun checkAutoUpdate() {
+        if (!updateInProgress.compareAndSet(false, true)) return
+        _updateState.value = UpdateState.Checking
+        _message.value = "Проверка обновлений…"
+        scope.launch {
+            try {
+                val finalState =
+                    updateManager.checkAndDownload { state ->
+                        _updateState.value = state
+                    }
+                _updateState.value = finalState
+                when (finalState) {
+                    is UpdateState.UpToDate -> {
+                        _message.value = "Установлена последняя версия ${finalState.versionName}"
+                        log("update: up to date (version ${finalState.versionName})")
+                    }
+                    is UpdateState.Available -> {
+                        _message.value = "Доступно обновление ${finalState.versionName}"
+                        log("update: available version ${finalState.versionName}")
+                    }
+                    is UpdateState.Ready -> {
+                        _message.value = "Обновление скачано: нажмите «Установить обновление»"
+                        log("update: downloaded version ${finalState.versionName}")
+                    }
+                    is UpdateState.Error -> {
+                        _message.value = "Ошибка обновления: ${finalState.message}"
+                        log("update: failed")
+                    }
+                    UpdateState.Idle, UpdateState.Checking, is UpdateState.Downloading -> Unit
+                }
+            } catch (_: Exception) {
+                val failed = UpdateState.Error("Не удалось проверить обновление")
+                _updateState.value = failed
+                _message.value = "Ошибка обновления: ${failed.message}"
+                log("update: unexpected failure")
+            } finally {
+                updateInProgress.set(false)
+            }
+        }
+    }
 
     fun clearLogs() {
         logBuffer.clear()
