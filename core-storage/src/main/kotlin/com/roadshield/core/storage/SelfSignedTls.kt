@@ -137,7 +137,9 @@ internal object SelfSignedTls {
                     ),
                     Der.sequence(
                         Der.oid("2.5.29.17"),
-                        Der.octetString(Der.tlv(0x82, "roadshield-sync.local".toByteArray(Charsets.US_ASCII))),
+                        Der.octetString(
+                            Der.sequence(listOf(Der.tlv(0x82, "roadshield-sync.local".toByteArray(Charsets.US_ASCII)))),
+                        ),
                     ),
                 ),
             )

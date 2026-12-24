@@ -184,7 +184,7 @@ object SyncProtocol {
             val response = readFrame(socket.inputStream)
             val decrypted = String(RshieldCrypto.decrypt(response, passwordChars), StandardCharsets.UTF_8)
             val remote = sanitizeRecords(RshieldMerge.decode(decrypted))
-            val merged = RshieldMerge.merge(local, remote)
+            val merged = RshieldMerge.merge(remote, local)
             return SyncSessionResult(merged, pin)
         } finally {
             passwordChars.fill('\u0000')

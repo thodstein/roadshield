@@ -424,7 +424,7 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
     let mut remote_merged: Vec<SyncRecord> =
         serde_json::from_slice(&merged_bytes).map_err(|e| e.to_string())?;
     sanitize_remote_records(&mut remote_merged);
-    let merged = merge_records(local_records, remote_merged);
+    let merged = merge_records(remote_merged, local_records);
     Ok((merged, pin.to_string()))
 }
 
@@ -634,6 +634,41 @@ mod tests {
         let server_by_key: std::collections::HashMap<&str, &SyncRecord> =
             server_merged.iter().map(|r| (r.key.as_str(), r)).collect();
         assert_eq!(server_by_key["domains"].value, serde_json::json!("client-domains"));
+    }
+
+    #[test]
+    fn sync_client_prefers_server_value_on_timestamp_ties() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server_identity = PairingIdentity::generate();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            perform_sync_server_with_iters(
+                &mut stream,
+                &server_identity,
+                vec![SyncRecord { key: "domains".into(), value: serde_json::json!("server-tie"), updated_at: 100 }],
+                "123456",
+                1_000,
+                10_000,
+            )
+        });
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let (merged, _) = perform_sync_client_with_iters(
+            &mut stream,
+            &PairingIdentity::generate(),
+            vec![SyncRecord { key: "domains".into(), value: serde_json::json!("client-tie"), updated_at: 100 }],
+            "123456",
+            1_000,
+            10_000,
+        )
+        .expect("client sync");
+        let server_merged = server.join().expect("server thread").expect("server sync").0;
+        assert_eq!(merged[0].value, serde_json::json!("server-tie"));
+        assert_eq!(server_merged[0].value, serde_json::json!("server-tie"));
     }
 
     #[test]

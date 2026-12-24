@@ -110,6 +110,41 @@ class SyncProtocolTest {
     }
 
     @Test
+    fun `client prefers server value on timestamp tie so both sides converge`() {
+        val listener = SelfSignedTls.newServerSocket(0)
+        val port = listener.localPort
+        var serverResult: SyncSessionResult? = null
+        val serverThread =
+            thread {
+                listener.soTimeout = 10_000
+                val socket = listener.accept() as SSLSocket
+                socket.use {
+                    it.soTimeout = 10_000
+                    serverResult =
+                        SyncProtocol.runServerSession(
+                            it,
+                            listOf(SyncRecord("domains", JsonPrimitive("server-tie"), 100)),
+                            "123456",
+                        )
+                }
+                runCatching { listener.close() }
+            }
+        val socket = SelfSignedTls.connect("127.0.0.1", port, 10_000)
+        val clientResult =
+            socket.use {
+                it.soTimeout = 10_000
+                SyncProtocol.runClientSession(
+                    it,
+                    listOf(SyncRecord("domains", JsonPrimitive("client-tie"), 100)),
+                    "123456",
+                )
+            }
+        serverThread.join(10_000)
+        assertEquals(JsonPrimitive("server-tie"), clientResult.records.single().value)
+        assertEquals(JsonPrimitive("server-tie"), requireNotNull(serverResult).records.single().value)
+    }
+
+    @Test
     fun `wrong pin is rejected before records are exchanged`() {
         val listener = SelfSignedTls.newServerSocket(0)
         val port = listener.localPort
