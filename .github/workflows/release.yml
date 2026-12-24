@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v1.2.1)"
+        description: "Release tag (for example v1.2.2)"
         required: true
         type: string
-        default: "v1.2.1"
+        default: "v1.2.2"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false
@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag: ${TAG} (expected e.g. v1.2.1)" >&2
+            echo "Invalid release tag: ${TAG} (expected e.g. v1.2.2)" >&2
             exit 1
           fi
           if [ -f release-assets/roadshield-release.apk ]; then
@@ -148,7 +148,8 @@ jobs:
           if [ -f release-assets/roadshield-release.apk ]; then
             APK=release-assets/roadshield-release.apk
           else
-            APK=release-assets/roadshield-release-unsigned.apk
+            echo "Signed release APK is not available (keystore secrets missing); skipping update mirror publication" >&2
+            exit 0
           fi
           if [ ! -f "$APK" ]; then
             echo "Release APK is missing" >&2

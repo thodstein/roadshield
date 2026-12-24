@@ -141,8 +141,8 @@ class RoadShieldVpnService :
                 fixAndroidStack = true
                 logMaxLines = 500
                 debug = false
-                appVersion = "1.2.1"
-                appMarketingVersion = "1.2.1"
+                appVersion = "1.2.2"
+                appMarketingVersion = "1.2.2"
                 crashReportSource = "roadshield"
             }
         Libbox.setup(setup)
