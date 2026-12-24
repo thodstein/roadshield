@@ -34,3 +34,12 @@ hs_err_pid*.log
 # Kotlin/Wrangler local state
 .kotlin/
 .wrangler/
+
+# Signing / secret material must never be committed
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.dpapi
+release-keystore.dpapi.json
+load-release-keystore.ps1

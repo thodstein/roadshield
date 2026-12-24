@@ -14,6 +14,37 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 static ALLOWED_SID: OnceLock<String> = OnceLock::new();
 
+/// Extracts `--allowed-sid <sid>` / `--allowed-sid=<sid>` from SCM service arguments.
+/// The SCM may deliver the launch arguments either as separate tokens or as one combined
+/// argument, so join and whitespace-split to accept both forms.
+pub fn parse_allowed_sid(arguments: &[std::ffi::OsString]) -> Option<String> {
+    let joined = arguments
+        .iter()
+        .filter_map(|argument| argument.to_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens: Vec<&str> = joined.split_whitespace().collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == "--allowed-sid" {
+            if let Some(value) = tokens.get(index + 1) {
+                let value = value.trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        } else if let Some(value) = token.strip_prefix("--allowed-sid=") {
+            let value = value.trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
 /// SID of the user allowed to talk to the service pipe, passed by the installer as a
 /// service argument (`--allowed-sid S-1-5-...`). Falls back to Interactive Users (IU)
 /// for portable/dev runs without an installed service.
@@ -1309,5 +1340,32 @@ mod tests {
     fn blocking_client_reports_missing_service() {
         let name = format!(r"\\.\pipe\RoadShieldMissing{}", std::process::id());
         assert!(request_blocking(&name, "PING").is_err());
+    }
+
+    #[test]
+    fn parse_allowed_sid_accepts_split_combined_and_equals_forms() {
+        use std::ffi::OsString;
+        let sid = "S-1-5-21-2575710071-3602302356-3770982080-1001";
+        assert_eq!(
+            parse_allowed_sid(&[
+                OsString::from("RoadShieldCoreService"),
+                OsString::from("--allowed-sid"),
+                OsString::from(sid),
+            ]),
+            Some(sid.to_string())
+        );
+        assert_eq!(
+            parse_allowed_sid(&[OsString::from(format!("--allowed-sid {sid}"))]),
+            Some(sid.to_string())
+        );
+        assert_eq!(
+            parse_allowed_sid(&[OsString::from("RoadShieldCoreService"), OsString::from(format!("--allowed-sid={sid}"))]),
+            Some(sid.to_string())
+        );
+        assert_eq!(
+            parse_allowed_sid(&[OsString::from("--allowed-sid")]),
+            None
+        );
+        assert_eq!(parse_allowed_sid(&[]), None);
     }
 }

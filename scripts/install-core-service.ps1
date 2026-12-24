@@ -185,7 +185,7 @@ if ($missingInstalled.Count -gt 0) {
 }
 
 $allowedSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
-$binaryPathName = "`"$destExe`" --allowed-sid $allowedSid"
+$binaryPathName = "`"$destExe`" --allowed-sid=$allowedSid"
 New-Service -Name $serviceName `
     -BinaryPathName $binaryPathName `
     -DisplayName "RoadShield Core Service" `

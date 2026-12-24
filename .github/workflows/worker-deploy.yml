@@ -61,7 +61,7 @@ jobs:
       - name: Install dependencies, typecheck and tests
         working-directory: worker
         run: |
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npm run typecheck
           npm test
       - name: Deploy Worker and set UUID secret
