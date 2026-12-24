@@ -1,4 +1,13 @@
 import { connect } from "cloudflare:sockets";
+import {
+  base64UrlToUint8Array,
+  isValidUuid,
+  isWebSocketUpgradeHeader,
+  normalizeUuid,
+  parseProxyTarget,
+  parseVlessHeader,
+  resolveFallbackProxyIp,
+} from "./vless";
 
 export interface Env {
   UUID: string;
@@ -7,12 +16,14 @@ export interface Env {
 
 const WS_READY_STATE_OPEN = 1;
 const WS_READY_STATE_CLOSING = 2;
+const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
+const MAX_DNS_MESSAGE_BYTES = 65535;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
       const upgradeHeader = request.headers.get("Upgrade");
-      if (!upgradeHeader || upgradeHeader.toLowerCase() !== "websocket") {
+      if (!isWebSocketUpgradeHeader(upgradeHeader)) {
         // Обычные HTTP-запросы не выдают наличие прокси
         return new Response("Service status: OK", {
           status: 200,
@@ -20,14 +31,13 @@ export default {
         });
       }
 
-      const configuredUuid = (env.UUID || "").trim().toLowerCase();
+      const configuredUuid = normalizeUuid(env.UUID);
       if (!isValidUuid(configuredUuid)) {
         return new Response("Misconfigured server", { status: 500 });
       }
 
       const url = new URL(request.url);
-      const queryProxyIp = url.searchParams.get("proxyip")?.trim();
-      const fallbackProxyIp = queryProxyIp || (env.PROXY_IP || "").trim();
+      const fallbackProxyIp = resolveFallbackProxyIp(url.searchParams.get("proxyip"), env.PROXY_IP);
 
       return await handleVlessOverWebSocket(request, configuredUuid, fallbackProxyIp);
     } catch {
@@ -38,6 +48,128 @@ export default {
   },
 };
 
+interface RemoteState {
+  webSocket: WebSocket;
+  vlessResponseHeader: Uint8Array;
+  fallbackProxyIp: string;
+  fallbackPort: number;
+  socket: Socket | null;
+  writer: WritableStreamDefaultWriter<Uint8Array> | null;
+  closed: boolean;
+  headerSent: boolean;
+  buffered: Uint8Array[];
+  bufferedBytes: number;
+}
+
+const MAX_RETRY_BUFFER_BYTES = 64 * 1024;
+
+function concatBuffered(chunks: Uint8Array[], total: number): Uint8Array {
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+function bufferForRetry(remote: RemoteState, chunk: Uint8Array): void {
+  if (remote.headerSent || remote.bufferedBytes >= MAX_RETRY_BUFFER_BYTES) return;
+  const remaining = MAX_RETRY_BUFFER_BYTES - remote.bufferedBytes;
+  if (chunk.byteLength <= remaining) {
+    remote.buffered.push(chunk);
+    remote.bufferedBytes += chunk.byteLength;
+  } else if (remaining > 0) {
+    const part = chunk.slice(0, remaining);
+    remote.buffered.push(part);
+    remote.bufferedBytes += part.byteLength;
+  }
+}
+
+async function closeRemoteQuietly(remote: RemoteState): Promise<void> {
+  const writer = remote.writer;
+  remote.writer = null;
+  if (writer) {
+    try {
+      writer.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  closeSocketQuietly(remote.socket);
+  remote.socket = null;
+}
+
+async function openRemote(
+  remote: RemoteState,
+  host: string,
+  port: number,
+  initialData: Uint8Array
+): Promise<boolean> {
+  try {
+    const socket = connect({ hostname: host, port });
+    const writer = socket.writable.getWriter();
+    remote.socket = socket;
+    remote.writer = writer;
+    remote.headerSent = false;
+    if (initialData.byteLength > 0) {
+      await writer.write(initialData);
+    }
+    return true;
+  } catch {
+    await closeRemoteQuietly(remote);
+    return false;
+  }
+}
+
+async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Promise<void> {
+  const socket = remote.socket;
+  if (!socket) return;
+  let hasIncomingData = false;
+  try {
+    await socket.readable.pipeTo(
+      new WritableStream<Uint8Array>({
+        async write(chunk, controller) {
+          hasIncomingData = true;
+          remote.buffered = [];
+          remote.bufferedBytes = 0;
+          if (remote.webSocket.readyState !== WS_READY_STATE_OPEN) {
+            controller.error(new Error("WebSocket is not open"));
+            return;
+          }
+          if (!remote.headerSent) {
+            const merged = new Uint8Array(remote.vlessResponseHeader.length + chunk.length);
+            merged.set(remote.vlessResponseHeader, 0);
+            merged.set(chunk, remote.vlessResponseHeader.length);
+            remote.webSocket.send(merged);
+            remote.headerSent = true;
+          } else {
+            remote.webSocket.send(chunk);
+          }
+        },
+      })
+    );
+  } catch {
+    // fall through to ProxyIP fallback / close
+  }
+
+  if (!hasIncomingData && retryAllowed && remote.fallbackProxyIp) {
+    const target = parseProxyTarget(remote.fallbackProxyIp, remote.fallbackPort);
+    if (target) {
+      await closeRemoteQuietly(remote);
+      const retryPayload = concatBuffered(remote.buffered, remote.bufferedBytes);
+      if (await openRemote(remote, target.host, target.port, retryPayload)) {
+        await startRemotePipe(remote, false);
+        return;
+      }
+    }
+  }
+
+  remote.closed = true;
+  await closeRemoteQuietly(remote);
+  safeCloseWebSocket(remote.webSocket);
+}
+
 async function handleVlessOverWebSocket(
   request: Request,
   expectedUuid: string,
@@ -45,15 +177,14 @@ async function handleVlessOverWebSocket(
 ): Promise<Response> {
   const webSocketPair = new WebSocketPair();
   const [client, server] = Object.values(webSocketPair);
-
   server.accept();
 
   const earlyDataHeader = request.headers.get("sec-websocket-protocol") || "";
   const readableWsStream = createWebSocketReadableStream(server, earlyDataHeader);
 
-  let remoteSocketWrapper: { value: Socket | null } = { value: null };
   let isDnsUdp = false;
   let udpStreamWrite: ((chunk: Uint8Array) => Promise<void>) | null = null;
+  let remote: RemoteState | null = null;
 
   readableWsStream
     .pipeTo(
@@ -64,22 +195,30 @@ async function handleVlessOverWebSocket(
             return;
           }
 
-          if (remoteSocketWrapper.value) {
-            const writer = remoteSocketWrapper.value.writable.getWriter();
-            await writer.write(chunk);
-            writer.releaseLock();
+          if (remote) {
+            if (remote.closed) return;
+            bufferForRetry(remote, chunk);
+            const writer = remote.writer;
+            if (writer) {
+              try {
+                await writer.write(chunk);
+              } catch {
+                remote.closed = true;
+                await closeRemoteQuietly(remote);
+                safeCloseWebSocket(server);
+              }
+            }
             return;
           }
 
           const parsed = parseVlessHeader(chunk, expectedUuid);
           if (parsed.hasError) {
-            throw new Error(parsed.message);
+            throw new Error(parsed.message || "Invalid VLESS packet");
           }
 
           const vlessResponseHeader = new Uint8Array([parsed.vlessVersion, 0]);
           const rawClientData = chunk.slice(parsed.rawDataIndex);
 
-          // Поддержка UDP-запросов только для DNS (порт 53)
           if (parsed.isUdp) {
             if (parsed.portRemote !== 53) {
               throw new Error("UDP is only enabled for DNS (port 53)");
@@ -87,30 +226,65 @@ async function handleVlessOverWebSocket(
             isDnsUdp = true;
             const dnsHandler = await handleUdpDnsOutbound(server, vlessResponseHeader);
             udpStreamWrite = dnsHandler.write;
-            await udpStreamWrite(rawClientData);
+            if (rawClientData.byteLength > 0) {
+              await udpStreamWrite(rawClientData);
+            }
             return;
           }
 
-          await handleTcpOutbound(
-            remoteSocketWrapper,
-            parsed.addressRemote,
-            parsed.portRemote,
-            rawClientData,
-            server,
+          remote = {
+            webSocket: server,
             vlessResponseHeader,
-            fallbackProxyIp
-          );
+            fallbackProxyIp,
+            fallbackPort: parsed.portRemote,
+            socket: null,
+            writer: null,
+            closed: false,
+            headerSent: false,
+            buffered: [],
+            bufferedBytes: 0,
+          };
+          if (rawClientData.byteLength > 0) {
+            bufferForRetry(remote, rawClientData);
+          }
+
+          let connected = await openRemote(remote, parsed.addressRemote, parsed.portRemote, rawClientData);
+          if (!connected && fallbackProxyIp) {
+            const target = parseProxyTarget(fallbackProxyIp, parsed.portRemote);
+            if (target) {
+              const retryPayload = concatBuffered(remote.buffered, remote.bufferedBytes);
+              connected = await openRemote(remote, target.host, target.port, retryPayload);
+            }
+          }
+          if (!connected || !remote.socket) {
+            await closeRemoteQuietly(remote);
+            remote.closed = true;
+            remote.socket = null;
+            safeCloseWebSocket(server);
+            return;
+          }
+          void startRemotePipe(remote, fallbackProxyIp.length > 0);
         },
         close() {
-          closeSocketQuietly(remoteSocketWrapper.value);
+          if (remote) {
+            remote.closed = true;
+            void closeRemoteQuietly(remote);
+          }
         },
         abort() {
-          closeSocketQuietly(remoteSocketWrapper.value);
+          if (remote) {
+            remote.closed = true;
+            void closeRemoteQuietly(remote);
+          }
         },
       })
     )
     .catch(() => {
-      closeSocketQuietly(remoteSocketWrapper.value);
+      if (remote) {
+        remote.closed = true;
+        void closeRemoteQuietly(remote);
+        remote.socket = null;
+      }
       safeCloseWebSocket(server);
     });
 
@@ -119,96 +293,36 @@ async function handleVlessOverWebSocket(
     webSocket: client,
   });
 }
+async function resolveDnsOverHttps(dnsQuery: Uint8Array): Promise<Uint8Array | null> {
+  const response = await fetch("https://1.1.1.1/dns-query", {
+    method: "POST",
+    headers: { "content-type": "application/dns-message" },
+    body: dnsQuery,
+  });
+  if (!response.ok) return null;
 
-async function handleTcpOutbound(
-  remoteSocketWrapper: { value: Socket | null },
-  addressRemote: string,
-  portRemote: number,
-  rawClientData: Uint8Array,
-  webSocket: WebSocket,
-  vlessResponseHeader: Uint8Array,
-  fallbackProxyIp: string
-): Promise<void> {
-  async function connectAndWrite(host: string, port: number): Promise<Socket> {
-    const tcpSocket = connect({ hostname: host, port });
-    remoteSocketWrapper.value = tcpSocket;
-    const writer = tcpSocket.writable.getWriter();
-    await writer.write(rawClientData);
-    writer.releaseLock();
-    return tcpSocket;
+  const contentType = response.headers.get("content-type");
+  if (contentType && !contentType.toLowerCase().includes("application/dns-message")) {
+    return null;
   }
 
-  async function retryWithProxyIp(): Promise<void> {
-    if (!fallbackProxyIp) {
-      safeCloseWebSocket(webSocket);
-      return;
-    }
-
-    const { host, port } = parseProxyTarget(fallbackProxyIp, portRemote);
-    try {
-      const proxySocket = await connectAndWrite(host, port);
-      proxySocket.closed.catch(() => {}).finally(() => safeCloseWebSocket(webSocket));
-      await pipeRemoteToWebSocket(proxySocket, webSocket, vlessResponseHeader, null);
-    } catch {
-      safeCloseWebSocket(webSocket);
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+    if (
+      !Number.isFinite(declaredLength) ||
+      declaredLength <= 0 ||
+      declaredLength > MAX_DNS_MESSAGE_BYTES
+    ) {
+      return null;
     }
   }
 
-  try {
-    const primarySocket = await connectAndWrite(addressRemote, portRemote);
-    await pipeRemoteToWebSocket(
-      primarySocket,
-      webSocket,
-      vlessResponseHeader,
-      fallbackProxyIp ? retryWithProxyIp : null
-    );
-  } catch {
-    await retryWithProxyIp();
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength === 0 || buffer.byteLength > MAX_DNS_MESSAGE_BYTES) {
+    return null;
   }
-}
-
-async function pipeRemoteToWebSocket(
-  remoteSocket: Socket,
-  webSocket: WebSocket,
-  vlessResponseHeader: Uint8Array,
-  retry: (() => Promise<void>) | null
-): Promise<void> {
-  let hasIncomingData = false;
-  let headerSent = false;
-
-  try {
-    await remoteSocket.readable.pipeTo(
-      new WritableStream<Uint8Array>({
-        async write(chunk, controller) {
-          hasIncomingData = true;
-          if (webSocket.readyState !== WS_READY_STATE_OPEN) {
-            controller.error("WebSocket is not open");
-            return;
-          }
-
-          if (!headerSent) {
-            const merged = new Uint8Array(vlessResponseHeader.length + chunk.length);
-            merged.set(vlessResponseHeader, 0);
-            merged.set(chunk, vlessResponseHeader.length);
-            webSocket.send(merged);
-            headerSent = true;
-          } else {
-            webSocket.send(chunk);
-          }
-        },
-      })
-    );
-  } catch {
-    // Если прямое соединение оборвалось без данных (типично для сайтов за Cloudflare) — пробуем ProxyIP
-  }
-
-  if (!hasIncomingData && retry) {
-    closeSocketQuietly(remoteSocket);
-    await retry();
-    return;
-  }
-
-  safeCloseWebSocket(webSocket);
+  return new Uint8Array(buffer);
 }
 
 async function handleUdpDnsOutbound(
@@ -223,18 +337,17 @@ async function handleUdpDnsOutbound(
       while (offset + 2 <= chunk.byteLength) {
         const packetLength = (chunk[offset] << 8) | chunk[offset + 1];
         offset += 2;
+        if (packetLength === 0) continue;
         if (offset + packetLength > chunk.byteLength) break;
 
         const dnsQuery = chunk.slice(offset, offset + packetLength);
         offset += packetLength;
 
-        const response = await fetch("https://1.1.1.1/dns-query", {
-          method: "POST",
-          headers: { "content-type": "application/dns-message" },
-          body: dnsQuery,
-        });
+        const dnsResult = await resolveDnsOverHttps(dnsQuery);
+        if (!dnsResult) {
+          throw new Error("DNS query failed");
+        }
 
-        const dnsResult = new Uint8Array(await response.arrayBuffer());
         const lengthPrefix = new Uint8Array([(dnsResult.byteLength >> 8) & 0xff, dnsResult.byteLength & 0xff]);
 
         if (webSocket.readyState === WS_READY_STATE_OPEN) {
@@ -259,22 +372,54 @@ async function handleUdpDnsOutbound(
   };
 }
 
+function messageDataToBytes(data: unknown): Uint8Array | null {
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (typeof data === "string") {
+    return new TextEncoder().encode(data);
+  }
+  return null;
+}
+
 function createWebSocketReadableStream(
   webSocketServer: WebSocket,
   earlyDataHeader: string
 ): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      webSocketServer.addEventListener("message", (event: MessageEvent) => {
-        if (event.data instanceof ArrayBuffer) {
-          controller.enqueue(new Uint8Array(event.data));
-        } else if (typeof event.data === "string") {
-          controller.enqueue(new TextEncoder().encode(event.data));
+      let streamDone = false;
+
+      const enqueue = (bytes: Uint8Array): void => {
+        if (streamDone) return;
+        try {
+          controller.enqueue(bytes);
+        } catch {
+          streamDone = true;
         }
+      };
+
+      webSocketServer.addEventListener("message", (event: MessageEvent) => {
+        const bytes = messageDataToBytes(event.data);
+        if (!bytes) return;
+        if (bytes.byteLength > MAX_WS_MESSAGE_BYTES) {
+          streamDone = true;
+          try {
+            controller.error(new Error("WebSocket message too large"));
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        enqueue(bytes);
       });
 
       webSocketServer.addEventListener("close", () => {
         safeCloseWebSocket(webSocketServer);
+        streamDone = true;
         try {
           controller.close();
         } catch {
@@ -283,152 +428,23 @@ function createWebSocketReadableStream(
       });
 
       webSocketServer.addEventListener("error", (err) => {
-        controller.error(err);
+        streamDone = true;
+        try {
+          controller.error(err);
+        } catch {
+          // ignore
+        }
       });
 
       const earlyData = base64UrlToUint8Array(earlyDataHeader);
       if (earlyData && earlyData.byteLength > 0) {
-        controller.enqueue(earlyData);
+        enqueue(earlyData);
       }
     },
     cancel() {
       safeCloseWebSocket(webSocketServer);
     },
   });
-}
-
-interface ParsedVlessHeader {
-  hasError: boolean;
-  message?: string;
-  vlessVersion: number;
-  addressRemote: string;
-  portRemote: number;
-  rawDataIndex: number;
-  isUdp: boolean;
-}
-
-function parseVlessHeader(buffer: Uint8Array, expectedUuid: string): ParsedVlessHeader {
-  const empty: ParsedVlessHeader = {
-    hasError: true,
-    vlessVersion: 0,
-    addressRemote: "",
-    portRemote: 0,
-    rawDataIndex: 0,
-    isUdp: false,
-  };
-
-  if (buffer.byteLength < 24) {
-    return { ...empty, message: "Invalid VLESS packet length" };
-  }
-
-  const version = buffer[0];
-  const packetUuid = bytesToUuid(buffer.slice(1, 17));
-  if (packetUuid !== expectedUuid) {
-    return { ...empty, message: "Invalid UUID" };
-  }
-
-  const optLength = buffer[17];
-  const commandIndex = 18 + optLength;
-  if (commandIndex + 4 > buffer.byteLength) {
-    return { ...empty, message: "Malformed VLESS header" };
-  }
-
-  const command = buffer[commandIndex];
-  const isUdp = command === 2;
-  if (command !== 1 && command !== 2) {
-    return { ...empty, message: `Unsupported VLESS command: ${command}` };
-  }
-
-  const portRemote = (buffer[commandIndex + 1] << 8) | buffer[commandIndex + 2];
-  if (portRemote < 1 || portRemote > 65535) {
-    return { ...empty, message: "Invalid port" };
-  }
-  const addressType = buffer[commandIndex + 3];
-  let addressIndex = commandIndex + 4;
-  let addressRemote = "";
-
-  if (addressType === 1) {
-    if (addressIndex + 4 > buffer.byteLength) return { ...empty, message: "Invalid IPv4" };
-    addressRemote = Array.from(buffer.slice(addressIndex, addressIndex + 4)).join(".");
-    addressIndex += 4;
-  } else if (addressType === 2) {
-    if (addressIndex >= buffer.byteLength) return { ...empty, message: "Invalid domain length" };
-    const domainLength = buffer[addressIndex];
-    addressIndex += 1;
-    if (domainLength <= 0 || addressIndex + domainLength > buffer.byteLength) {
-      return { ...empty, message: "Invalid domain length" };
-    }
-    addressRemote = new TextDecoder().decode(buffer.slice(addressIndex, addressIndex + domainLength));
-    addressIndex += domainLength;
-  } else if (addressType === 3) {
-    if (addressIndex + 16 > buffer.byteLength) return { ...empty, message: "Invalid IPv6" };
-    const view = new DataView(buffer.buffer, buffer.byteOffset + addressIndex, 16);
-    const segments: string[] = [];
-    for (let i = 0; i < 8; i++) {
-      segments.push(view.getUint16(i * 2).toString(16));
-    }
-    addressRemote = `[${segments.join(":")}]`;
-    addressIndex += 16;
-  } else {
-    return { ...empty, message: `Unknown address type: ${addressType}` };
-  }
-
-  if (!Number.isFinite(addressIndex) || addressIndex > buffer.byteLength) {
-    return { ...empty, message: "Malformed VLESS address" };
-  }
-
-  return {
-    hasError: false,
-    vlessVersion: version,
-    addressRemote,
-    portRemote,
-    rawDataIndex: addressIndex,
-    isUdp,
-  };
-}
-
-function parseProxyTarget(proxyStr: string, defaultPort: number): { host: string; port: number } {
-  if (proxyStr.startsWith("[")) {
-    const closeIdx = proxyStr.indexOf("]");
-    const host = proxyStr.slice(0, closeIdx + 1);
-    const portPart = proxyStr.slice(closeIdx + 2);
-    return { host, port: portPart ? Number(portPart) || defaultPort : defaultPort };
-  }
-
-  const lastColon = proxyStr.lastIndexOf(":");
-  if (lastColon > 0) {
-    const host = proxyStr.slice(0, lastColon);
-    const port = Number(proxyStr.slice(lastColon + 1));
-    if (!Number.isNaN(port) && port > 0 && port <= 65535) {
-      return { host, port };
-    }
-  }
-  return { host: proxyStr, port: defaultPort };
-}
-
-function bytesToUuid(bytes: Uint8Array): string {
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-function isValidUuid(uuid: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid);
-}
-
-function base64UrlToUint8Array(input: string): Uint8Array | null {
-  if (!input) return null;
-  try {
-    const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
-    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
-    const binary = atob(padded);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return null;
-  }
 }
 
 function safeCloseWebSocket(ws: WebSocket): void {

@@ -9,6 +9,7 @@ pub mod platform;
 pub mod profile_sync;
 pub use roadshield_core_service as service;
 pub mod sync;
+pub mod sync_state;
 pub mod tls;
 pub mod warp;
 
@@ -32,7 +33,6 @@ pub struct SidecarState {
     child: Mutex<Option<Child>>,
     active_channel: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
-    mdns_daemon: Mutex<Option<mdns_sd::ServiceDaemon>>,
     system_proxy_enabled: AtomicBool,
 }
 
@@ -91,7 +91,7 @@ fn stop_everything(state: &SidecarState) {
     }
 }
 
-fn app_data_dir() -> PathBuf {
+pub(crate) fn app_data_dir() -> PathBuf {
     std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -842,14 +842,28 @@ fn sync_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn is_private_sync_peer(address: &std::net::SocketAddr) -> bool {
-    match address.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+fn is_private_sync_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // CGNAT 100.64.0.0/10 (RFC 6598) is used by mobile hotspots and carrier Wi-Fi.
+    let cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || cgnat
+}
+
+fn is_private_sync_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => is_private_sync_ipv4(ip),
         std::net::IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_private_sync_ipv4(mapped);
+            }
             let first = ip.segments()[0];
             ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
     }
+}
+
+fn is_private_sync_peer(address: &std::net::SocketAddr) -> bool {
+    is_private_sync_ip(address.ip())
 }
 
 fn load_saved_sync_profile() -> Result<ProfileInput, String> {
@@ -862,6 +876,15 @@ fn load_saved_sync_profile() -> Result<ProfileInput, String> {
     Ok(profile)
 }
 
+fn sync_result_json(applied: Vec<String>, record_count: usize) -> serde_json::Value {
+    serde_json::json!({
+        "applied": applied,
+        "records": record_count,
+        "tls": "1.3-mtls",
+        "paired": true
+    })
+}
+
 #[tauri::command]
 async fn sync_as_client(
     host: String,
@@ -872,35 +895,61 @@ async fn sync_as_client(
     let profile = load_saved_sync_profile()?;
     let meta_path = sync_meta_file();
     let worker_meta_path = meta_path.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<sync::SyncRecord>, ProfileInput, Vec<String>, profile_sync::SyncMetaFile, String), String> {
-        let now = sync_now_secs();
-        let meta = profile_sync::load_meta(&worker_meta_path);
-        let records = profile_sync::build_local_records(&profile, &meta, now);
-        let identity = sync::PairingIdentity::generate();
-        let stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
-            .map_err(|e| format!("connect failed: {e}"))?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
-        let tls_identity = tls::TlsIdentity::generate()?;
-        let mut tls_stream = tls::connect(stream, &tls_identity)?;
-        let (merged, pin_used) = sync::perform_sync_client(&mut tls_stream, &identity, records, &pin)?;
-        tls_stream.conn.send_close_notify();
-        let _ = std::io::Write::flush(&mut tls_stream);
-        let (updated, applied) = profile_sync::apply_records(&profile, &merged);
-        validate_real_profile(&updated)?;
-        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, &applied, now);
-        Ok((merged, updated, applied, next_meta, pin_used))
-    })
+    let state_path = sync_state::default_state_path();
+    let result = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(sync::SyncOutcome, ProfileInput, Vec<String>, profile_sync::SyncMetaFile), String> {
+            let now = sync_now_secs();
+            let meta = profile_sync::load_meta(&worker_meta_path);
+            let records = profile_sync::build_local_records(&profile, &meta, now);
+            let mut device_state = sync_state::ensure_identity(&state_path)?;
+            let identity =
+                sync::PairingIdentity::from_seed(sync_state::ed25519_seed(&device_state)?);
+            let tls_identity = sync_state::tls_identity(&device_state)?;
+            let (pinned_ed25519, pinned_tls_sha256) =
+                match sync_state::trusted_peer_pins(&device_state)? {
+                    Some((ed25519, tls_sha256)) => (Some(ed25519), Some(tls_sha256)),
+                    None => (None, None),
+                };
+            let stream = std::net::TcpStream::connect((host.as_str(), port.unwrap_or(sync::SYNC_PORT)))
+                .map_err(|e| format!("connect failed: {e}"))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
+            let mut tls_stream = tls::connect_pinned(stream, &tls_identity, pinned_tls_sha256)?;
+            let outcome = sync::perform_sync_client_trusted(
+                &mut tls_stream,
+                &identity,
+                records,
+                &pin,
+                pinned_ed25519,
+                pinned_tls_sha256,
+            )?;
+            tls_stream.conn.send_close_notify();
+            let _ = std::io::Write::flush(&mut tls_stream);
+            let (updated, applied) = profile_sync::apply_records(&profile, &outcome.records);
+            validate_real_profile(&updated)?;
+            let next_meta = profile_sync::update_meta_after_merge(
+                &updated,
+                &meta,
+                &outcome.records,
+                &applied,
+                now,
+            );
+            sync_state::remember_peer(
+                &state_path,
+                &mut device_state,
+                outcome.peer_public_key,
+                outcome.peer_tls_cert_sha256,
+                now,
+            )?;
+            Ok((outcome, updated, applied, next_meta))
+        },
+    )
     .await
     .map_err(|e| format!("sync client failed: {e}"))??;
-    let (merged, updated, applied, next_meta, _pin_used) = result;
+    let (outcome, updated, applied, next_meta) = result;
     save_profile_raw(serde_json::to_string(&updated).map_err(|e| e.to_string())?)?;
     profile_sync::save_meta(&meta_path, &next_meta)?;
-    Ok(serde_json::json!({
-        "applied": applied,
-        "records": merged.len(),
-        "tls": "1.3-mtls"
-    }))
+    Ok(sync_result_json(applied, outcome.records.len()))
 }
 
 #[tauri::command]
@@ -913,55 +962,103 @@ async fn sync_as_server(
     let profile = load_saved_sync_profile()?;
     let meta_path = sync_meta_file();
     let worker_meta_path = meta_path.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<sync::SyncRecord>, ProfileInput, Vec<String>, profile_sync::SyncMetaFile, String), String> {
-        let now = sync_now_secs();
-        let meta = profile_sync::load_meta(&worker_meta_path);
-        let records = profile_sync::build_local_records(&profile, &meta, now);
-        let identity = sync::PairingIdentity::generate();
-        let listener = std::net::TcpListener::bind(("0.0.0.0", port.unwrap_or(sync::SYNC_PORT)))
-            .map_err(|e| format!("bind failed: {e}"))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.unwrap_or(60));
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, peer)) => {
-                    if !is_private_sync_peer(&peer) {
-                        return Err("sync peer must be on a private/local network".into());
+    let state_path = sync_state::default_state_path();
+    let result = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(sync::SyncOutcome, ProfileInput, Vec<String>, profile_sync::SyncMetaFile), String> {
+            let now = sync_now_secs();
+            let meta = profile_sync::load_meta(&worker_meta_path);
+            let records = profile_sync::build_local_records(&profile, &meta, now);
+            let mut device_state = sync_state::ensure_identity(&state_path)?;
+            let identity =
+                sync::PairingIdentity::from_seed(sync_state::ed25519_seed(&device_state)?);
+            let tls_identity = sync_state::tls_identity(&device_state)?;
+            let (pinned_ed25519, pinned_tls_sha256) =
+                match sync_state::trusted_peer_pins(&device_state)? {
+                    Some((ed25519, tls_sha256)) => (Some(ed25519), Some(tls_sha256)),
+                    None => (None, None),
+                };
+            let local_ip = mdns::local_ip()
+                .ok_or_else(|| "Не удалось определить локальный IP для синхронизации".to_string())?;
+            let listener = std::net::TcpListener::bind((local_ip, port.unwrap_or(sync::SYNC_PORT)))
+                .map_err(|e| format!("bind failed ({local_ip}): {e}"))?;
+            listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let bound_port = listener
+                .local_addr()
+                .map_err(|e| format!("local addr failed: {e}"))?
+                .port();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.unwrap_or(60));
+            let stream = {
+                // Advertise only while waiting for the peer; best-effort, so a failing mDNS
+                // daemon never blocks manual-IP sync. The guard shuts the daemon down on drop.
+                let _advertisement = mdns::Advertisement::start(mdns::SYNC_INSTANCE, bound_port).ok();
+                loop {
+                    match listener.accept() {
+                        Ok((stream, peer)) => {
+                            if !is_private_sync_peer(&peer) {
+                                // Ignore non-local peers without aborting the wait window.
+                                drop(stream);
+                                continue;
+                            }
+                            break stream;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return Err("sync timeout: no peer connected".into());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Err(err) => return Err(format!("accept failed: {err}")),
                     }
-                    break stream;
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err("sync timeout: no peer connected".into());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                Err(err) => return Err(format!("accept failed: {err}")),
-            }
-        };
-        stream.set_nonblocking(false).ok();
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
-        stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
-        let tls_identity = tls::TlsIdentity::generate()?;
-        let mut tls_stream = tls::accept(stream, &tls_identity)?;
-        let (merged, pin_used) = sync::perform_sync_server(&mut tls_stream, &identity, records, &pin)?;
-        tls_stream.conn.send_close_notify();
-        let _ = std::io::Write::flush(&mut tls_stream);
-        let (updated, applied) = profile_sync::apply_records(&profile, &merged);
-        validate_real_profile(&updated)?;
-        let next_meta = profile_sync::update_meta_after_merge(&updated, &meta, &merged, &applied, now);
-        Ok((merged, updated, applied, next_meta, pin_used))
-    })
+            };
+            stream.set_nonblocking(false).ok();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(20))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(20))).ok();
+            let mut tls_stream = tls::accept_pinned(stream, &tls_identity, pinned_tls_sha256)?;
+            let outcome = sync::perform_sync_server_trusted(
+                &mut tls_stream,
+                &identity,
+                records,
+                &pin,
+                pinned_ed25519,
+                pinned_tls_sha256,
+            )?;
+            tls_stream.conn.send_close_notify();
+            let _ = std::io::Write::flush(&mut tls_stream);
+            let (updated, applied) = profile_sync::apply_records(&profile, &outcome.records);
+            validate_real_profile(&updated)?;
+            let next_meta = profile_sync::update_meta_after_merge(
+                &updated,
+                &meta,
+                &outcome.records,
+                &applied,
+                now,
+            );
+            sync_state::remember_peer(
+                &state_path,
+                &mut device_state,
+                outcome.peer_public_key,
+                outcome.peer_tls_cert_sha256,
+                now,
+            )?;
+            Ok((outcome, updated, applied, next_meta))
+        },
+    )
     .await
     .map_err(|e| format!("sync server failed: {e}"))??;
-    let (merged, updated, applied, next_meta, _pin_used) = result;
+    let (outcome, updated, applied, next_meta) = result;
     save_profile_raw(serde_json::to_string(&updated).map_err(|e| e.to_string())?)?;
     profile_sync::save_meta(&meta_path, &next_meta)?;
-    Ok(serde_json::json!({
-        "applied": applied,
-        "records": merged.len(),
-        "tls": "1.3-mtls"
-    }))
+    Ok(sync_result_json(applied, outcome.records.len()))
+}
+
+#[tauri::command]
+fn forget_sync_peer() -> Result<String, String> {
+    require_hello()?;
+    let state_path = sync_state::default_state_path();
+    let mut device_state = sync_state::ensure_identity(&state_path)?;
+    sync_state::forget_peer(&state_path, &mut device_state)?;
+    Ok("Доверенное устройство забыто, ключи синхронизации обновлены. Сбросьте доверие на телефоне или пересопрягите заново.".into())
 }
 
 fn spawn_resume_watcher(app: tauri::AppHandle) {
@@ -1080,11 +1177,6 @@ pub fn run() {
             if let Err(err) = pac_server::spawn(10809, pac_body) {
                 eprintln!("PAC server bind failed: {err}");
             }
-            if let Ok(daemon) = mdns::advertise(mdns::SYNC_INSTANCE, sync::SYNC_PORT) {
-                if let Ok(mut guard) = app.state::<SidecarState>().mdns_daemon.lock() {
-                    *guard = Some(daemon);
-                }
-            }
             spawn_resume_watcher(app.handle().clone());
             Ok(())
         })
@@ -1119,6 +1211,7 @@ pub fn run() {
             generate_sync_pin,
             sync_as_client,
             sync_as_server,
+            forget_sync_peer,
             save_profile,
             load_profile,
             profile_configured,
@@ -1130,4 +1223,61 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_private_sync_ip, is_private_sync_peer, sync_result_json};
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn sync_result_json_has_no_pin_field() {
+        let value = sync_result_json(vec!["domains".to_string()], 2);
+        assert_eq!(value["applied"], serde_json::json!(["domains"]));
+        assert_eq!(value["records"], serde_json::json!(2));
+        assert_eq!(value["tls"], serde_json::json!("1.3-mtls"));
+        assert_eq!(value["paired"], serde_json::json!(true));
+        assert!(value.get("pin").is_none());
+        assert!(value.get("pin_used").is_none());
+    }
+
+    fn peer(addr: &str) -> SocketAddr {
+        SocketAddr::new(addr.parse::<IpAddr>().expect("peer IP"), 45873)
+    }
+
+    #[test]
+    fn private_sync_peer_accepts_lan_cgnat_and_mapped_ipv4() {
+        for addr in [
+            "192.168.1.20",
+            "10.0.0.5",
+            "172.16.4.2",
+            "127.0.0.1",
+            "169.254.10.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fd12:3456::1",
+            "fe80::1",
+            "::1",
+            "::ffff:192.168.43.2",
+            "::ffff:100.70.1.9",
+        ] {
+            assert!(is_private_sync_peer(&peer(addr)), "{addr} must be accepted");
+        }
+        assert!(is_private_sync_ip("192.168.1.20".parse().unwrap()));
+    }
+
+    #[test]
+    fn private_sync_peer_rejects_public_and_out_of_range_addresses() {
+        for addr in [
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "192.0.2.1",
+            "2001:db8::1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_private_sync_peer(&peer(addr)), "{addr} must be rejected");
+        }
+        assert!(!is_private_sync_ip("8.8.8.8".parse().unwrap()));
+    }
 }

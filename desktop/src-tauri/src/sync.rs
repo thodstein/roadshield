@@ -1,5 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use crate::tls::{self, TlsClientStream, TlsServerStream};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use pbkdf2::pbkdf2_hmac;
 use rand::rngs::OsRng;
@@ -147,6 +148,16 @@ impl PairingIdentity {
         Self {
             signing: SigningKey::generate(&mut OsRng),
         }
+    }
+
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self {
+            signing: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    pub fn seed(&self) -> [u8; 32] {
+        self.signing.to_bytes()
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -389,33 +400,82 @@ fn read_frame_limited(
     Ok(payload)
 }
 
-/// Local Wi-Fi sync client: TLS 1.3 channel, fresh server nonce echo, PIN-authenticated
-/// HMAC proof (server proves PIN knowledge before any records are sent), encrypted
-/// `.rshield` exchange and two-way merge by timestamp.
-pub fn perform_sync_client<S: Read + Write>(
-    stream: &mut S,
+#[derive(Clone, Debug)]
+pub struct SyncOutcome {
+    pub records: Vec<SyncRecord>,
+    pub peer_public_key: [u8; 32],
+    pub peer_tls_cert_sha256: [u8; 32],
+}
+
+struct SyncExchange {
+    records: Vec<SyncRecord>,
+    peer_public_key: [u8; 32],
+}
+
+/// Local Wi-Fi sync client over an authenticated TLS 1.3 session. Pinned Ed25519/TLS
+/// identities are enforced before any PIN proof or records are sent; the merged records and
+/// observed peer identity are returned without exposing the one-time PIN.
+pub fn perform_sync_client_trusted(
+    stream: &mut TlsClientStream,
     identity: &PairingIdentity,
     local_records: Vec<SyncRecord>,
     pin: &str,
-) -> Result<(Vec<SyncRecord>, String), String> {
-    perform_sync_client_with_iters(
+    pinned_peer_ed25519: Option<[u8; 32]>,
+    pinned_peer_tls_sha256: Option<[u8; 32]>,
+) -> Result<SyncOutcome, String> {
+    perform_sync_client_trusted_with_iters(
         stream,
         identity,
         local_records,
         pin,
         SYNC_PIN_ITERATIONS,
         SYNC_PAYLOAD_ITERATIONS,
+        pinned_peer_ed25519,
+        pinned_peer_tls_sha256,
     )
 }
 
-pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
+pub(crate) fn perform_sync_client_trusted_with_iters(
+    stream: &mut TlsClientStream,
+    identity: &PairingIdentity,
+    local_records: Vec<SyncRecord>,
+    pin: &str,
+    pin_iterations: u32,
+    payload_iterations: u32,
+    pinned_peer_ed25519: Option<[u8; 32]>,
+    pinned_peer_tls_sha256: Option<[u8; 32]>,
+) -> Result<SyncOutcome, String> {
+    let observed_peer_tls = tls::client_peer_cert_sha256(stream)?;
+    if let Some(expected) = pinned_peer_tls_sha256 {
+        if !constant_time_eq(&observed_peer_tls, &expected) {
+            return Err("pinned TLS certificate mismatch".into());
+        }
+    }
+    let exchange = perform_client_exchange(
+        stream,
+        identity,
+        local_records,
+        pin,
+        pin_iterations,
+        payload_iterations,
+        pinned_peer_ed25519,
+    )?;
+    Ok(SyncOutcome {
+        records: exchange.records,
+        peer_public_key: exchange.peer_public_key,
+        peer_tls_cert_sha256: observed_peer_tls,
+    })
+}
+
+fn perform_client_exchange<S: Read + Write>(
     stream: &mut S,
     identity: &PairingIdentity,
     local_records: Vec<SyncRecord>,
     pin: &str,
     pin_iterations: u32,
     payload_iterations: u32,
-) -> Result<(Vec<SyncRecord>, String), String> {
+    pinned_peer_ed25519: Option<[u8; 32]>,
+) -> Result<SyncExchange, String> {
     validate_pin(pin)?;
     let mut local_records = local_records;
     sanitize_remote_records(&mut local_records);
@@ -467,6 +527,11 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
     ) {
         return Err("pairing handshake verification failed".into());
     }
+    if let Some(expected) = pinned_peer_ed25519 {
+        if !constant_time_eq(&expected, &server.public_key) {
+            return Err("pairing peer is not trusted".into());
+        }
+    }
     let key = derive_pin_key(pin, &transcript_bytes, pin_iterations);
     let client_proof = proof(&key, b"client-proof", &transcript_bytes);
     write_frame(
@@ -498,36 +563,76 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
         serde_json::from_slice(&merged_bytes).map_err(|e| e.to_string())?;
     sanitize_remote_records(&mut remote_merged);
     let merged = merge_records(remote_merged, local_records);
-    Ok((merged, pin.to_string()))
+    Ok(SyncExchange {
+        records: merged,
+        peer_public_key: server.public_key,
+    })
 }
 
-/// Local Wi-Fi sync server: proves knowledge of the shared PIN, verifies the client proof
-/// before decrypting records, merges by timestamp and returns the merged set encrypted with
-/// the same derived session password.
-pub fn perform_sync_server<S: Read + Write>(
-    stream: &mut S,
+/// Local Wi-Fi sync server over an authenticated TLS 1.3 session. Verifies the peer identity
+/// pin and client proof before decrypting records, merges by timestamp and returns the merged
+/// set encrypted with the derived session password (the one-time PIN is never returned).
+pub fn perform_sync_server_trusted(
+    stream: &mut TlsServerStream,
     identity: &PairingIdentity,
     local_records: Vec<SyncRecord>,
     pin: &str,
-) -> Result<(Vec<SyncRecord>, String), String> {
-    perform_sync_server_with_iters(
+    pinned_peer_ed25519: Option<[u8; 32]>,
+    pinned_peer_tls_sha256: Option<[u8; 32]>,
+) -> Result<SyncOutcome, String> {
+    perform_sync_server_trusted_with_iters(
         stream,
         identity,
         local_records,
         pin,
         SYNC_PIN_ITERATIONS,
         SYNC_PAYLOAD_ITERATIONS,
+        pinned_peer_ed25519,
+        pinned_peer_tls_sha256,
     )
 }
 
-pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
+pub(crate) fn perform_sync_server_trusted_with_iters(
+    stream: &mut TlsServerStream,
+    identity: &PairingIdentity,
+    local_records: Vec<SyncRecord>,
+    pin: &str,
+    pin_iterations: u32,
+    payload_iterations: u32,
+    pinned_peer_ed25519: Option<[u8; 32]>,
+    pinned_peer_tls_sha256: Option<[u8; 32]>,
+) -> Result<SyncOutcome, String> {
+    let observed_peer_tls = tls::server_peer_cert_sha256(stream)?;
+    if let Some(expected) = pinned_peer_tls_sha256 {
+        if !constant_time_eq(&observed_peer_tls, &expected) {
+            return Err("pinned TLS certificate mismatch".into());
+        }
+    }
+    let exchange = perform_server_exchange(
+        stream,
+        identity,
+        local_records,
+        pin,
+        pin_iterations,
+        payload_iterations,
+        pinned_peer_ed25519,
+    )?;
+    Ok(SyncOutcome {
+        records: exchange.records,
+        peer_public_key: exchange.peer_public_key,
+        peer_tls_cert_sha256: observed_peer_tls,
+    })
+}
+
+fn perform_server_exchange<S: Read + Write>(
     stream: &mut S,
     identity: &PairingIdentity,
     local_records: Vec<SyncRecord>,
     pin: &str,
     pin_iterations: u32,
     payload_iterations: u32,
-) -> Result<(Vec<SyncRecord>, String), String> {
+    pinned_peer_ed25519: Option<[u8; 32]>,
+) -> Result<SyncExchange, String> {
     validate_pin(pin)?;
     let mut local_records = local_records;
     sanitize_remote_records(&mut local_records);
@@ -552,6 +657,11 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
         &client.signature,
     ) {
         return Err("pairing handshake verification failed".into());
+    }
+    if let Some(expected) = pinned_peer_ed25519 {
+        if !constant_time_eq(&expected, &client.public_key) {
+            return Err("pairing peer is not trusted".into());
+        }
     }
     let mut nonce_server = [0u8; 16];
     OsRng.fill_bytes(&mut nonce_server);
@@ -609,7 +719,10 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
     let response = encrypt_rshield(&merged_bytes, &password, payload_iterations)
         .map_err(|e| format!("encrypt failed: {e:?}"))?;
     write_frame(stream, &response)?;
-    Ok((merged, pin.to_string()))
+    Ok(SyncExchange {
+        records: merged,
+        peer_public_key: client.public_key,
+    })
 }
 
 #[cfg(test)]
@@ -684,22 +797,39 @@ mod tests {
     fn tls13_sync_exchange_merges_records_and_verifies_pairing_pin() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().unwrap().port();
-        let server_identity = PairingIdentity::generate();
+        let server_identity = PairingIdentity::from_seed([1u8; 32]);
+        let client_identity = PairingIdentity::from_seed([2u8; 32]);
+        let server_pub = server_identity.public_key();
+        let client_pub = client_identity.public_key();
+        let server_tls = crate::tls::TlsIdentity::generate().expect("server tls");
+        let client_tls = crate::tls::TlsIdentity::generate().expect("client tls");
+        let server_tls_sha = server_tls.cert_sha256();
+        let client_tls_sha = client_tls.cert_sha256();
         let server_local = vec![
             SyncRecord { key: "warp".into(), value: serde_json::json!("server-warp"), updated_at: 150 },
             SyncRecord { key: "domains".into(), value: serde_json::json!("server-domains"), updated_at: 100 },
         ];
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
-            let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
-            let mut tls = crate::tls::accept(stream, &tls_identity).expect("tls accept");
-            let result = perform_sync_server_with_iters(&mut tls, &server_identity, server_local, "123456", 2_000, 10_000);
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            let mut tls = crate::tls::accept_pinned(stream, &server_tls, Some(client_tls_sha))
+                .expect("tls accept");
+            let result = perform_sync_server_trusted_with_iters(
+                &mut tls,
+                &server_identity,
+                server_local,
+                "123456",
+                2_000,
+                10_000,
+                Some(client_pub),
+                Some(client_tls_sha),
+            );
             let version = tls.conn.protocol_version();
             tls.conn.send_close_notify();
             let _ = std::io::Write::flush(&mut tls);
             (result, version)
         });
-        let client_identity = PairingIdentity::generate();
         let client_local = vec![
             SyncRecord { key: "warp".into(), value: serde_json::json!("client-old"), updated_at: 100 },
             SyncRecord { key: "domains".into(), value: serde_json::json!("client-domains"), updated_at: 200 },
@@ -707,28 +837,44 @@ mod tests {
             SyncRecord { key: "future".into(), value: serde_json::json!("evil"), updated_at: i64::MAX / 2 },
         ];
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        let tls_identity = crate::tls::TlsIdentity::generate().expect("tls identity");
-        let mut tls = crate::tls::connect(stream, &tls_identity).expect("tls connect");
-        let (client_merged, client_pin) =
-            perform_sync_client_with_iters(&mut tls, &client_identity, client_local.clone(), "123456", 2_000, 10_000)
-                .expect("client sync");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).ok();
+        let mut tls = crate::tls::connect_pinned(stream, &client_tls, Some(server_tls_sha))
+            .expect("tls connect");
+        let client_outcome = perform_sync_client_trusted_with_iters(
+            &mut tls,
+            &client_identity,
+            client_local.clone(),
+            "123456",
+            2_000,
+            10_000,
+            Some(server_pub),
+            Some(server_tls_sha),
+        )
+        .expect("client sync");
         assert_eq!(tls.conn.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+        tls.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls);
         let (server_result, server_version) = server.join().expect("server thread");
-        let (server_merged, server_pin) = server_result.expect("server sync");
+        let server_outcome = server_result.expect("server sync");
         assert_eq!(server_version, Some(rustls::ProtocolVersion::TLSv1_3));
-        assert_eq!(client_pin, "123456");
-        assert_eq!(server_pin, "123456");
-        assert_eq!(client_merged.len(), 3);
-        assert_eq!(server_merged.len(), 3);
+        assert_eq!(client_outcome.peer_public_key, server_pub);
+        assert_eq!(client_outcome.peer_tls_cert_sha256, server_tls_sha);
+        assert_eq!(server_outcome.peer_public_key, client_pub);
+        assert_eq!(server_outcome.peer_tls_cert_sha256, client_tls_sha);
+        assert_eq!(client_outcome.records.len(), 3);
+        assert_eq!(server_outcome.records.len(), 3);
         let by_key: std::collections::HashMap<&str, &SyncRecord> =
-            client_merged.iter().map(|r| (r.key.as_str(), r)).collect();
+            client_outcome.records.iter().map(|r| (r.key.as_str(), r)).collect();
         assert_eq!(by_key["warp"].value, serde_json::json!("server-warp"));
         assert_eq!(by_key["domains"].value, serde_json::json!("client-domains"));
         assert_eq!(by_key["worker"].value, serde_json::json!("client-worker"));
         assert!(!by_key.contains_key("future"));
         let server_by_key: std::collections::HashMap<&str, &SyncRecord> =
-            server_merged.iter().map(|r| (r.key.as_str(), r)).collect();
+            server_outcome.records.iter().map(|r| (r.key.as_str(), r)).collect();
         assert_eq!(server_by_key["domains"].value, serde_json::json!("client-domains"));
+        assert!(!format!("{client_outcome:?}").contains("123456"));
+        assert!(!format!("{server_outcome:?}").contains("123456"));
     }
 
     #[test]
@@ -740,30 +886,32 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept");
             stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
             stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
-            perform_sync_server_with_iters(
+            perform_server_exchange(
                 &mut stream,
                 &server_identity,
                 vec![SyncRecord { key: "domains".into(), value: serde_json::json!("server-tie"), updated_at: 100 }],
                 "123456",
                 1_000,
                 10_000,
+                None,
             )
         });
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
         stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
-        let (merged, _) = perform_sync_client_with_iters(
+        let client_outcome = perform_client_exchange(
             &mut stream,
             &PairingIdentity::generate(),
             vec![SyncRecord { key: "domains".into(), value: serde_json::json!("client-tie"), updated_at: 100 }],
             "123456",
             1_000,
             10_000,
+            None,
         )
         .expect("client sync");
-        let server_merged = server.join().expect("server thread").expect("server sync").0;
-        assert_eq!(merged[0].value, serde_json::json!("server-tie"));
-        assert_eq!(server_merged[0].value, serde_json::json!("server-tie"));
+        let server_exchange = server.join().expect("server thread").expect("server sync");
+        assert_eq!(client_outcome.records[0].value, serde_json::json!("server-tie"));
+        assert_eq!(server_exchange.records[0].value, serde_json::json!("server-tie"));
     }
 
     #[test]
@@ -780,24 +928,340 @@ mod tests {
                 value: serde_json::json!("server-secret"),
                 updated_at: 1,
             }];
-            perform_sync_server_with_iters(&mut stream, &server_identity, server_local, "123456", 1_000, 10_000)
+            perform_server_exchange(
+                &mut stream,
+                &server_identity,
+                server_local,
+                "123456",
+                1_000,
+                10_000,
+                None,
+            )
         });
         let client_identity = PairingIdentity::generate();
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
         stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
-        let client_result = perform_sync_client_with_iters(
+        let client_result = perform_client_exchange(
             &mut stream,
             &client_identity,
             vec![SyncRecord { key: "domains".into(), value: serde_json::json!("client-only"), updated_at: 2 }],
             "654321",
             1_000,
             10_000,
+            None,
         );
         drop(stream);
         assert!(client_result.is_err(), "wrong PIN must fail client proof verification");
         let server_result = server.join().expect("server thread");
         assert!(server_result.is_err(), "server must reject wrong PIN");
+    }
+
+    #[test]
+    fn pinned_tls_certificate_mismatch_rejects_before_records() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server_identity = PairingIdentity::from_seed([11u8; 32]);
+        let client_identity = PairingIdentity::from_seed([12u8; 32]);
+        let server_pub = server_identity.public_key();
+        let client_pub = client_identity.public_key();
+        let server_tls = crate::tls::TlsIdentity::generate().expect("server tls");
+        let client_tls = crate::tls::TlsIdentity::generate().expect("client tls");
+        let client_tls_sha = client_tls.cert_sha256();
+        let mut wrong_server_tls_sha = server_tls.cert_sha256();
+        wrong_server_tls_sha[0] ^= 0xff;
+        let server = std::thread::spawn(move || -> Result<SyncOutcome, String> {
+            let (stream, _) = listener.accept().map_err(|e| format!("accept failed: {e}"))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            let mut tls =
+                crate::tls::accept_pinned(stream, &server_tls, Some(client_tls_sha))?;
+            perform_sync_server_trusted_with_iters(
+                &mut tls,
+                &server_identity,
+                vec![SyncRecord {
+                    key: "warp".into(),
+                    value: serde_json::json!("server-warp"),
+                    updated_at: 1,
+                }],
+                "123456",
+                1_000,
+                10_000,
+                Some(client_pub),
+                Some(client_tls_sha),
+            )
+        });
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let client_result = (|| -> Result<SyncOutcome, String> {
+            let mut tls =
+                crate::tls::connect_pinned(stream, &client_tls, Some(wrong_server_tls_sha))?;
+            perform_sync_client_trusted_with_iters(
+                &mut tls,
+                &client_identity,
+                vec![SyncRecord {
+                    key: "domains".into(),
+                    value: serde_json::json!("client-domains"),
+                    updated_at: 2,
+                }],
+                "123456",
+                1_000,
+                10_000,
+                Some(server_pub),
+                Some(wrong_server_tls_sha),
+            )
+        })();
+        let client_error =
+            client_result.expect_err("mismatched TLS certificate pin must reject");
+        assert!(
+            client_error.contains("pinned certificate mismatch"),
+            "unexpected error: {client_error}"
+        );
+        let server_result = server.join().expect("server thread");
+        assert!(
+            server_result.is_err(),
+            "server must not exchange records when the client rejects its certificate"
+        );
+    }
+
+    #[test]
+    fn client_rejects_untrusted_ed25519_peer_before_sending_records() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server_identity = PairingIdentity::from_seed([21u8; 32]);
+        let client_identity = PairingIdentity::from_seed([22u8; 32]);
+        let server_pub = server_identity.public_key();
+        let mut wrong_server_pub = server_pub;
+        wrong_server_pub[0] ^= 0xff;
+        let server_tls = crate::tls::TlsIdentity::generate().expect("server tls");
+        let client_tls = crate::tls::TlsIdentity::generate().expect("client tls");
+        let server_tls_sha = server_tls.cert_sha256();
+        let client_tls_sha = client_tls.cert_sha256();
+        let server = std::thread::spawn(move || -> Result<SyncOutcome, String> {
+            let (stream, _) = listener.accept().map_err(|e| format!("accept failed: {e}"))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            let mut tls =
+                crate::tls::accept_pinned(stream, &server_tls, Some(client_tls_sha))?;
+            perform_sync_server_trusted_with_iters(
+                &mut tls,
+                &server_identity,
+                Vec::new(),
+                "123456",
+                1_000,
+                10_000,
+                None,
+                Some(client_tls_sha),
+            )
+        });
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let mut tls = crate::tls::connect_pinned(stream, &client_tls, Some(server_tls_sha))
+            .expect("tls connect");
+        let client_error = perform_sync_client_trusted_with_iters(
+            &mut tls,
+            &client_identity,
+            vec![SyncRecord {
+                key: "domains".into(),
+                value: serde_json::json!("client-domains"),
+                updated_at: 2,
+            }],
+            "123456",
+            1_000,
+            10_000,
+            Some(wrong_server_pub),
+            Some(server_tls_sha),
+        )
+        .expect_err("untrusted Ed25519 peer must reject");
+        assert_eq!(client_error, "pairing peer is not trusted");
+        drop(tls);
+        let server_result = server.join().expect("server thread");
+        assert!(
+            server_result.is_err(),
+            "server must not receive records after client rejects the peer identity"
+        );
+    }
+
+    #[test]
+    fn server_rejects_untrusted_ed25519_peer() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server_identity = PairingIdentity::from_seed([31u8; 32]);
+        let client_identity = PairingIdentity::from_seed([32u8; 32]);
+        let server_pub = server_identity.public_key();
+        let mut wrong_client_pub = client_identity.public_key();
+        wrong_client_pub[0] ^= 0xff;
+        let server_tls = crate::tls::TlsIdentity::generate().expect("server tls");
+        let client_tls = crate::tls::TlsIdentity::generate().expect("client tls");
+        let server_tls_sha = server_tls.cert_sha256();
+        let client_tls_sha = client_tls.cert_sha256();
+        let server = std::thread::spawn(move || -> Result<SyncOutcome, String> {
+            let (stream, _) = listener.accept().map_err(|e| format!("accept failed: {e}"))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+            let mut tls =
+                crate::tls::accept_pinned(stream, &server_tls, Some(client_tls_sha))?;
+            perform_sync_server_trusted_with_iters(
+                &mut tls,
+                &server_identity,
+                Vec::new(),
+                "123456",
+                1_000,
+                10_000,
+                Some(wrong_client_pub),
+                Some(client_tls_sha),
+            )
+        });
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+        let mut tls = crate::tls::connect_pinned(stream, &client_tls, Some(server_tls_sha))
+            .expect("tls connect");
+        let client_result = perform_sync_client_trusted_with_iters(
+            &mut tls,
+            &client_identity,
+            vec![SyncRecord {
+                key: "domains".into(),
+                value: serde_json::json!("client-domains"),
+                updated_at: 2,
+            }],
+            "123456",
+            1_000,
+            10_000,
+            Some(server_pub),
+            Some(server_tls_sha),
+        );
+        assert!(client_result.is_err(), "client must fail without ServerHello");
+        let server_error = server
+            .join()
+            .expect("server thread")
+            .expect_err("server must reject untrusted client");
+        assert_eq!(server_error, "pairing peer is not trusted");
+    }
+
+    fn run_trusted_round(
+        server_seed: [u8; 32],
+        client_seed: [u8; 32],
+        server_tls_der: (Vec<u8>, Vec<u8>),
+        client_tls_der: (Vec<u8>, Vec<u8>),
+        server_tls_sha: [u8; 32],
+        client_tls_sha: [u8; 32],
+        server_records: Vec<SyncRecord>,
+        client_records: Vec<SyncRecord>,
+        pin: &str,
+    ) -> (SyncOutcome, SyncOutcome) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server_pub = PairingIdentity::from_seed(server_seed).public_key();
+        let client_pub = PairingIdentity::from_seed(client_seed).public_key();
+        let pin = pin.to_string();
+        let server_pin = pin.clone();
+        let server_thread = std::thread::spawn(move || -> Result<SyncOutcome, String> {
+            let (stream, _) = listener.accept().map_err(|e| format!("accept failed: {e}"))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            let identity = PairingIdentity::from_seed(server_seed);
+            let tls_identity = crate::tls::TlsIdentity::from_der(
+                server_tls_der.0,
+                server_tls_der.1,
+            )?;
+            let mut tls =
+                crate::tls::accept_pinned(stream, &tls_identity, Some(client_tls_sha))?;
+            let outcome = perform_sync_server_trusted_with_iters(
+                &mut tls,
+                &identity,
+                server_records,
+                &server_pin,
+                1_000,
+                10_000,
+                Some(client_pub),
+                Some(client_tls_sha),
+            )?;
+            tls.conn.send_close_notify();
+            let _ = std::io::Write::flush(&mut tls);
+            Ok(outcome)
+        });
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(10))).ok();
+        let identity = PairingIdentity::from_seed(client_seed);
+        let tls_identity =
+            crate::tls::TlsIdentity::from_der(client_tls_der.0, client_tls_der.1)
+                .expect("client tls identity");
+        let mut tls = crate::tls::connect_pinned(stream, &tls_identity, Some(server_tls_sha))
+            .expect("tls connect");
+        let outcome = perform_sync_client_trusted_with_iters(
+            &mut tls,
+            &identity,
+            client_records,
+            &pin,
+            1_000,
+            10_000,
+            Some(server_pub),
+            Some(server_tls_sha),
+        )
+        .expect("client sync");
+        tls.conn.send_close_notify();
+        let _ = std::io::Write::flush(&mut tls);
+        let server_outcome = server_thread
+            .join()
+            .expect("server thread")
+            .expect("server sync");
+        (outcome, server_outcome)
+    }
+
+    #[test]
+    fn trusted_sync_succeeds_repeatedly_with_persistent_identities() {
+        let server_seed = [41u8; 32];
+        let client_seed = [42u8; 32];
+        let server_tls = crate::tls::TlsIdentity::generate().expect("server tls");
+        let client_tls = crate::tls::TlsIdentity::generate().expect("client tls");
+        let server_tls_der = server_tls.to_der();
+        let client_tls_der = client_tls.to_der();
+        let server_tls_sha = server_tls.cert_sha256();
+        let client_tls_sha = client_tls.cert_sha256();
+        let pin = "246810";
+        let server_records = vec![SyncRecord {
+            key: "warp".into(),
+            value: serde_json::json!("server-value"),
+            updated_at: 10,
+        }];
+        let client_records = vec![SyncRecord {
+            key: "domains".into(),
+            value: serde_json::json!("client-domains"),
+            updated_at: 20,
+        }];
+        let expected_server_pub = PairingIdentity::from_seed(server_seed).public_key();
+        let expected_client_pub = PairingIdentity::from_seed(client_seed).public_key();
+        for round in 0..2 {
+            let (client_outcome, server_outcome) = run_trusted_round(
+                server_seed,
+                client_seed,
+                server_tls_der.clone(),
+                client_tls_der.clone(),
+                server_tls_sha,
+                client_tls_sha,
+                server_records.clone(),
+                client_records.clone(),
+                pin,
+            );
+            assert_eq!(client_outcome.peer_public_key, expected_server_pub);
+            assert_eq!(client_outcome.peer_tls_cert_sha256, server_tls_sha);
+            assert_eq!(server_outcome.peer_public_key, expected_client_pub);
+            assert_eq!(server_outcome.peer_tls_cert_sha256, client_tls_sha);
+            assert_eq!(client_outcome.records.len(), 2);
+            assert_eq!(server_outcome.records.len(), 2);
+            assert!(
+                !format!("{client_outcome:?}").contains(pin),
+                "round {round}: SyncOutcome must not expose the PIN"
+            );
+            assert!(
+                !format!("{server_outcome:?}").contains(pin),
+                "round {round}: server SyncOutcome must not expose the PIN"
+            );
+        }
     }
 
     #[test]
@@ -810,6 +1274,12 @@ mod tests {
         assert!(verify_signature(&local.public_key(), message, &signature));
         assert!(!verify_signature(&local.public_key(), b"other", &signature));
         assert!(!remote.verify(message, &signature));
+        let seed = [0x42u8; 32];
+        let deterministic = PairingIdentity::from_seed(seed);
+        assert_eq!(deterministic.seed(), seed);
+        let restored = PairingIdentity::from_seed(deterministic.seed());
+        assert_eq!(restored.public_key(), deterministic.public_key());
+        assert!(restored.verify(b"seed-roundtrip", &deterministic.sign(b"seed-roundtrip")));
         let pin = generate_pin();
         assert_eq!(pin.len(), 6);
         assert!(pin.chars().all(|c| c.is_ascii_digit()));

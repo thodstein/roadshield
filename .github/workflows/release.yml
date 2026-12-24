@@ -26,12 +26,13 @@ jobs:
     name: Repository checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-      - name: Gates and vpn-toolkit self-test
+      - name: Gates, action pinning and vpn-toolkit self-test
         run: |
+          node scripts/check-actions-pinned.mjs
           node scripts/vpn-gates.mjs
           node scripts/test-vpn-toolkit.mjs
       - name: Cloudflare Worker typecheck
@@ -39,6 +40,7 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run typecheck
+          npm test
 
   android:
     name: Android APK (debug + release)
@@ -63,12 +65,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: roadshield-apk-*
           path: release-assets
           merge-multiple: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: roadshield-desktop-installer
           path: release-assets

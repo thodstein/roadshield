@@ -56,14 +56,16 @@ class SyncProtocolTest {
 
     @Test
     fun `tls13 mutual sync merges records both ways`() {
-        val listener = SelfSignedTls.newServerSocket(0)
+        val clientDevice = SyncDeviceState.ephemeral()
+        val serverDevice = SyncDeviceState.ephemeral()
+        val listener = SelfSignedTls.newServerSocket(0, null, serverDevice)
         val port = listener.localPort
         val serverLocal =
             listOf(
                 SyncRecord("warp", JsonPrimitive("server-warp"), 150),
                 SyncRecord("domains", JsonPrimitive("server-domains"), 100),
             )
-        var serverResult: SyncSessionResult? = null
+        var serverResult: SyncSessionOutcome? = null
         var serverError: Throwable? = null
         val serverThread =
             thread(name = "sync-test-server") {
@@ -72,7 +74,7 @@ class SyncProtocolTest {
                     val socket = listener.accept() as SSLSocket
                     socket.use {
                         it.soTimeout = 10_000
-                        serverResult = SyncProtocol.runServerSession(it, serverLocal, "123456")
+                        serverResult = SyncProtocol.runServerSession(it, serverLocal, "123456", serverDevice)
                     }
                 } catch (error: Throwable) {
                     serverError = error
@@ -87,11 +89,11 @@ class SyncProtocolTest {
                 SyncRecord("worker", JsonPrimitive("client-worker"), 120),
                 SyncRecord("future", JsonPrimitive("evil"), Long.MAX_VALUE / 2),
             )
-        val clientSocket = SelfSignedTls.connect("127.0.0.1", port, 10_000)
+        val clientSocket = SelfSignedTls.connect("127.0.0.1", port, 10_000, clientDevice)
         val clientResult =
             clientSocket.use {
                 it.soTimeout = 10_000
-                val result = SyncProtocol.runClientSession(it, clientLocal, "123456")
+                val result = SyncProtocol.runClientSession(it, clientLocal, "123456", clientDevice)
                 assertEquals("TLSv1.3", it.session.protocol)
                 result
             }
@@ -106,14 +108,19 @@ class SyncProtocolTest {
         assertEquals(JsonPrimitive("client-domains"), clientByKey.getValue("domains").value)
         assertEquals(JsonPrimitive("client-worker"), clientByKey.getValue("worker").value)
         assertEquals(JsonPrimitive("client-domains"), serverByKey.getValue("domains").value)
-        assertEquals("123456", clientResult.pin)
+        assertEquals(32, clientResult.peerPublicKey.size)
+        assertEquals(32, clientResult.peerTlsCertSha256.size)
+        assertEquals(32, serverMerged.peerPublicKey.size)
+        assertEquals(32, serverMerged.peerTlsCertSha256.size)
     }
 
     @Test
     fun `client prefers server value on timestamp tie so both sides converge`() {
-        val listener = SelfSignedTls.newServerSocket(0)
+        val clientDevice = SyncDeviceState.ephemeral()
+        val serverDevice = SyncDeviceState.ephemeral()
+        val listener = SelfSignedTls.newServerSocket(0, null, serverDevice)
         val port = listener.localPort
-        var serverResult: SyncSessionResult? = null
+        var serverResult: SyncSessionOutcome? = null
         val serverThread =
             thread {
                 listener.soTimeout = 10_000
@@ -125,11 +132,12 @@ class SyncProtocolTest {
                             it,
                             listOf(SyncRecord("domains", JsonPrimitive("server-tie"), 100)),
                             "123456",
+                            serverDevice,
                         )
                 }
                 runCatching { listener.close() }
             }
-        val socket = SelfSignedTls.connect("127.0.0.1", port, 10_000)
+        val socket = SelfSignedTls.connect("127.0.0.1", port, 10_000, clientDevice)
         val clientResult =
             socket.use {
                 it.soTimeout = 10_000
@@ -137,6 +145,7 @@ class SyncProtocolTest {
                     it,
                     listOf(SyncRecord("domains", JsonPrimitive("client-tie"), 100)),
                     "123456",
+                    clientDevice,
                 )
             }
         serverThread.join(10_000)
@@ -146,9 +155,12 @@ class SyncProtocolTest {
 
     @Test
     fun `wrong pin is rejected before records are exchanged`() {
-        val listener = SelfSignedTls.newServerSocket(0)
+        val clientDevice = SyncDeviceState.ephemeral()
+        val serverDevice = SyncDeviceState.ephemeral()
+        val listener = SelfSignedTls.newServerSocket(0, null, serverDevice)
         val port = listener.localPort
         var serverError: Throwable? = null
+        var serverResult: SyncSessionOutcome? = null
         val serverThread =
             thread(name = "sync-test-wrong-pin") {
                 try {
@@ -156,11 +168,13 @@ class SyncProtocolTest {
                     val socket = listener.accept() as SSLSocket
                     socket.use {
                         it.soTimeout = 2_000
-                        SyncProtocol.runServerSession(
-                            it,
-                            listOf(SyncRecord("warp", JsonPrimitive("server-secret"), 1)),
-                            "123456",
-                        )
+                        serverResult =
+                            SyncProtocol.runServerSession(
+                                it,
+                                listOf(SyncRecord("warp", JsonPrimitive("server-secret"), 1)),
+                                "123456",
+                                serverDevice,
+                            )
                     }
                 } catch (error: Throwable) {
                     serverError = error
@@ -168,16 +182,19 @@ class SyncProtocolTest {
                     runCatching { listener.close() }
                 }
             }
-        val socket = SelfSignedTls.connect("127.0.0.1", port, 10_000)
+        val socket = SelfSignedTls.connect("127.0.0.1", port, 10_000, clientDevice)
         var clientError: Throwable? = null
+        var clientResult: SyncSessionOutcome? = null
         socket.use {
             it.soTimeout = 3_000
             try {
-                SyncProtocol.runClientSession(
-                    it,
-                    listOf(SyncRecord("domains", JsonPrimitive("client-only"), 2)),
-                    "654321",
-                )
+                clientResult =
+                    SyncProtocol.runClientSession(
+                        it,
+                        listOf(SyncRecord("domains", JsonPrimitive("client-only"), 2)),
+                        "654321",
+                        clientDevice,
+                    )
             } catch (error: Throwable) {
                 clientError = error
             }
@@ -185,6 +202,8 @@ class SyncProtocolTest {
         serverThread.join(10_000)
         assertNotNull(clientError)
         assertNotNull(serverError)
+        assertEquals(null, clientResult)
+        assertEquals(null, serverResult)
     }
 
     @Test

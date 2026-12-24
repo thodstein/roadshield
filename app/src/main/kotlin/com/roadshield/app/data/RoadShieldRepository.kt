@@ -39,9 +39,9 @@ import com.roadshield.core.storage.SecretKeys
 import com.roadshield.core.storage.SecretStore
 import com.roadshield.core.storage.SecureRandomGenerator
 import com.roadshield.core.storage.SettingsStore
+import com.roadshield.core.storage.SyncIdentityStore
 import com.roadshield.core.storage.SyncProtocol
 import com.roadshield.core.storage.SyncRecord
-import com.roadshield.core.storage.SyncSessionResult
 import com.roadshield.core.warp.AmneziaPresetGenerator
 import com.roadshield.core.warp.CloudflareWarpRegistrar
 import com.roadshield.core.warp.EndpointScanner
@@ -65,6 +65,9 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
@@ -90,6 +93,7 @@ class RoadShieldRepository(
     private val networkProfiles = NetworkAwareProfiles()
     private val logBuffer = RingLogBuffer()
     private val syncNsd = SyncNsdManager(context)
+    private val syncIdentityStore = SyncIdentityStore(secretStore)
 
     private val _profile = MutableStateFlow(buildDefaultProfile())
     val profile: StateFlow<RoadShieldProfile> = _profile
@@ -906,19 +910,31 @@ class RoadShieldRepository(
         }
         if (_busy.value) return
         _busy.value = true
-        _message.value = "Ожидание второго устройства (60 с)…"
+        _message.value = "Подготовка сервера синхронизации…"
         scope.launch {
             val registered =
                 java.util.concurrent.atomic
                     .AtomicBoolean(false)
             try {
+                val bindAddress = LocalSyncAddress.selectCurrent()
+                if (bindAddress == null) {
+                    _message.value =
+                        "Не найден локальный Wi-Fi адрес. Подключите Wi-Fi или включите точку доступа и повторите."
+                    log("sync: no local Wi-Fi address available for server")
+                    return@launch
+                }
+                val device = syncIdentityStore.ensureIdentity()
                 val local = buildLocalSyncRecords()
-                val result =
+                _message.value = "Ожидание второго устройства (60 с): ${bindAddress.hostAddress}:${SyncProtocol.PORT}"
+                log("sync server listening on ${bindAddress.hostAddress}:${SyncProtocol.PORT}")
+                val outcome =
                     withContext(Dispatchers.IO) {
                         SyncProtocol.server(
                             SyncProtocol.PORT,
                             local,
                             pin,
+                            device = device,
+                            bindAddress = bindAddress,
                             timeoutMs = 60_000,
                             onBound = {
                                 if (syncNsd.register("RoadShield-Android", SyncProtocol.PORT)) {
@@ -927,11 +943,12 @@ class RoadShieldRepository(
                             },
                         )
                     }
-                val count = applySyncResult(result)
+                val count = applySyncResult(outcome.records)
+                syncIdentityStore.rememberPeer(outcome.peerPublicKey, outcome.peerTlsCertSha256)
                 _message.value = "Синхронизация завершена: записей $count"
                 log("sync: completed $count records (server)")
             } catch (error: Exception) {
-                _message.value = "Синхронизация не удалась: ${error.message ?: "ошибка"}"
+                _message.value = "Синхронизация не удалась: ${syncErrorText(error)}"
             } finally {
                 if (registered.get()) syncNsd.unregister()
                 _busy.value = false
@@ -962,19 +979,78 @@ class RoadShieldRepository(
         _message.value = "Синхронизация с $targetHost:$port…"
         scope.launch {
             try {
+                val device = syncIdentityStore.ensureIdentity()
                 val local = buildLocalSyncRecords()
-                val result =
+                val outcome =
                     withContext(Dispatchers.IO) {
-                        SyncProtocol.client(targetHost, port, local, pin, timeoutMs = 20_000)
+                        SyncProtocol.client(
+                            targetHost,
+                            port,
+                            local,
+                            pin,
+                            device = device,
+                            timeoutMs = 20_000,
+                        )
                     }
-                val count = applySyncResult(result)
+                val count = applySyncResult(outcome.records)
+                syncIdentityStore.rememberPeer(outcome.peerPublicKey, outcome.peerTlsCertSha256)
                 _message.value = "Синхронизация завершена: записей $count"
                 log("sync: completed $count records (client)")
             } catch (error: Exception) {
-                _message.value = "Синхронизация не удалась: ${error.message ?: "ошибка"}"
+                _message.value = "Синхронизация не удалась: ${syncErrorText(error)}"
             } finally {
                 _busy.value = false
             }
+        }
+    }
+
+    fun forgetSyncPeer() {
+        if (_busy.value) return
+        _busy.value = true
+        scope.launch {
+            try {
+                syncIdentityStore.forgetPeer()
+                _message.value = "Доверенное устройство забыто; потребуется новое сопряжение"
+                log("sync: trusted peer forgotten, local identity rotated")
+            } catch (error: Exception) {
+                _message.value = "Не удалось забыть доверенное устройство: ${syncErrorText(error)}"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private fun syncErrorText(error: Exception): String {
+        val chain = mutableListOf<Throwable>()
+        var current: Throwable? = error
+        while (current != null && chain.size < 8) {
+            chain += current
+            current = current.cause
+        }
+        val messages = chain.mapNotNull { it.message }.joinToString(" ").lowercase()
+        return when {
+            messages.contains("pinned peer certificate mismatch") ||
+                messages.contains("pairing peer is not trusted") ->
+                "доверенное устройство не совпадает по сертификату/ключу — нажмите «Забыть доверенное устройство» и сопрягите заново"
+            messages.contains("corrupted") || messages.contains("sync identity") ->
+                "идентичность синхронизации повреждена или недоступна"
+            messages.contains("pairing pin") ->
+                "PIN отклонён — проверьте PIN на обоих устройствах"
+            messages.contains("sync timeout") || chain.any { it is SocketTimeoutException } ->
+                "таймаут: второе устройство не ответило"
+            messages.contains("private/local network") ->
+                "второе устройство должно находиться в локальной сети"
+            chain.any { it is UnknownHostException } ->
+                "не найден адрес второго устройства"
+            chain.any { it is ConnectException } ->
+                "не удалось подключиться ко второму устройству"
+            messages.contains("address already in use") ->
+                "порт ${SyncProtocol.PORT} уже занят"
+            messages.contains("cannot assign requested address") ->
+                "выбранный локальный адрес больше недоступен"
+            messages.contains("handshake verification failed") ->
+                "не удалось проверить подпись второго устройства"
+            else -> error.message ?: error.javaClass.simpleName
         }
     }
 
@@ -994,9 +1070,9 @@ class RoadShieldRepository(
         }
     }
 
-    private suspend fun applySyncResult(result: SyncSessionResult): Int {
+    private suspend fun applySyncResult(records: List<SyncRecord>): Int {
         val previousMeta = loadSyncMeta()
-        val remote = result.records.associate { it.key to it.value }
+        val remote = records.associate { it.key to it.value }
         val applied: AppliedSync = ProfileSyncCodec.applyRecords(_profile.value, remote)
         if (applied.appliedKeys.isNotEmpty()) {
             _profile.value = applied.profile
@@ -1009,7 +1085,7 @@ class RoadShieldRepository(
         }
         val finalNetworkJson = networkProfiles.exportJson().takeIf { networkProfiles.activeRecords().isNotEmpty() }
         val finalValues = ProfileSyncCodec.encodeRecords(_profile.value, finalNetworkJson)
-        val mergedByKey = result.records.associateBy { it.key }
+        val mergedByKey = records.associateBy { it.key }
         val now = System.currentTimeMillis() / 1000
         val meta =
             finalValues.mapValues { (key, value) ->
@@ -1023,7 +1099,7 @@ class RoadShieldRepository(
                 SyncMetaEntry(hash, updatedAt)
             }
         saveSyncMeta(meta)
-        return result.records.size
+        return records.size
     }
 
     private suspend fun loadSyncMeta(): Map<String, SyncMetaEntry> {

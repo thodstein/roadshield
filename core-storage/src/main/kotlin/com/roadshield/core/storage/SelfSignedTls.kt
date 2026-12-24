@@ -3,18 +3,22 @@ package com.roadshield.core.storage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
+import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -26,53 +30,72 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * Ephemeral self-signed ECDSA P-256 certificates for the local Wi-Fi sync channel.
- * The certificate chain is intentionally not pinned: channel authentication is performed
- * by the PIN-derived HMAC proofs inside TLS 1.3 (see [SyncProtocol]).
+ * Self-signed ECDSA P-256 certificates for the local Wi-Fi sync channel.
+ * Device certificate and key come from [SyncDeviceState], so they stay stable across
+ * sessions when persisted by [SyncIdentityStore]. Channel authentication is performed
+ * by the PIN-derived HMAC proofs inside TLS 1.3 (see [SyncProtocol]); when a trusted
+ * peer is pinned, the peer leaf certificate SHA-256 is additionally verified during
+ * the TLS handshake (TOFU when the pin is absent).
  */
 internal object SelfSignedTls {
     private const val KEY_ALIAS = "roadshield-sync"
-    private val KEY_PASSWORD = charArrayOf('r', 's', 's', 'y', 'n', 'c')
 
-    private val trustAll =
-        object : X509TrustManager {
-            override fun checkClientTrusted(
-                chain: Array<out X509Certificate>?,
-                authType: String?,
-            ) = Unit
-
-            override fun checkServerTrusted(
-                chain: Array<out X509Certificate>?,
-                authType: String?,
-            ) = Unit
-
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-
-    private fun sslContext(): SSLContext {
+    fun generateDeviceState(): SyncDeviceState {
+        val seed = ByteArray(SyncDeviceStateCodec.ED25519_SEED_BYTES)
+        SecureRandom().nextBytes(seed)
         val (privateKey, certificate) = generateSelfSigned()
+        val state =
+            SyncDeviceState(
+                version = SyncDeviceState.CURRENT_VERSION,
+                ed25519SeedB64 = Base64.getEncoder().encodeToString(seed),
+                tlsCertDerB64 = Base64.getEncoder().encodeToString(certificate.encoded),
+                tlsKeyPkcs8B64 = Base64.getEncoder().encodeToString(privateKey.encoded),
+                trustedPeer = null,
+            )
+        seed.fill(0)
+        return state
+    }
+
+    private fun sslContext(
+        device: SyncDeviceState,
+        pinnedPeerCertSha256: ByteArray?,
+    ): SSLContext {
+        val certificate = SyncDeviceStateCodec.tlsCertificate(device)
+        val privateKey = SyncDeviceStateCodec.tlsPrivateKey(device)
         val keyStore = KeyStore.getInstance("PKCS12")
         keyStore.load(null, null)
-        val password = KEY_PASSWORD.copyOf()
+        val password = randomPassword()
         try {
             keyStore.setKeyEntry(KEY_ALIAS, privateKey, password, arrayOf(certificate))
+            val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            keyManagerFactory.init(keyStore, password)
+            val context = SSLContext.getInstance("TLS")
+            context.init(
+                keyManagerFactory.keyManagers,
+                arrayOf<TrustManager>(PinnedTrustManager(pinnedPeerCertSha256)),
+                SecureRandom(),
+            )
+            return context
         } finally {
             password.fill('\u0000')
         }
-        val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-        val keyPassword = KEY_PASSWORD.copyOf()
-        try {
-            keyManagerFactory.init(keyStore, keyPassword)
-        } finally {
-            keyPassword.fill('\u0000')
-        }
-        val context = SSLContext.getInstance("TLS")
-        context.init(keyManagerFactory.keyManagers, arrayOf<TrustManager>(trustAll), SecureRandom())
-        return context
     }
 
-    fun newServerSocket(port: Int): SSLServerSocket {
-        val socket = sslContext().serverSocketFactory.createServerSocket(port) as SSLServerSocket
+    fun newServerSocket(
+        port: Int,
+        bindAddress: InetAddress? = null,
+        device: SyncDeviceState = SyncDeviceState.ephemeral(),
+        pinnedClientCertSha256: ByteArray? = null,
+    ): SSLServerSocket {
+        val factory = sslContext(device, pinnedClientCertSha256).serverSocketFactory
+        val socket =
+            (
+                if (bindAddress != null) {
+                    factory.createServerSocket(port, 50, bindAddress)
+                } else {
+                    factory.createServerSocket(port)
+                }
+            ) as SSLServerSocket
         socket.enabledProtocols = arrayOf("TLSv1.3")
         socket.needClientAuth = true
         return socket
@@ -82,14 +105,75 @@ internal object SelfSignedTls {
         host: String,
         port: Int,
         timeoutMs: Int,
+        device: SyncDeviceState = SyncDeviceState.ephemeral(),
+        pinnedServerCertSha256: ByteArray? = null,
     ): SSLSocket {
+        val factory = sslContext(device, pinnedServerCertSha256).socketFactory
         val raw = Socket()
         raw.tcpNoDelay = true
-        raw.connect(InetSocketAddress(host, port), timeoutMs)
-        val socket = sslContext().socketFactory.createSocket(raw, host, port, true) as SSLSocket
+        try {
+            raw.connect(InetSocketAddress(host, port), timeoutMs)
+        } catch (error: Throwable) {
+            runCatching { raw.close() }
+            throw error
+        }
+        val socket = factory.createSocket(raw, host, port, true) as SSLSocket
         socket.enabledProtocols = arrayOf("TLSv1.3")
         socket.soTimeout = timeoutMs
         return socket
+    }
+
+    fun peerCertSha256(socket: SSLSocket): ByteArray {
+        val chain = socket.session.peerCertificates
+        if (chain.isEmpty()) throw SyncProtocolException("peer certificate is not available")
+        return MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
+    }
+
+    private fun randomPassword(): CharArray {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        val password = Base64.getEncoder().encodeToString(bytes).toCharArray()
+        bytes.fill(0)
+        return password
+    }
+
+    private fun constantTimeEquals(
+        left: ByteArray,
+        right: ByteArray,
+    ): Boolean {
+        if (left.size != right.size) return false
+        var difference = 0
+        for (index in left.indices) {
+            difference = difference or (left[index].toInt() xor right[index].toInt())
+        }
+        return difference == 0
+    }
+
+    private class PinnedTrustManager(
+        pinnedPeerCertSha256: ByteArray?,
+    ) : X509TrustManager {
+        private val pinned: ByteArray? = pinnedPeerCertSha256?.copyOf()
+
+        override fun checkClientTrusted(
+            chain: Array<out X509Certificate>?,
+            authType: String?,
+        ) = verify(chain)
+
+        override fun checkServerTrusted(
+            chain: Array<out X509Certificate>?,
+            authType: String?,
+        ) = verify(chain)
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+
+        private fun verify(chain: Array<out X509Certificate>?) {
+            val expected = pinned ?: return
+            val leaf = chain?.firstOrNull() ?: throw CertificateException("peer certificate is missing")
+            val actual = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
+            if (!constantTimeEquals(actual, expected)) {
+                throw CertificateException("pinned peer certificate mismatch")
+            }
+        }
     }
 
     private fun generateSelfSigned(): Pair<PrivateKey, X509Certificate> {

@@ -1,0 +1,86 @@
+name: Cloudflare Worker Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_url:
+        description: "Deployed Worker URL for smoke verification (https://roadshield-relay.<subdomain>.workers.dev)"
+        required: true
+        type: string
+      proxy_ip:
+        description: "Optional ProxyIP host:port for Worker env PROXY_IP (may be empty)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-worker-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy roadshield-relay + UUID secret
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Validate inputs and secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER_UUID: ${{ secrets.ROADSHIELD_WORKER_UUID }}
+          WORKER_URL: ${{ inputs.worker_url }}
+          PROXY_IP: ${{ inputs.proxy_ip }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing+=(CLOUDFLARE_API_TOKEN)
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing+=(CLOUDFLARE_ACCOUNT_ID)
+          [ -n "$WORKER_UUID" ] || missing+=(ROADSHIELD_WORKER_UUID)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing GitHub Secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+          if [[ ! "$WORKER_UUID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "ROADSHIELD_WORKER_UUID must be a valid UUID" >&2
+            exit 1
+          fi
+          if [[ ! "$WORKER_URL" =~ ^https://[A-Za-z0-9.-]+(/.*)?$ ]]; then
+            echo "worker_url must be a valid https:// URL" >&2
+            exit 1
+          fi
+          if [ -n "$PROXY_IP" ] && [[ ! "$PROXY_IP" =~ ^[A-Za-z0-9._:\[\]-]+$ ]]; then
+            echo "proxy_ip contains unsupported characters" >&2
+            exit 1
+          fi
+      - name: Install dependencies, typecheck and tests
+        working-directory: worker
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - name: Deploy Worker and set UUID secret
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ROADSHIELD_WORKER_UUID: ${{ secrets.ROADSHIELD_WORKER_UUID }}
+          PROXY_IP: ${{ inputs.proxy_ip }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PROXY_IP" ]; then
+            npx wrangler deploy --var "PROXY_IP:${PROXY_IP}"
+          else
+            npx wrangler deploy
+          fi
+          printf '%s' "$ROADSHIELD_WORKER_UUID" | npx wrangler secret put UUID --name roadshield-relay
+          echo "Worker roadshield-relay deployed and UUID secret configured"
+      - name: Verify deployed Worker
+        env:
+          WORKER_URL: ${{ inputs.worker_url }}
+        run: node scripts/verify-worker.mjs "$WORKER_URL"

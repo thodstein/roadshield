@@ -111,6 +111,7 @@ export default function App() {
   const [backupBlob, setBackupBlob] = useState("");
   const [peerHost, setPeerHost] = useState("192.168.43.1");
   const [syncPin, setSyncPin] = useState("");
+  const [showPin, setShowPin] = useState(false);
   const [helloLock, setHelloLock] = useState(false);
   const [syncResult, setSyncResult] = useState("");
   const [peers, setPeers] = useState<{ fullname: string; addresses: string[]; port: number; version: string | null }[]>([]);
@@ -231,9 +232,18 @@ export default function App() {
         setMessage("Введите или сгенерируйте 6-значный PIN");
         return;
       }
-      const result = await invoke<unknown>("sync_as_server", { timeoutSecs: 60, pin: syncPin });
-      setSyncResult(JSON.stringify(result, null, 2));
-      setMessage("Синхронизация с телефоном завершена");
+      try {
+        const result = await invoke<unknown>("sync_as_server", { timeoutSecs: 60, pin: syncPin });
+        setSyncResult(JSON.stringify(result, null, 2));
+        setMessage("Синхронизация с телефоном завершена");
+      } finally {
+        // One-time PIN: never reuse it after a server session, even on error/timeout.
+        try {
+          setSyncPin(await invoke<string>("generate_sync_pin"));
+        } catch {
+          setSyncPin("");
+        }
+      }
     });
 
   const syncAsClient = () =>
@@ -242,10 +252,29 @@ export default function App() {
         setMessage("Введите 6-значный PIN, показанный на втором устройстве");
         return;
       }
-      const result = await invoke<unknown>("sync_as_client", { host: peerHost, pin: syncPin });
-      setSyncResult(JSON.stringify(result, null, 2));
-      setMessage("Синхронизация с ПК завершена");
+      try {
+        const result = await invoke<unknown>("sync_as_client", { host: peerHost, pin: syncPin });
+        setSyncResult(JSON.stringify(result, null, 2));
+        setMessage("Синхронизация с ПК завершена");
+      } finally {
+        setSyncPin("");
+      }
     });
+
+  const forgetSyncPeer = () => {
+    const confirmed = window.confirm(
+      "Забыть доверенное устройство? После этого нужно также сбросить доверие на телефоне или пересопрячь заново.",
+    );
+    if (!confirmed) {
+      return;
+    }
+    void run("Забыть устройство", async () => {
+      setMessage(await invoke<string>("forget_sync_peer"));
+      setSyncResult("");
+      setSyncPin("");
+      setShowPin(false);
+    });
+  };
 
   const discoverPeers = () =>
     run("Поиск устройств (mDNS)", async () => {
@@ -520,15 +549,32 @@ export default function App() {
               placeholder="IP второго устройства"
               className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
             />
-            <div className="mb-2 flex gap-2">
+            <div className="mb-2 flex flex-wrap gap-2">
               <input
+                type={showPin ? "text" : "password"}
                 value={syncPin}
                 onChange={(e) => setSyncPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
                 placeholder="PIN из 6 цифр"
                 inputMode="numeric"
-                className="flex-1 rounded bg-slate-800 px-2 py-1 font-mono text-xs"
+                autoComplete="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 rounded bg-slate-800 px-2 py-1 font-mono text-xs"
               />
-              <button type="button" onClick={() => void generateSyncPin()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
+              <button
+                type="button"
+                onClick={() => setShowPin((value) => !value)}
+                disabled={busy}
+                aria-label={showPin ? "Скрыть PIN" : "Показать PIN"}
+                className="rounded border border-slate-600 px-2 py-1 text-[10px]"
+              >
+                {showPin ? "Скрыть PIN" : "Показать PIN"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void generateSyncPin()}
+                disabled={busy}
+                className="rounded border border-slate-600 px-2 py-1 text-[10px]"
+              >
                 Сгенерировать PIN
               </button>
             </div>
@@ -560,10 +606,28 @@ export default function App() {
             {syncResult && (
               <textarea readOnly value={syncResult} rows={5} className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
             )}
+            <div className="my-2 rounded border border-amber-700/50 bg-amber-950/20 p-2">
+              <button
+                type="button"
+                onClick={() => forgetSyncPeer()}
+                disabled={busy}
+                className="mb-1 rounded border border-slate-600 px-2 py-1 text-[10px] disabled:opacity-60"
+              >
+                Забыть доверенное устройство
+              </button>
+              <p className="text-[10px] text-slate-500">
+                Удаляет закреплённый сертификат и Ed25519-ключ пира и пересоздаёт локальные ключи
+                синхронизации. После забытия сбросьте доверие и на телефоне или пересопрягите заново.
+              </p>
+            </div>
             <p className="text-[10px] text-slate-500">
-              Служба mDNS <code>_roadshield-sync._tcp.local.</code>, разовый 6-значный PIN (PBKDF2 600k, HMAC-подтверждение
-              обеих сторон), TLS 1.3 и шифрованный .rshield (AES-256-GCM) по TCP :45873. Синхронизируются сохранённый
-              DPAPI-профиль (WARP, Worker, домены, Smart DNS, маршрутизация) и записи Android; перед обменом сохраните профиль.
+              Служба mDNS <code>_roadshield-sync._tcp.local.</code> рекламируется только во время ожидания телефона;
+              TLS 1.3 mTLS: после первого сопряжения SHA-256 сертификата и Ed25519-ключ пира закрепляются
+              (TOFU-пиннинг) в DPAPI-состоянии, при несовпадении синхронизация отклоняется до передачи записей.
+              Разовый 6-значный PIN (PBKDF2 600k, HMAC-подтверждение обеих сторон) генерируется новый после каждой
+              попытки и не возвращается в результате; шифрованный .rshield (AES-256-GCM) по TCP :45873.
+              Синхронизируются сохранённый DPAPI-профиль (WARP, Worker, домены, Smart DNS, маршрутизация) и записи
+              Android; перед обменом сохраните профиль.
             </p>
           </section>
         </div>

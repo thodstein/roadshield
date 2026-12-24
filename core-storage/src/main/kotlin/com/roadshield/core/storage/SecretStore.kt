@@ -33,6 +33,7 @@ object SecretKeys {
     const val HOTSPOT_PASSWORD = "hotspot_password"
     const val CLASH_API_SECRET = "clash_api_secret"
     const val MANUAL_NODE_URI = "manual_node_uri"
+    const val SYNC_IDENTITY_STATE = "sync_identity_state"
 }
 
 /**

@@ -30,3 +30,7 @@ hs_err_pid*.log
 *.hprof
 *.log
 !worker/README.md
+
+# Kotlin/Wrangler local state
+.kotlin/
+.wrangler/

@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.OutlinedButton
@@ -21,6 +23,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,11 +33,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roadshield.app.ui.RoadShieldViewModel
 import com.roadshield.app.ui.theme.RoadShieldMuted
+import kotlinx.coroutines.flow.first
 
 @Composable
 fun SettingsScreen(
@@ -72,6 +78,9 @@ fun SettingsScreen(
     var smartDnsHost by remember(profile.smartDns.dohHost) { mutableStateOf(profile.smartDns.dohHost) }
     var backupPassword by remember { mutableStateOf("") }
     var syncPin by remember { mutableStateOf("") }
+    var pinVisible by remember { mutableStateOf(false) }
+    var showForgetDialog by remember { mutableStateOf(false) }
+    var pendingSync by remember { mutableStateOf<PendingSyncAttempt?>(null) }
     var syncHost by remember { mutableStateOf("") }
     var syncPort by remember { mutableStateOf("45873") }
     var showLogs by remember { mutableStateOf(false) }
@@ -84,6 +93,19 @@ fun SettingsScreen(
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) vm.importBackup(uri, backupPassword)
         }
+
+    LaunchedEffect(pendingSync) {
+        val attempt = pendingSync ?: return@LaunchedEffect
+        vm.busy.first { !it }
+        syncPin =
+            nextSyncPinAfterAttempt(
+                kind = attempt.kind,
+                usedPin = attempt.usedPin,
+                generatePin = { vm.generateSyncPin() },
+            )
+        pinVisible = false
+        pendingSync = null
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
@@ -204,6 +226,7 @@ fun SettingsScreen(
             }
         }
 
+        val syncBusy = busy || pendingSync != null
         Card {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Синхронизация с Windows по Wi-Fi", fontWeight = FontWeight.Bold)
@@ -211,13 +234,30 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = syncPin,
                         onValueChange = { value -> syncPin = value.filter(Char::isDigit).take(6) },
-                        label = { Text("Одноразовый PIN (6 цифр)") },
+                        label = { Text("Одноразовый PIN") },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
+                        visualTransformation =
+                            if (pinVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        trailingIcon = {
+                            TextButton(onClick = { pinVisible = !pinVisible }) {
+                                Text(if (pinVisible) "Скрыть" else "Показать", fontSize = 10.sp)
+                            }
+                        },
                     )
                     OutlinedButton(
-                        onClick = { syncPin = vm.generateSyncPin() },
-                        enabled = !busy,
+                        onClick = {
+                            if (!vm.busy.value && pendingSync == null) {
+                                syncPin = vm.generateSyncPin()
+                                pinVisible = false
+                            }
+                        },
+                        enabled = !syncBusy,
                     ) { Text("PIN") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -237,18 +277,43 @@ fun SettingsScreen(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { vm.discoverSyncPeers() }, enabled = !busy) { Text("Найти (mDNS)") }
-                    Button(onClick = { vm.startSyncServer(syncPin) }, enabled = !busy) { Text("Ждать Windows (60 с)") }
+                    OutlinedButton(
+                        onClick = {
+                            if (!vm.busy.value && pendingSync == null) vm.discoverSyncPeers()
+                        },
+                        enabled = !syncBusy,
+                    ) { Text("Найти (mDNS)") }
+                    Button(
+                        onClick = {
+                            if (!vm.busy.value && pendingSync == null) {
+                                val pin = syncPin
+                                if (isValidSyncPin(pin)) {
+                                    pendingSync = PendingSyncAttempt(SyncAttemptKind.SERVER, pin)
+                                }
+                                vm.startSyncServer(pin)
+                            }
+                        },
+                        enabled = !syncBusy,
+                    ) { Text("Ждать Windows (60 с)") }
                 }
                 OutlinedButton(
                     onClick = {
-                        val port = syncPort.toIntOrNull() ?: 45873
-                        val pin = syncPin
-                        syncPin = ""
-                        vm.syncWithPeer(syncHost, port, pin)
+                        if (!vm.busy.value && pendingSync == null) {
+                            val port = syncPort.toIntOrNull() ?: 45873
+                            val pin = syncPin
+                            val host = syncHost
+                            if (isValidSyncPin(pin) && host.trim().isNotEmpty() && port in 1..65535) {
+                                pendingSync = PendingSyncAttempt(SyncAttemptKind.CLIENT, pin)
+                            }
+                            vm.syncWithPeer(host, port, pin)
+                        }
                     },
-                    enabled = !busy,
+                    enabled = !syncBusy,
                 ) { Text("Синхронизировать с ПК") }
+                OutlinedButton(
+                    onClick = { showForgetDialog = true },
+                    enabled = !syncBusy,
+                ) { Text("Забыть доверенное устройство") }
                 syncPeers.forEach { peer ->
                     OutlinedButton(
                         onClick = {
@@ -260,7 +325,7 @@ fun SettingsScreen(
                     }
                 }
                 Text(
-                    "Одноразовый PIN вводится на обоих устройствах; канал TLS 1.3 + Ed25519, записи передаются в .rshield (PBKDF2 + AES-256-GCM) с merge по timestamp. Поиск — mDNS _roadshield-sync._tcp.",
+                    "PIN одноразовый и скрыт по умолчанию — нажмите «Показать», чтобы увидеть его и ввести на ПК. После завершения попытки (успех, ошибка или таймаут) при ожидании ПК создаётся новый PIN, а после синхронизации с ПК поле очищается. mDNS-анонс _roadshield-sync._tcp работает только во время ожидания (60 с). Канал TLS 1.3 + Ed25519, записи передаются в .rshield (PBKDF2 + AES-256-GCM) с merge по timestamp; после первого сопряжения сертификат и ключ доверенного устройства закрепляются (TOFU-пиннинг). «Забыть доверенное устройство» сбрасывает доверие на Android — на ПК также нужно забыть/сбросить сопряжение и подключиться заново с новым PIN.",
                     fontSize = 11.sp,
                     color = RoadShieldMuted,
                 )
@@ -319,4 +384,52 @@ fun SettingsScreen(
             }
         }
     }
+
+    if (showForgetDialog) {
+        AlertDialog(
+            onDismissRequest = { showForgetDialog = false },
+            title = { Text("Забыть доверенное устройство?") },
+            text = {
+                Text(
+                    "Доверие к ПК будет удалено, локальная идентичность синхронизации Android будет пересоздана. " +
+                        "На Windows также сбросьте/забудьте сопряжение и подключите устройства заново с новым PIN.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showForgetDialog = false
+                        syncPin = ""
+                        pinVisible = false
+                        vm.forgetSyncPeer()
+                    },
+                ) { Text("Забыть") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showForgetDialog = false }) { Text("Отмена") }
+            },
+        )
+    }
 }
+
+internal enum class SyncAttemptKind { SERVER, CLIENT }
+
+private data class PendingSyncAttempt(
+    val kind: SyncAttemptKind,
+    val usedPin: String,
+)
+
+internal fun isValidSyncPin(pin: String): Boolean = pin.length == 6 && pin.all { it in '0'..'9' }
+
+internal fun nextSyncPinAfterAttempt(
+    kind: SyncAttemptKind,
+    usedPin: String,
+    generatePin: () -> String,
+): String =
+    when (kind) {
+        SyncAttemptKind.SERVER -> {
+            val generated = generatePin()
+            if (generated == usedPin) generatePin() else generated
+        }
+        SyncAttemptKind.CLIENT -> ""
+    }

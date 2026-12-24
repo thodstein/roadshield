@@ -137,6 +137,8 @@ class RoadShieldViewModel(
         pin: String,
     ) = repository.syncWithPeer(host, port, pin)
 
+    fun forgetSyncPeer() = repository.forgetSyncPeer()
+
     fun clearLogs() = repository.clearLogs()
 
     fun clearAllLocalData() = repository.clearAllLocalData()

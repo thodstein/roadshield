@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.util.Base64
 import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
@@ -31,9 +32,10 @@ class SyncProtocolException(
     message: String,
 ) : Exception(message)
 
-data class SyncSessionResult(
+data class SyncSessionOutcome(
     val records: List<SyncRecord>,
-    val pin: String,
+    val peerPublicKey: ByteArray,
+    val peerTlsCertSha256: ByteArray,
 )
 
 /**
@@ -41,6 +43,11 @@ data class SyncSessionResult(
  * TLS 1.3 transport -> Ed25519 hello + random 6-digit PIN HMAC proofs (PBKDF2 600k)
  * -> `.rshield` encrypted record exchange (session key derived from PIN transcript)
  * -> two-way merge by timestamp.
+ *
+ * Device identity (Ed25519 seed + self-signed P-256 certificate/key) comes from
+ * [SyncDeviceState]; when a trusted peer is stored, its Ed25519 public key and TLS
+ * leaf certificate SHA-256 are pinned, otherwise the first exchange is TOFU and the
+ * caller records peer material via [SyncIdentityStore.rememberPeer].
  */
 object SyncProtocol {
     const val PORT: Int = 45873
@@ -99,13 +106,15 @@ object SyncProtocol {
         port: Int,
         localRecords: List<SyncRecord>,
         pin: String,
+        device: SyncDeviceState = SyncDeviceState.ephemeral(),
         timeoutMs: Int = 20_000,
-    ): SyncSessionResult {
+    ): SyncSessionOutcome {
         if (!validatePin(pin)) throw SyncProtocolException("PIN must contain 6 digits")
-        val socket = SelfSignedTls.connect(host, port, timeoutMs)
+        val pinnedServerCert = device.trustedPeer?.let { SyncDeviceStateCodec.trustedPeerCertSha256(it) }
+        val socket = SelfSignedTls.connect(host, port, timeoutMs, device, pinnedServerCert)
         socket.use { sslSocket ->
             sslSocket.soTimeout = minOf(timeoutMs, 10_000)
-            return runClientSession(sslSocket, localRecords, pin)
+            return runClientSession(sslSocket, localRecords, pin, device)
         }
     }
 
@@ -113,11 +122,14 @@ object SyncProtocol {
         port: Int,
         localRecords: List<SyncRecord>,
         pin: String,
+        device: SyncDeviceState = SyncDeviceState.ephemeral(),
+        bindAddress: InetAddress? = null,
         timeoutMs: Int = 60_000,
         onBound: (() -> Unit)? = null,
-    ): SyncSessionResult {
+    ): SyncSessionOutcome {
         if (!validatePin(pin)) throw SyncProtocolException("PIN must contain 6 digits")
-        val serverSocket = SelfSignedTls.newServerSocket(port)
+        val pinnedClientCert = device.trustedPeer?.let { SyncDeviceStateCodec.trustedPeerCertSha256(it) }
+        val serverSocket = SelfSignedTls.newServerSocket(port, bindAddress, device, pinnedClientCert)
         serverSocket.use { listener: SSLServerSocket ->
             onBound?.invoke()
             listener.soTimeout = timeoutMs
@@ -133,7 +145,7 @@ object SyncProtocol {
             }
             socket.use { sslSocket ->
                 sslSocket.soTimeout = minOf(timeoutMs, 10_000)
-                return runServerSession(sslSocket, localRecords, pin)
+                return runServerSession(sslSocket, localRecords, pin, device)
             }
         }
     }
@@ -142,9 +154,10 @@ object SyncProtocol {
         socket: SSLSocket,
         localRecords: List<SyncRecord>,
         pin: String,
-    ): SyncSessionResult {
+        device: SyncDeviceState,
+    ): SyncSessionOutcome {
         val local = sanitizeRecords(localRecords)
-        val identity = newIdentity()
+        val identity = identityFromDevice(device)
         val handshakeDeadline = System.nanoTime() + HANDSHAKE_TIMEOUT_NANOS
         val clientNonce = randomBytes(16)
         val clientEcdhPrivate = X25519.generatePrivateKey(random)
@@ -176,6 +189,7 @@ object SyncProtocol {
         if (serverPublicKey.contentEquals(identity.publicKey)) {
             throw SyncProtocolException("reflected pairing key rejected")
         }
+        verifyTrustedPeer(device, serverPublicKey)
         val serverEcdhPublic = serverHello.ecdhPublicKey.toBytesExact(32, "ecdh_public_key")
         if (serverEcdhPublic.contentEquals(clientEcdhPublic)) {
             throw SyncProtocolException("reflected ecdh key rejected")
@@ -225,7 +239,7 @@ object SyncProtocol {
             val decrypted = String(RshieldCrypto.decrypt(response, passwordChars), StandardCharsets.UTF_8)
             val remote = sanitizeRecords(RshieldMerge.decode(decrypted))
             val merged = RshieldMerge.merge(remote, local)
-            return SyncSessionResult(merged, pin)
+            return SyncSessionOutcome(merged, serverPublicKey, SelfSignedTls.peerCertSha256(socket))
         } finally {
             passwordChars.fill('\u0000')
         }
@@ -235,9 +249,10 @@ object SyncProtocol {
         socket: SSLSocket,
         localRecords: List<SyncRecord>,
         pin: String,
-    ): SyncSessionResult {
+        device: SyncDeviceState,
+    ): SyncSessionOutcome {
         val local = sanitizeRecords(localRecords)
-        val identity = newIdentity()
+        val identity = identityFromDevice(device)
         val handshakeDeadline = System.nanoTime() + HANDSHAKE_TIMEOUT_NANOS
         val clientHello =
             json.decodeFromString(
@@ -249,6 +264,7 @@ object SyncProtocol {
         if (clientPublicKey.contentEquals(identity.publicKey)) {
             throw SyncProtocolException("reflected pairing key rejected")
         }
+        verifyTrustedPeer(device, clientPublicKey)
         val clientEcdhPublic = clientHello.ecdhPublicKey.toBytesExact(32, "ecdh_public_key")
         val clientSignature = clientHello.signature.toBytesExact(64, "signature")
         if (!verify(clientPublicKey, clientHelloMessage(clientNonce, clientPublicKey, clientEcdhPublic), clientSignature)) {
@@ -315,7 +331,7 @@ object SyncProtocol {
                     PAYLOAD_ITERATIONS,
                 )
             writeFrame(socket.outputStream, response)
-            return SyncSessionResult(merged, pin)
+            return SyncSessionOutcome(merged, clientPublicKey, SelfSignedTls.peerCertSha256(socket))
         } finally {
             passwordChars.fill('\u0000')
         }
@@ -351,7 +367,7 @@ object SyncProtocol {
                 key,
                 "roadshield-payload".toByteArray(StandardCharsets.US_ASCII) + transcript + sharedSecret,
             )
-        return java.util.Base64
+        return Base64
             .getUrlEncoder()
             .withoutPadding()
             .encodeToString(derived)
@@ -408,11 +424,26 @@ object SyncProtocol {
         return difference == 0
     }
 
-    private fun newIdentity(): Identity {
-        val seed = randomBytes(32)
-        val privateKey = EdDSAPrivateKey(EdDSAPrivateKeySpec(seed, curve))
-        val publicKey = EdDSAPublicKey(EdDSAPublicKeySpec(privateKey.a, curve)).abyte
-        return Identity(privateKey, publicKey)
+    private fun identityFromDevice(device: SyncDeviceState): Identity {
+        val seed = SyncDeviceStateCodec.ed25519Seed(device)
+        return try {
+            val privateKey = EdDSAPrivateKey(EdDSAPrivateKeySpec(seed, curve))
+            val publicKey = EdDSAPublicKey(EdDSAPublicKeySpec(privateKey.a, curve)).abyte
+            Identity(privateKey, publicKey)
+        } catch (_: RuntimeException) {
+            throw SyncProtocolException("invalid sync identity")
+        }
+    }
+
+    private fun verifyTrustedPeer(
+        device: SyncDeviceState,
+        observedPublicKey: ByteArray,
+    ) {
+        val trusted = device.trustedPeer ?: return
+        val expected = SyncDeviceStateCodec.trustedPeerPublicKey(trusted)
+        if (!constantTimeEquals(expected, observedPublicKey)) {
+            throw SyncProtocolException("pairing peer is not trusted")
+        }
     }
 
     private fun sign(
