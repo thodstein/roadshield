@@ -10,8 +10,10 @@ import com.roadshield.core.network.model.RoutingMode
 import com.roadshield.core.network.model.SmartDnsConfig
 import com.roadshield.core.network.model.WarpConfig
 import com.roadshield.core.network.model.WorkerConfig
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -183,5 +185,23 @@ class ProfileSyncTest {
             listOf("claude.ai" to DomainRoute.PROXY, "direct.example.org" to DomainRoute.DIRECT),
             decoded.profile.customDomains.map { it.domain to it.route },
         )
+    }
+
+    @Test
+    fun `fresh client skips empty domains until meta exists then sends tombstone on clear`() {
+        val emptyDomains = JsonArray(emptyList())
+        assertTrue(ProfileSyncCodec.shouldSkipUninitializedEmptyDomains("domains", emptyDomains, hasMetaHistory = false))
+        assertFalse(ProfileSyncCodec.shouldSkipUninitializedEmptyDomains("domains", emptyDomains, hasMetaHistory = true))
+        val nonEmpty =
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("domain", "claude.ai")
+                        put("route", "PROXY")
+                    },
+                )
+            }
+        assertFalse(ProfileSyncCodec.shouldSkipUninitializedEmptyDomains("domains", nonEmpty, hasMetaHistory = false))
+        assertFalse(ProfileSyncCodec.shouldSkipUninitializedEmptyDomains("routing", emptyDomains, hasMetaHistory = false))
     }
 }

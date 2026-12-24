@@ -983,7 +983,10 @@ class RoadShieldRepository(
         val values = ProfileSyncCodec.encodeRecords(_profile.value, networkJson)
         val meta = loadSyncMeta()
         val now = System.currentTimeMillis() / 1000
-        return values.map { (key, value) ->
+        return values.mapNotNull { (key, value) ->
+            if (ProfileSyncCodec.shouldSkipUninitializedEmptyDomains(key, value, meta.containsKey(key))) {
+                return@mapNotNull null
+            }
             val hash = sha256Hex(value.toString())
             val existing = meta[key]
             val updatedAt = if (existing != null && existing.hash == hash) existing.updatedAt else now

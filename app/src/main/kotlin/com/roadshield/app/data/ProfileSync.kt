@@ -15,6 +15,7 @@ import com.roadshield.core.warp.NetworkProfileRecord
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -138,6 +139,17 @@ object ProfileSyncCodec {
         }
         return records
     }
+
+    /**
+     * A fresh client has no history for `domains`; emitting its empty default with a current
+     * timestamp would wipe custom domains already stored on the peer. Skip it until the first
+     * sync fills the meta, after which clearing domains produces a real tombstone.
+     */
+    fun shouldSkipUninitializedEmptyDomains(
+        key: String,
+        value: JsonElement,
+        hasMetaHistory: Boolean,
+    ): Boolean = key == KEY_DOMAINS && !hasMetaHistory && (value as? JsonArray)?.isEmpty() == true
 
     fun applyRecords(
         profile: RoadShieldProfile,
@@ -326,7 +338,11 @@ object ProfileSyncCodec {
                             Json.parseToJsonElement(payload),
                         )
                     require(snapshot.records.size <= 512)
-                    val allowedChannels = OutboundChannel.entries.map { it.outboundTag }.toSet()
+                    val allowedChannels =
+                        OutboundChannel.entries
+                            .filter { it != OutboundChannel.AI_GUARD_BLOCK }
+                            .map { it.outboundTag }
+                            .toSet()
                     snapshot.records.forEach { record ->
                         require(record.key.isNotBlank() && record.key.length <= 200)
                         require(record.kind == "wifi" || record.kind == "mobile")
