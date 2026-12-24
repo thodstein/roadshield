@@ -21,6 +21,15 @@ on:
         description: "Run unit tests and repository gates before building"
         type: boolean
         default: true
+    secrets:
+      ROADSHIELD_KEYSTORE_BASE64:
+        required: false
+      ROADSHIELD_KEYSTORE_PASSWORD:
+        required: false
+      ROADSHIELD_KEY_ALIAS:
+        required: false
+      ROADSHIELD_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: read

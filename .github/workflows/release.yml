@@ -46,7 +46,11 @@ jobs:
     with:
       include_release: true
       run_tests: true
-    secrets: inherit
+    secrets:
+      ROADSHIELD_KEYSTORE_BASE64: ${{ secrets.ROADSHIELD_KEYSTORE_BASE64 }}
+      ROADSHIELD_KEYSTORE_PASSWORD: ${{ secrets.ROADSHIELD_KEYSTORE_PASSWORD }}
+      ROADSHIELD_KEY_ALIAS: ${{ secrets.ROADSHIELD_KEY_ALIAS }}
+      ROADSHIELD_KEY_PASSWORD: ${{ secrets.ROADSHIELD_KEY_PASSWORD }}
 
   desktop:
     name: Desktop Windows installer + portable
@@ -85,10 +89,24 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          NOTES="RoadShield ${TAG} — Android debug/release APK and Windows Desktop NSIS installer + portable archive built from ${GITHUB_SHA}."
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG} (expected e.g. v1.2.1)" >&2
+            exit 1
+          fi
+          if [ -f release-assets/roadshield-release.apk ]; then
+            SIGN_NOTE="Release APK is signed with the repository keystore."
+          else
+            SIGN_NOTE="Release APK is unsigned because ROADSHIELD_KEYSTORE_* secrets are not configured."
+          fi
+          NOTES="RoadShield ${TAG} — Android debug/release APK and Windows Desktop NSIS installer + portable archive built from ${GITHUB_SHA}. ${SIGN_NOTE}"
           mapfile -t ASSETS < <(find release-assets -maxdepth 1 -type f -printf '%p\n' | sort)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "RoadShield ${TAG}" --notes "$NOTES" --prerelease
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "RoadShield ${TAG}" --notes "$NOTES" --prerelease=false
+            fi
           else
             args=(--repo "$GITHUB_REPOSITORY" --title "RoadShield ${TAG}" --notes "$NOTES" --target "$GITHUB_SHA")
             if [ "$PRERELEASE" = "true" ]; then
