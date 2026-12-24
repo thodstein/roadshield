@@ -3,6 +3,7 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 pub const SYNC_SERVICE_TYPE: &str = "_roadshield-sync._tcp.local.";
@@ -16,15 +17,71 @@ pub struct DiscoveredPeer {
     pub version: Option<String>,
 }
 
-/// Returns the IPv4 address of the interface that routes off-host traffic, if any.
-pub(crate) fn local_ip() -> Option<IpAddr> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:80").ok()?;
-    let ip = socket.local_addr().ok()?.ip();
-    if ip.is_unspecified() || ip.is_multicast() {
-        return None;
+/// Picks a private LAN IPv4 address, preferring Wi-Fi/Ethernet and excluding tunnel/VPN adapters.
+pub(crate) fn select_private_ipv4(candidates: &[(String, Ipv4Addr)]) -> Option<Ipv4Addr> {
+    const EXCLUDED: &[&str] = &[
+        "wintun", "tun", "tap", "wg", "tailscale", "zerotier", "zt", "docker", "vethernet",
+        "virtualbox", "vmware", "hyper-v", "bluetooth", "loopback", "pseudo", "isatap", "teredo",
+        "wan miniport", "ppp", "l2tp", "sstp", "ikev2", "vpn",
+    ];
+    const PREFERRED: &[&str] = &[
+        "wi-fi",
+        "wifi",
+        "wlan",
+        "wireless",
+        "беспровод",
+        "ethernet",
+        "локальная сеть",
+    ];
+    let mut best: Option<(u8, String, Ipv4Addr)> = None;
+    for (name, ip) in candidates {
+        if !ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+        {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if EXCLUDED.iter().any(|excluded| lower.contains(excluded)) {
+            continue;
+        }
+        let rank = PREFERRED
+            .iter()
+            .position(|preferred| lower.contains(preferred))
+            .map(|position| position as u8)
+            .unwrap_or(PREFERRED.len() as u8);
+        let better = match &best {
+            None => true,
+            Some((best_rank, best_name, best_ip)) => {
+                rank < *best_rank
+                    || (rank == *best_rank
+                        && (lower.as_str(), *ip) < (best_name.as_str(), *best_ip))
+            }
+        };
+        if better {
+            best = Some((rank, lower, *ip));
+        }
     }
-    Some(ip)
+    best.map(|(_, _, ip)| ip)
+}
+
+/// Returns a private LAN IPv4 address, if any (tunnel/VPN adapters are ignored).
+pub(crate) fn local_ip() -> Option<IpAddr> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    let candidates: Vec<(String, Ipv4Addr)> = interfaces
+        .into_iter()
+        .filter_map(|interface| {
+            let name = interface.name;
+            match interface.addr {
+                if_addrs::IfAddr::V4(v4) => Some((name, v4.ip)),
+                if_addrs::IfAddr::V6(_) => None,
+            }
+        })
+        .collect();
+    select_private_ipv4(&candidates).map(IpAddr::V4)
 }
 
 /// Registers the RoadShield sync service on the local network; keep the daemon alive.
@@ -135,8 +192,30 @@ mod tests {
         let ip = local_ip().expect("local IP must be detectable");
         assert!(!ip.is_unspecified());
         assert!(!ip.is_multicast());
+        assert!(matches!(ip, IpAddr::V4(v4) if v4.is_private()));
         let listener = std::net::TcpListener::bind((ip, 0)).expect("bind local IP");
         assert_eq!(listener.local_addr().expect("local addr").ip(), ip);
+    }
+
+    #[test]
+    fn select_private_ipv4_skips_tunnel_and_prefers_wifi() {
+        let candidates = vec![
+            ("wintun".to_string(), Ipv4Addr::new(10, 255, 255, 1)),
+            ("Ethernet".to_string(), Ipv4Addr::new(192, 168, 0, 9)),
+            ("Беспроводная сеть".to_string(), Ipv4Addr::new(192, 168, 0, 8)),
+            ("Публичный".to_string(), Ipv4Addr::new(8, 8, 8, 8)),
+            ("Loopback".to_string(), Ipv4Addr::new(127, 0, 0, 1)),
+            ("Link-local".to_string(), Ipv4Addr::new(169, 254, 1, 2)),
+        ];
+        assert_eq!(
+            select_private_ipv4(&candidates),
+            Some(Ipv4Addr::new(192, 168, 0, 8))
+        );
+        assert_eq!(
+            select_private_ipv4(&[("vEthernet (WSL)".to_string(), Ipv4Addr::new(172, 20, 0, 1))]),
+            None
+        );
+        assert_eq!(select_private_ipv4(&[]), None);
     }
 
     #[test]
