@@ -290,10 +290,10 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         dns_rules.push(json!({ "rule_set": ["rs-ads-block"], "server": "dns-block", "disable_cache": true }));
     }
     dns_rules.push(json!({ "domain_suffix": DIRECT_TLDS, "server": "dns-direct" }));
+    dns_rules.push(json!({ "domain_suffix": dns_proxy_domains, "server": "dns-proxy" }));
     if !p.custom_direct_domains.is_empty() {
         dns_rules.push(json!({ "domain_suffix": p.custom_direct_domains, "server": "dns-direct" }));
     }
-    dns_rules.push(json!({ "domain_suffix": dns_proxy_domains, "server": "dns-proxy" }));
 
     let mut ai_general_outbounds: Vec<Value> = vec![
         json!(primary_tag),

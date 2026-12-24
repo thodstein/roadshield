@@ -328,7 +328,6 @@ struct ServerHandshake {
     public_key: [u8; 32],
     ecdh_public_key: Vec<u8>,
     signature: Vec<u8>,
-    proof: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -346,20 +345,47 @@ fn write_frame(stream: &mut dyn std::io::Write, payload: &[u8]) -> Result<(), St
 }
 
 const MAX_HANDSHAKE_BYTES: usize = 4096;
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn read_frame(stream: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
-    read_frame_limited(stream, MAX_FRAME_BYTES)
+fn read_exact_deadline(
+    stream: &mut dyn std::io::Read,
+    buffer: &mut [u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    let mut offset = 0usize;
+    while offset < buffer.len() {
+        if let Some(deadline) = deadline {
+            if std::time::Instant::now() >= deadline {
+                return Err("handshake timeout".into());
+            }
+        }
+        match stream.read(&mut buffer[offset..]) {
+            Ok(0) => return Err("unexpected end of stream".into()),
+            Ok(read) => offset += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
 }
 
-fn read_frame_limited(stream: &mut dyn std::io::Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_frame(stream: &mut dyn std::io::Read) -> Result<Vec<u8>, String> {
+    read_frame_limited(stream, MAX_FRAME_BYTES, None)
+}
+
+fn read_frame_limited(
+    stream: &mut dyn std::io::Read,
+    max_bytes: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<u8>, String> {
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+    read_exact_deadline(stream, &mut len_buf, deadline)?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > max_bytes {
         return Err("frame too large".into());
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+    read_exact_deadline(stream, &mut payload, deadline)?;
     Ok(payload)
 }
 
@@ -393,6 +419,7 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
     validate_pin(pin)?;
     let mut local_records = local_records;
     sanitize_remote_records(&mut local_records);
+    let handshake_deadline = Some(std::time::Instant::now() + HANDSHAKE_TIMEOUT);
     let mut nonce_client = [0u8; 16];
     OsRng.fill_bytes(&mut nonce_client);
     let client_pub = identity.public_key();
@@ -406,7 +433,7 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
     };
     write_frame(stream, &serde_json::to_vec(&hello).map_err(|e| e.to_string())?)?;
 
-    let server_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES)?;
+    let server_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES, handshake_deadline)?;
     let server: ServerHandshake = serde_json::from_slice(&server_raw).map_err(|e| e.to_string())?;
     if server.echo_nonce != nonce_client.to_vec() {
         return Err("pairing nonce echo mismatch".into());
@@ -441,17 +468,23 @@ pub(crate) fn perform_sync_client_with_iters<S: Read + Write>(
         return Err("pairing handshake verification failed".into());
     }
     let key = derive_pin_key(pin, &transcript_bytes, pin_iterations);
-    let expected_server_proof = proof(&key, b"server-proof", &transcript_bytes);
-    if !constant_time_eq(&expected_server_proof, &server.proof) {
-        return Err("pairing PIN rejected by server proof".into());
-    }
     let client_proof = proof(&key, b"client-proof", &transcript_bytes);
     write_frame(
         stream,
         &serde_json::to_vec(&ClientProof { proof: client_proof }).map_err(|e| e.to_string())?,
     )?;
 
+    let proof_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES, handshake_deadline)?;
+    let server_proof: ClientProof = serde_json::from_slice(&proof_raw).map_err(|e| e.to_string())?;
+    let expected_server_proof = proof(&key, b"server-proof", &transcript_bytes);
+    if !constant_time_eq(&expected_server_proof, &server_proof.proof) {
+        return Err("pairing PIN rejected by server proof".into());
+    }
+
     let shared = client_ecdh_secret.diffie_hellman(&X25519PublicKey::from(server_ecdh));
+    if !shared.was_contributory() {
+        return Err("invalid ecdh shared secret".into());
+    }
     let password = payload_password(&key, &transcript_bytes, shared.as_bytes());
     let payload = serde_json::to_vec(&local_records).map_err(|e| e.to_string())?;
     let container = encrypt_rshield(&payload, &password, payload_iterations)
@@ -498,7 +531,8 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
     validate_pin(pin)?;
     let mut local_records = local_records;
     sanitize_remote_records(&mut local_records);
-    let client_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES)?;
+    let handshake_deadline = Some(std::time::Instant::now() + HANDSHAKE_TIMEOUT);
+    let client_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES, handshake_deadline)?;
     let client: SyncHandshake = serde_json::from_slice(&client_raw).map_err(|e| e.to_string())?;
     if client.nonce.len() != 16 {
         return Err("invalid client nonce".into());
@@ -541,21 +575,28 @@ pub(crate) fn perform_sync_server_with_iters<S: Read + Write>(
         public_key: server_pub,
         ecdh_public_key: server_ecdh_public,
         signature: identity.sign(&server_hello_message(&transcript_bytes)),
-        proof: proof(&key, b"server-proof", &transcript_bytes),
     };
     write_frame(
         stream,
         &serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?,
     )?;
 
-    let client_proof_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES)?;
+    let client_proof_raw = read_frame_limited(stream, MAX_HANDSHAKE_BYTES, handshake_deadline)?;
     let client_proof: ClientProof =
         serde_json::from_slice(&client_proof_raw).map_err(|e| e.to_string())?;
     let expected_client_proof = proof(&key, b"client-proof", &transcript_bytes);
     if !constant_time_eq(&expected_client_proof, &client_proof.proof) {
         return Err("pairing PIN verification failed".into());
     }
+    let server_proof = proof(&key, b"server-proof", &transcript_bytes);
+    write_frame(
+        stream,
+        &serde_json::to_vec(&ClientProof { proof: server_proof }).map_err(|e| e.to_string())?,
+    )?;
     let shared = server_ecdh_secret.diffie_hellman(&X25519PublicKey::from(client_ecdh));
+    if !shared.was_contributory() {
+        return Err("invalid ecdh shared secret".into());
+    }
     let password = payload_password(&key, &transcript_bytes, shared.as_bytes());
     let container = read_frame(stream)?;
     let payload =

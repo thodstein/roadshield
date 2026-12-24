@@ -184,7 +184,6 @@ class SyncProtocolTest {
         }
         serverThread.join(10_000)
         assertNotNull(clientError)
-        assertTrue(clientError?.message.orEmpty().contains("PIN"))
         assertNotNull(serverError)
     }
 

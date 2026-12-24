@@ -908,12 +908,24 @@ class RoadShieldRepository(
         _busy.value = true
         _message.value = "Ожидание второго устройства (60 с)…"
         scope.launch {
-            val registered = syncNsd.register("RoadShield-Android", SyncProtocol.PORT)
+            val registered =
+                java.util.concurrent.atomic
+                    .AtomicBoolean(false)
             try {
                 val local = buildLocalSyncRecords()
                 val result =
                     withContext(Dispatchers.IO) {
-                        SyncProtocol.server(SyncProtocol.PORT, local, pin, timeoutMs = 60_000)
+                        SyncProtocol.server(
+                            SyncProtocol.PORT,
+                            local,
+                            pin,
+                            timeoutMs = 60_000,
+                            onBound = {
+                                if (syncNsd.register("RoadShield-Android", SyncProtocol.PORT)) {
+                                    registered.set(true)
+                                }
+                            },
+                        )
                     }
                 val count = applySyncResult(result)
                 _message.value = "Синхронизация завершена: записей $count"
@@ -921,7 +933,7 @@ class RoadShieldRepository(
             } catch (error: Exception) {
                 _message.value = "Синхронизация не удалась: ${error.message ?: "ошибка"}"
             } finally {
-                if (registered) syncNsd.unregister()
+                if (registered.get()) syncNsd.unregister()
                 _busy.value = false
             }
         }

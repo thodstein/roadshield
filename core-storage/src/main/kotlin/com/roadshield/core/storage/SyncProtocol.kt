@@ -49,6 +49,7 @@ object SyncProtocol {
     const val PAYLOAD_ITERATIONS: Int = 100_000
     const val MAX_FRAME_BYTES: Int = 4 * 1024 * 1024
     private const val MAX_HANDSHAKE_BYTES: Int = 4096
+    private const val HANDSHAKE_TIMEOUT_NANOS: Long = 10_000_000_000L
     private const val MAX_FUTURE_SKEW_SECS: Long = 86_400L
     private const val HANDSHAKE_LABEL = "roadshield-sync-v1"
     private val random = SecureRandom()
@@ -75,7 +76,6 @@ object SyncProtocol {
         @SerialName("public_key") val publicKey: List<Int>,
         @SerialName("ecdh_public_key") val ecdhPublicKey: List<Int>,
         val signature: List<Int>,
-        val proof: List<Int>,
     )
 
     @Serializable
@@ -104,7 +104,7 @@ object SyncProtocol {
         if (!validatePin(pin)) throw SyncProtocolException("PIN must contain 6 digits")
         val socket = SelfSignedTls.connect(host, port, timeoutMs)
         socket.use { sslSocket ->
-            sslSocket.soTimeout = timeoutMs
+            sslSocket.soTimeout = minOf(timeoutMs, 10_000)
             return runClientSession(sslSocket, localRecords, pin)
         }
     }
@@ -114,10 +114,12 @@ object SyncProtocol {
         localRecords: List<SyncRecord>,
         pin: String,
         timeoutMs: Int = 60_000,
+        onBound: (() -> Unit)? = null,
     ): SyncSessionResult {
         if (!validatePin(pin)) throw SyncProtocolException("PIN must contain 6 digits")
         val serverSocket = SelfSignedTls.newServerSocket(port)
         serverSocket.use { listener: SSLServerSocket ->
+            onBound?.invoke()
             listener.soTimeout = timeoutMs
             val socket =
                 try {
@@ -130,7 +132,7 @@ object SyncProtocol {
                 throw SyncProtocolException("sync peer must be on a private/local network")
             }
             socket.use { sslSocket ->
-                sslSocket.soTimeout = minOf(timeoutMs, 20_000)
+                sslSocket.soTimeout = minOf(timeoutMs, 10_000)
                 return runServerSession(sslSocket, localRecords, pin)
             }
         }
@@ -143,6 +145,7 @@ object SyncProtocol {
     ): SyncSessionResult {
         val local = sanitizeRecords(localRecords)
         val identity = newIdentity()
+        val handshakeDeadline = System.nanoTime() + HANDSHAKE_TIMEOUT_NANOS
         val clientNonce = randomBytes(16)
         val clientEcdhPrivate = X25519.generatePrivateKey(random)
         val clientEcdhPublic = X25519.publicKey(clientEcdhPrivate)
@@ -162,7 +165,7 @@ object SyncProtocol {
         val serverHello =
             json.decodeFromString(
                 ServerHelloDto.serializer(),
-                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES), StandardCharsets.UTF_8),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES, handshakeDeadline), StandardCharsets.UTF_8),
             )
         val echoNonce = serverHello.echoNonce.toBytesExact(16, "echo_nonce")
         if (!echoNonce.contentEquals(clientNonce)) {
@@ -191,17 +194,24 @@ object SyncProtocol {
             throw SyncProtocolException("pairing handshake verification failed")
         }
         val key = derivePinKey(pin, transcript, PIN_ITERATIONS)
-        val serverProof = serverHello.proof.toBytesAny("proof")
-        if (!constantTimeEquals(proof(key, "server-proof", transcript), serverProof)) {
-            throw SyncProtocolException("pairing PIN rejected by server proof")
-        }
         val clientProof = proof(key, "client-proof", transcript)
         writeFrame(
             socket.outputStream,
             json.encodeToString(ProofDto.serializer(), ProofDto(clientProof.toIntList())).toByteArray(StandardCharsets.UTF_8),
         )
+        val serverProof =
+            json.decodeFromString(
+                ProofDto.serializer(),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES, handshakeDeadline), StandardCharsets.UTF_8),
+            )
+        if (!constantTimeEquals(proof(key, "server-proof", transcript), serverProof.proof.toBytesAny("proof"))) {
+            throw SyncProtocolException("pairing PIN rejected by server proof")
+        }
 
         val sharedSecret = X25519.sharedSecret(clientEcdhPrivate, serverEcdhPublic)
+        if (sharedSecret.all { it.toInt() == 0 }) {
+            throw SyncProtocolException("invalid ecdh shared secret")
+        }
         val passwordChars = payloadPassword(key, transcript, sharedSecret).toCharArray()
         try {
             val container =
@@ -228,10 +238,11 @@ object SyncProtocol {
     ): SyncSessionResult {
         val local = sanitizeRecords(localRecords)
         val identity = newIdentity()
+        val handshakeDeadline = System.nanoTime() + HANDSHAKE_TIMEOUT_NANOS
         val clientHello =
             json.decodeFromString(
                 ClientHelloDto.serializer(),
-                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES), StandardCharsets.UTF_8),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES, handshakeDeadline), StandardCharsets.UTF_8),
             )
         val clientNonce = clientHello.nonce.toBytesExact(16, "nonce")
         val clientPublicKey = clientHello.publicKey.toBytesExact(32, "public_key")
@@ -266,7 +277,6 @@ object SyncProtocol {
                 publicKey = identity.publicKey.toIntList(),
                 ecdhPublicKey = serverEcdhPublic.toIntList(),
                 signature = sign(identity.privateKey, serverHelloMessage(transcript)).toIntList(),
-                proof = proof(key, "server-proof", transcript).toIntList(),
             )
         writeFrame(
             socket.outputStream,
@@ -276,13 +286,22 @@ object SyncProtocol {
         val clientProof =
             json.decodeFromString(
                 ProofDto.serializer(),
-                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES), StandardCharsets.UTF_8),
+                String(readFrame(socket.inputStream, MAX_HANDSHAKE_BYTES, handshakeDeadline), StandardCharsets.UTF_8),
             )
         val expectedClientProof = proof(key, "client-proof", transcript)
         if (!constantTimeEquals(expectedClientProof, clientProof.proof.toBytesAny("proof"))) {
             throw SyncProtocolException("pairing PIN verification failed")
         }
+        writeFrame(
+            socket.outputStream,
+            json
+                .encodeToString(ProofDto.serializer(), ProofDto(proof(key, "server-proof", transcript).toIntList()))
+                .toByteArray(StandardCharsets.UTF_8),
+        )
         val sharedSecret = X25519.sharedSecret(serverEcdhPrivate, clientEcdhPublic)
+        if (sharedSecret.all { it.toInt() == 0 }) {
+            throw SyncProtocolException("invalid ecdh shared secret")
+        }
         val passwordChars = payloadPassword(key, transcript, sharedSecret).toCharArray()
         try {
             val container = readFrame(socket.inputStream)
@@ -458,22 +477,27 @@ object SyncProtocol {
     private fun readFrame(
         input: InputStream,
         maxBytes: Int = MAX_FRAME_BYTES,
+        deadlineNanos: Long? = null,
     ): ByteArray {
         val header = ByteArray(4)
-        readFully(input, header)
+        readFully(input, header, deadlineNanos)
         val length = ByteBuffer.wrap(header).int
         if (length < 0 || length > maxBytes) throw SyncProtocolException("frame too large")
         val payload = ByteArray(length)
-        readFully(input, payload)
+        readFully(input, payload, deadlineNanos)
         return payload
     }
 
     private fun readFully(
         input: InputStream,
         buffer: ByteArray,
+        deadlineNanos: Long? = null,
     ) {
         var offset = 0
         while (offset < buffer.size) {
+            if (deadlineNanos != null && System.nanoTime() >= deadlineNanos) {
+                throw SyncProtocolException("handshake timeout")
+            }
             val read = input.read(buffer, offset, buffer.size - offset)
             if (read < 0) throw SyncProtocolException("unexpected end of stream")
             offset += read
