@@ -366,7 +366,7 @@ mod windows_tests {
         )
         .expect("remember peer");
         let loaded = load(&path).expect("load").expect("state");
-        let trusted = loaded.trusted_peer.expect("trusted peer");
+        let trusted = loaded.trusted_peer.as_ref().expect("trusted peer");
         assert_eq!(
             trusted.ed25519_public_key_b64,
             encode_b64(&peer_public_key)
