@@ -1,0 +1,99 @@
+name: RoadShield Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.2.1)"
+        required: true
+        type: string
+        default: "v1.2.1"
+      prerelease:
+        description: "Mark the GitHub Release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roadshield-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Gates and vpn-toolkit self-test
+        run: |
+          node scripts/vpn-gates.mjs
+          node scripts/test-vpn-toolkit.mjs
+      - name: Cloudflare Worker typecheck
+        working-directory: worker
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+
+  android:
+    name: Android APK (debug + release)
+    uses: ./.github/workflows/build.yml
+    with:
+      include_release: true
+      run_tests: true
+    secrets: inherit
+
+  desktop:
+    name: Desktop Windows installer + portable
+    uses: ./.github/workflows/desktop-release.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs: [checks, android, desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: roadshield-apk-*
+          path: release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: roadshield-desktop-installer
+          path: release-assets
+      - name: Verify release assets
+        run: |
+          ls -lh release-assets
+          test -f release-assets/roadshield-debug.apk
+          if [ ! -f release-assets/roadshield-release.apk ] && [ ! -f release-assets/roadshield-release-unsigned.apk ]; then
+            echo "Release APK is missing" >&2
+            exit 1
+          fi
+          test -f release-assets/roadshield-portable.zip
+          ls release-assets/*setup.exe >/dev/null 2>&1 || { echo "NSIS installer is missing" >&2; exit 1; }
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES="RoadShield ${TAG} — Android debug/release APK and Windows Desktop NSIS installer + portable archive built from ${GITHUB_SHA}."
+          mapfile -t ASSETS < <(find release-assets -maxdepth 1 -type f -printf '%p\n' | sort)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            args=(--repo "$GITHUB_REPOSITORY" --title "RoadShield ${TAG}" --notes "$NOTES" --target "$GITHUB_SHA")
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" "${args[@]}"
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url,isDraft,isPrerelease,assets

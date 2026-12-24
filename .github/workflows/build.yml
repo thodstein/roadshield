@@ -11,6 +11,16 @@ on:
         description: "Run unit tests and repository gates before building"
         type: boolean
         default: true
+  workflow_call:
+    inputs:
+      include_release:
+        description: "Build release APK (unsigned, R8/minified) in addition to debug"
+        type: boolean
+        default: true
+      run_tests:
+        description: "Run unit tests and repository gates before building"
+        type: boolean
+        default: true
 
 permissions:
   contents: read

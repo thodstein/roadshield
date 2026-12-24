@@ -156,6 +156,12 @@ fn encode_values(profile: &ProfileInput) -> Vec<(&'static str, Value)> {
     values
 }
 
+fn skip_initial_empty_domains(key: &str, value: &Value, meta: &SyncMetaFile) -> bool {
+    key == KEY_DOMAINS
+        && !meta.records.contains_key(key)
+        && value.as_array().is_some_and(|items| items.is_empty())
+}
+
 pub fn build_local_records(
     profile: &ProfileInput,
     meta: &SyncMetaFile,
@@ -163,7 +169,10 @@ pub fn build_local_records(
 ) -> Vec<SyncRecord> {
     encode_values(profile)
         .into_iter()
-        .map(|(key, value)| {
+        .filter_map(|(key, value)| {
+            if skip_initial_empty_domains(key, &value, meta) {
+                return None;
+            }
             let hash = hash_value(&value);
             let updated_at = meta
                 .records
@@ -171,11 +180,11 @@ pub fn build_local_records(
                 .filter(|entry| entry.hash == hash)
                 .map(|entry| entry.updated_at)
                 .unwrap_or(now);
-            SyncRecord {
+            Some(SyncRecord {
                 key: key.to_string(),
                 value,
                 updated_at,
-            }
+            })
         })
         .collect()
 }
@@ -513,10 +522,22 @@ mod tests {
             custom_direct_domains: vec![],
             ..profile.clone()
         };
-        let cleared = build_local_records(&empty_domains, &SyncMetaFile::default(), 4000);
-        assert!(cleared
-            .iter()
-            .any(|record| record.key == KEY_DOMAINS && record.value.as_array().is_some_and(|items| items.is_empty())));
+        let fresh = build_local_records(&empty_domains, &SyncMetaFile::default(), 4000);
+        assert!(!fresh.iter().any(|record| record.key == KEY_DOMAINS));
+        let mut domains_meta = SyncMetaFile::default();
+        domains_meta.records.insert(
+            KEY_DOMAINS.to_string(),
+            SyncMetaEntry {
+                hash: "previous-domains".into(),
+                updated_at: 1000,
+            },
+        );
+        let cleared = build_local_records(&empty_domains, &domains_meta, 4000);
+        assert!(cleared.iter().any(|record| {
+            record.key == KEY_DOMAINS
+                && record.value.as_array().is_some_and(|items| items.is_empty())
+                && record.updated_at == 4000
+        }));
     }
 
     #[test]
