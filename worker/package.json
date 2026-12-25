@@ -7,10 +7,12 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "node --test test/vless.test.mjs test/mirror.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsgo --noEmit",
+    "typecheck:tsc": "tsc --noEmit"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260101.0",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "typescript": "^5.7.2",
     "wrangler": "^4.177.0"
   }

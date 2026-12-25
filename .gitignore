@@ -45,3 +45,6 @@ hs_err_pid*.log
 *.rshield.part
 release-keystore.dpapi.json
 load-release-keystore.ps1
+
+# Rust guard build artifacts (tools/rs-guard)
+tools/rs-guard/target/
