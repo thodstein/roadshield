@@ -199,6 +199,12 @@ async function openRemote(
     remote.socket = socket;
     remote.writer = writer;
     remote.headerSent = false;
+    await Promise.race([
+      socket.opened,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("connect timeout")), 4000)
+      ),
+    ]);
     if (initialData.byteLength > 0) {
       await writer.write(initialData);
     }
@@ -213,11 +219,26 @@ async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Prom
   const socket = remote.socket;
   if (!socket) return;
   let hasIncomingData = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  if (retryAllowed && remote.fallbackProxyIp) {
+    retryTimer = setTimeout(() => {
+      if (hasIncomingData) return;
+      try {
+        remote.socket?.close();
+      } catch {
+        // ignore
+      }
+    }, 4500);
+  }
   try {
     await socket.readable.pipeTo(
       new WritableStream<Uint8Array>({
         async write(chunk, controller) {
           hasIncomingData = true;
+          if (retryTimer !== null) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
+          }
           remote.buffered = [];
           remote.bufferedBytes = 0;
           if (remote.webSocket.readyState !== WS_READY_STATE_OPEN) {
@@ -238,6 +259,10 @@ async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Prom
     );
   } catch {
     // fall through to ProxyIP fallback / close
+  } finally {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+    }
   }
 
   if (!hasIncomingData && retryAllowed && remote.fallbackProxyIp) {
