@@ -7,6 +7,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -52,6 +57,8 @@ import libbox.SystemProxyStatus
 import libbox.TunOptions
 import libbox.WIFIState
 import org.koin.android.ext.android.inject
+import java.net.NetworkInterface as JavaNetworkInterface
+import libbox.NetworkInterface as LibboxNetworkInterface
 
 /**
  * RoadShield VPN service backed by the real sing-box libbox core (AmneziaWG + VLESS/WS build):
