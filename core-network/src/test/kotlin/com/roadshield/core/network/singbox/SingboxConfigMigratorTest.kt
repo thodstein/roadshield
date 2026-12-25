@@ -13,6 +13,7 @@ import com.roadshield.core.network.model.WorkerConfig
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -149,7 +150,7 @@ class SingboxConfigMigratorTest {
         assertEquals("primary-auto-out", dnsProxy.str("detour"))
         assertFalse(dnsProxy.containsKey("server_port"))
 
-        assertTrue(dnsServers.none { it.str("detour") == "direct-out" })
+        assertTrue(dnsServers.none { (it["detour"] as? JsonPrimitive)?.content == "direct-out" })
 
         val dnsDirect = serversByTag.getValue("dns-direct")
         assertEquals("https", dnsDirect.str("type"))

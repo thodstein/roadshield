@@ -57,6 +57,7 @@ import libbox.SystemProxyStatus
 import libbox.TunOptions
 import libbox.WIFIState
 import org.koin.android.ext.android.inject
+import java.net.Inet4Address
 import java.net.NetworkInterface as JavaNetworkInterface
 import libbox.NetworkInterface as LibboxNetworkInterface
 
