@@ -58,6 +58,7 @@ import libbox.TunOptions
 import libbox.WIFIState
 import org.koin.android.ext.android.inject
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface as JavaNetworkInterface
 import libbox.NetworkInterface as LibboxNetworkInterface
 
@@ -153,6 +154,7 @@ class RoadShieldVpnService :
             return
         }
         VpnRuntime.setState(ConnectionState.CONNECTING)
+        VpnRuntime.appendLog("vpn: starting libbox (${configJson.length} bytes, excluded=${profile.excludedPackages.size})")
         val previousServer = commandServer
         if (previousServer != null) {
             commandServer = null
@@ -189,11 +191,12 @@ class RoadShieldVpnService :
                 crashReportSource = "roadshield"
             }
         Libbox.setup(setup)
+        VpnRuntime.appendLog("vpn: libbox setup ok")
         val handler =
             object : CommandServerHandler {
                 override fun connectSSHAgent(): Int = 0
 
-                override fun getSystemProxyStatus(): SystemProxyStatus? = null
+                override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
 
                 override fun serviceReload() {}
 
@@ -209,7 +212,15 @@ class RoadShieldVpnService :
             }
         val server = Libbox.newCommandServer(handler, this)
         server.start()
-        server.startOrReloadService(configJson, null)
+        VpnRuntime.appendLog("vpn: command server started")
+        // Never pass null here: libbox v1.15 dereferences OverrideOptions without a nil check.
+        val overrideOptions =
+            OverrideOptions().apply {
+                autoRedirect = false
+                excludePackage = StringListIterator(excludedPackages)
+            }
+        server.startOrReloadService(configJson, overrideOptions)
+        VpnRuntime.appendLog("vpn: libbox service started")
         commandServer = server
     }
 
@@ -373,6 +384,7 @@ class RoadShieldVpnService :
         val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
         runCatching { tunInterface?.close() }
         tunInterface = pfd
+        VpnRuntime.appendLog("vpn: tun established fd=${pfd.fd} mtu=${if (options.mtu > 0) options.mtu else 1280}")
         return pfd.fd
     }
 
@@ -434,7 +446,7 @@ class RoadShieldVpnService :
         sourcePort: Int,
         destinationAddress: String?,
         destinationPort: Int,
-    ): ConnectionOwner? = null
+    ): ConnectionOwner = ConnectionOwner()
 
     override fun getInterfaces(): NetworkInterfaceIterator? {
         val result = mutableListOf<LibboxNetworkInterface>()
@@ -453,11 +465,17 @@ class RoadShieldVpnService :
                     val nif = interfaces.nextElement()
                     val up = runCatching { nif.isUp }.getOrDefault(false)
                     if (!up) continue
+                    val name = nif.name.orEmpty()
+                    if (name.isBlank()) continue
                     val addresses = mutableListOf<String>()
                     runCatching {
                         nif.interfaceAddresses.forEach { ifaceAddress ->
-                            val host = ifaceAddress.address?.hostAddress?.substringBefore('%') ?: return@forEach
-                            addresses += "$host/${ifaceAddress.networkPrefixLength}"
+                            val addr = ifaceAddress.address ?: return@forEach
+                            val host = addr.hostAddress?.substringBefore('%') ?: return@forEach
+                            if (host.isBlank()) return@forEach
+                            val maxBits = if (addr is Inet6Address) 128 else 32
+                            val prefix = ifaceAddress.networkPrefixLength.toInt()
+                            if (prefix in 0..maxBits) addresses += "$host/$prefix"
                         }
                     }
                     if (addresses.isEmpty()) {
@@ -466,13 +484,13 @@ class RoadShieldVpnService :
                             while (iterator.hasMoreElements()) {
                                 val address = iterator.nextElement()
                                 val host = address.hostAddress?.substringBefore('%') ?: continue
+                                if (host.isBlank()) continue
                                 val prefix = if (address is Inet4Address) 32 else 128
                                 addresses += "$host/$prefix"
                             }
                         }
                     }
                     if (addresses.isEmpty()) continue
-                    val name = nif.name.orEmpty()
                     val isActive = activeProperties?.interfaceName == name
                     val entry = LibboxNetworkInterface()
                     entry.setIndex(runCatching { nif.index }.getOrDefault(0))
@@ -527,7 +545,10 @@ class RoadShieldVpnService :
 
     override fun lookupSFTPServer(): String = ""
 
-    override fun lookupUser(name: String?): PlatformUser? = null
+    override fun lookupUser(name: String?): PlatformUser =
+        PlatformUser().apply {
+            username = name.orEmpty()
+        }
 
     override fun openShellSession(
         user: PlatformUser?,
