@@ -1,28 +1,51 @@
 package com.roadshield.app.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.roadshield.app.BuildConfig
+import com.roadshield.app.runtime.ConnectionState
 import com.roadshield.app.ui.screens.DashboardScreen
 import com.roadshield.app.ui.screens.RoutingScreen
+import com.roadshield.app.ui.screens.ServersScreen
 import com.roadshield.app.ui.screens.SettingsScreen
+import com.roadshield.app.ui.theme.RoadShieldGreen
+import com.roadshield.app.ui.theme.RoadShieldMuted
+import com.roadshield.app.ui.theme.RoadShieldYellow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -33,12 +56,56 @@ fun RoadShieldApp(
     onRequestBiometric: () -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
-    val titles = listOf("RoadShield • Главная", "Маршрутизация", "Каналы и настройки")
+    val state by vm.connectionState.collectAsState()
+    val titles = listOf("RoadShield", "Серверы и каналы", "Маршрутизация", "Настройки")
+    val dotColor =
+        when (state) {
+            ConnectionState.CONNECTED -> RoadShieldGreen
+            ConnectionState.CONNECTING, ConnectionState.SEARCHING -> RoadShieldYellow
+            ConnectionState.DISCONNECTED -> RoadShieldMuted
+        }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(titles[tab], style = MaterialTheme.typography.titleMedium) },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            titles[tab],
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                },
+                actions = {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.padding(end = 12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "v${BuildConfig.VERSION_NAME}",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                },
                 colors =
                     TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background,
@@ -47,24 +114,33 @@ fun RoadShieldApp(
             )
         },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp,
+            ) {
                 NavigationBarItem(
                     selected = tab == 0,
                     onClick = { tab = 0 },
                     icon = { Icon(Icons.Default.Home, contentDescription = "Главная") },
-                    label = { Text("Главная") },
+                    label = { Text("Главная", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { tab = 1 },
-                    icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Маршрутизация") },
-                    label = { Text("Маршруты") },
+                    icon = { Icon(Icons.Default.Star, contentDescription = "Серверы") },
+                    label = { Text("Серверы", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
+                    icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Маршруты") },
+                    label = { Text("Маршруты", fontSize = 11.sp) },
+                )
+                NavigationBarItem(
+                    selected = tab == 3,
+                    onClick = { tab = 3 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Настройки") },
-                    label = { Text("Настройки") },
+                    label = { Text("Настройки", fontSize = 11.sp) },
                 )
             }
         },
@@ -72,15 +148,24 @@ fun RoadShieldApp(
         val contentModifier = Modifier.padding(padding)
         when (tab) {
             0 ->
-                androidx.compose.foundation.layout.Box(contentModifier) {
-                    DashboardScreen(vm = vm, onConnectRequested = onConnectRequested, onOpenWifi = onOpenWifi)
+                Box(contentModifier) {
+                    DashboardScreen(
+                        vm = vm,
+                        onConnectRequested = onConnectRequested,
+                        onOpenWifi = onOpenWifi,
+                        onOpenServers = { tab = 1 },
+                    )
                 }
             1 ->
-                androidx.compose.foundation.layout.Box(contentModifier) {
+                Box(contentModifier) {
+                    ServersScreen(vm = vm)
+                }
+            2 ->
+                Box(contentModifier) {
                     RoutingScreen(vm = vm)
                 }
             else ->
-                androidx.compose.foundation.layout.Box(contentModifier) {
+                Box(contentModifier) {
                     SettingsScreen(vm = vm, onRequestBiometric = onRequestBiometric)
                 }
         }

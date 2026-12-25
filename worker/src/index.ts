@@ -20,7 +20,7 @@ import {
   normalizeUuid,
   parseProxyTarget,
   parseVlessHeader,
-  resolveFallbackProxyIp,
+  resolveFallbackProxyIps,
 } from "./vless";
 
 export interface Env {
@@ -56,12 +56,12 @@ export default {
         return new Response("Misconfigured server", { status: 500 });
       }
 
-      const fallbackProxyIp = resolveFallbackProxyIp(
+      const fallbackProxyIps = resolveFallbackProxyIps(
         extractProxyIpFromRequestUrl(request.url),
         env.PROXY_IP
       );
 
-      return await handleVlessOverWebSocket(request, configuredUuid, fallbackProxyIp);
+      return await handleVlessOverWebSocket(request, configuredUuid, fallbackProxyIps);
     } catch {
       return new Response("Internal error", {
         status: 500,
@@ -138,7 +138,8 @@ async function handleUpdateMirror(
 interface RemoteState {
   webSocket: WebSocket;
   vlessResponseHeader: Uint8Array;
-  fallbackProxyIp: string;
+  fallbackProxyIps: string[];
+  fallbackIndex: number;
   fallbackPort: number;
   socket: Socket | null;
   writer: WritableStreamDefaultWriter<Uint8Array> | null;
@@ -193,6 +194,7 @@ async function openRemote(
   port: number,
   initialData: Uint8Array
 ): Promise<boolean> {
+  let connectTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     const socket = connect({ hostname: host, port });
     const writer = socket.writable.getWriter();
@@ -201,9 +203,9 @@ async function openRemote(
     remote.headerSent = false;
     await Promise.race([
       socket.opened,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("connect timeout")), 4000)
-      ),
+      new Promise<never>((_, reject) => {
+        connectTimer = setTimeout(() => reject(new Error("connect timeout")), 3500);
+      }),
     ]);
     if (initialData.byteLength > 0) {
       await writer.write(initialData);
@@ -212,15 +214,34 @@ async function openRemote(
   } catch {
     await closeRemoteQuietly(remote);
     return false;
+  } finally {
+    if (connectTimer !== null) {
+      clearTimeout(connectTimer);
+    }
   }
 }
 
-async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Promise<void> {
+async function openNextFallback(remote: RemoteState): Promise<boolean> {
+  const retryPayload = concatBuffered(remote.buffered, remote.bufferedBytes);
+  while (remote.fallbackIndex < remote.fallbackProxyIps.length) {
+    const candidate = remote.fallbackProxyIps[remote.fallbackIndex++];
+    const target = parseProxyTarget(candidate, remote.fallbackPort);
+    if (!target) continue;
+    await closeRemoteQuietly(remote);
+    if (await openRemote(remote, target.host, target.port, retryPayload)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function startRemotePipe(remote: RemoteState): Promise<void> {
   const socket = remote.socket;
   if (!socket) return;
   let hasIncomingData = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  if (retryAllowed && remote.fallbackProxyIp) {
+  const hasMoreFallbacks = remote.fallbackIndex < remote.fallbackProxyIps.length;
+  if (hasMoreFallbacks) {
     retryTimer = setTimeout(() => {
       if (hasIncomingData) return;
       try {
@@ -228,7 +249,7 @@ async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Prom
       } catch {
         // ignore
       }
-    }, 4500);
+    }, 4000);
   }
   try {
     await socket.readable.pipeTo(
@@ -265,16 +286,9 @@ async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Prom
     }
   }
 
-  if (!hasIncomingData && retryAllowed && remote.fallbackProxyIp) {
-    const target = parseProxyTarget(remote.fallbackProxyIp, remote.fallbackPort);
-    if (target) {
-      await closeRemoteQuietly(remote);
-      const retryPayload = concatBuffered(remote.buffered, remote.bufferedBytes);
-      if (await openRemote(remote, target.host, target.port, retryPayload)) {
-        await startRemotePipe(remote, false);
-        return;
-      }
-    }
+  if (!hasIncomingData && !remote.closed && (await openNextFallback(remote))) {
+    await startRemotePipe(remote);
+    return;
   }
 
   remote.closed = true;
@@ -285,7 +299,7 @@ async function startRemotePipe(remote: RemoteState, retryAllowed: boolean): Prom
 async function handleVlessOverWebSocket(
   request: Request,
   expectedUuid: string,
-  fallbackProxyIp: string
+  fallbackProxyIps: string[]
 ): Promise<Response> {
   const webSocketPair = new WebSocketPair();
   const [client, server] = Object.values(webSocketPair);
@@ -347,7 +361,8 @@ async function handleVlessOverWebSocket(
           remote = {
             webSocket: server,
             vlessResponseHeader,
-            fallbackProxyIp,
+            fallbackProxyIps,
+            fallbackIndex: 0,
             fallbackPort: parsed.portRemote,
             socket: null,
             writer: null,
@@ -361,12 +376,8 @@ async function handleVlessOverWebSocket(
           }
 
           let connected = await openRemote(remote, parsed.addressRemote, parsed.portRemote, rawClientData);
-          if (!connected && fallbackProxyIp) {
-            const target = parseProxyTarget(fallbackProxyIp, parsed.portRemote);
-            if (target) {
-              const retryPayload = concatBuffered(remote.buffered, remote.bufferedBytes);
-              connected = await openRemote(remote, target.host, target.port, retryPayload);
-            }
+          if (!connected) {
+            connected = await openNextFallback(remote);
           }
           if (!connected || !remote.socket) {
             await closeRemoteQuietly(remote);
@@ -375,7 +386,7 @@ async function handleVlessOverWebSocket(
             safeCloseWebSocket(server);
             return;
           }
-          void startRemotePipe(remote, fallbackProxyIp.length > 0);
+          void startRemotePipe(remote);
         },
         close() {
           if (remote) {

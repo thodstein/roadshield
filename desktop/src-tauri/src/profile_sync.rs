@@ -500,6 +500,7 @@ mod tests {
             ai_guard_gemini: true,
             custom_proxy_domains: vec!["api.example.org".into()],
             custom_direct_domains: vec!["direct.example.org".into()],
+            ..ProfileInput::preview()
         }
     }
 

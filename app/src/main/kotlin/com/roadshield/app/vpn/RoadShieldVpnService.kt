@@ -34,7 +34,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import java.util.concurrent.atomic.AtomicBoolean
 import libbox.AutoRedirectHandler
 import libbox.AutoRedirectSession
 import libbox.BridgeOptions
@@ -118,6 +121,8 @@ class RoadShieldVpnService :
         startForegroundCompat(buildNotification("Подключение…", "Поиск маршрута"))
         val configPath = intent.getStringExtra(EXTRA_CONFIG_PATH)
         val profileJson = intent.getStringExtra(EXTRA_PROFILE_JSON)
+        val requestedChannel = intent.getStringExtra(EXTRA_ACTIVE_CHANNEL).orEmpty().ifBlank { "WARP + AmneziaWG → Cloudflare Worker" }
+        val requestedLatency = intent.getLongExtra(EXTRA_ACTIVE_LATENCY_MS, -1L).takeIf { it >= 0L }
         if (configPath == null || profileJson == null) {
             VpnRuntime.setState(ConnectionState.CONNECTING)
             failAndStop("Не передана конфигурация sing-box")
@@ -129,7 +134,6 @@ class RoadShieldVpnService :
             failAndStop("Некорректный профиль RoadShield")
             return
         }
-        excludedPackages = profile.excludedPackages
         val configFile = java.io.File(configPath)
         val configJson = runCatching { configFile.readText() }.getOrNull()
         // The generated config contains runtime secrets; keep it in memory only, never on disk.
@@ -139,7 +143,7 @@ class RoadShieldVpnService :
                 // A duplicate start intent can arrive after the first one consumed its config file.
                 VpnRuntime.appendLog("vpn: duplicate connect ignored (config already consumed)")
                 if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-                    updateNotification("Подключено", "Активный канал: WARP + AmneziaWG")
+                    updateNotification("Подключено", "Активный канал: $requestedChannel")
                 }
                 return
             }
@@ -150,49 +154,63 @@ class RoadShieldVpnService :
         if (commandServer != null && configJson == lastConfigJson) {
             VpnRuntime.appendLog("vpn: duplicate connect ignored (same config)")
             if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-                updateNotification("Подключено", "Активный канал: WARP + AmneziaWG")
+                updateNotification("Подключено", "Активный канал: $requestedChannel")
             }
             return
         }
+        excludedPackages = profile.excludedPackages
         VpnRuntime.setState(ConnectionState.CONNECTING)
-        VpnRuntime.appendLog("vpn: starting libbox (${configJson.length} bytes, excluded=${profile.excludedPackages.size})")
-        val previousServer = commandServer
-        if (previousServer != null) {
-            commandServer = null
-            runCatching { previousServer.closeService() }
-            runCatching { previousServer.close() }
+        VpnRuntime.appendLog("vpn: starting libbox (${configJson.length} bytes, excluded=${profile.excludedPackages.size}, channel=$requestedChannel)")
+        scope.launch(Dispatchers.IO) {
+            connectMutex.withLock {
+                val previousServer = commandServer
+                if (previousServer != null) {
+                    commandServer = null
+                    runCatching { previousServer.closeService() }
+                    runCatching { previousServer.close() }
+                }
+                try {
+                    startLibbox(configJson)
+                } catch (err: Throwable) {
+                    VpnRuntime.appendLog("vpn: libbox start failed: ${err.javaClass.simpleName}: ${err.message}")
+                    failAndStop("Ошибка запуска sing-box: ${err.message ?: err.javaClass.simpleName}")
+                    return@withLock
+                }
+                lastConfigJson = configJson
+                VpnRuntime.resetTraffic()
+                VpnRuntime.setActiveChannel(requestedChannel, requestedLatency)
+                VpnRuntime.setState(ConnectionState.CONNECTED)
+                VpnRuntime.appendLog("vpn: libbox started ($requestedChannel)")
+                val statusLabel = if (requestedLatency != null) "$requestedChannel • ${requestedLatency} мс" else requestedChannel
+                updateNotification("Подключено", "Активный канал: $statusLabel")
+                startPacServerIfNeeded(profile)
+                startStatsLoop(statusLabel)
+            }
         }
-        try {
-            startLibbox(configJson)
-        } catch (err: Throwable) {
-            VpnRuntime.appendLog("vpn: libbox start failed: ${err.javaClass.simpleName}: ${err.message}")
-            failAndStop("Ошибка запуска sing-box: ${err.message ?: err.javaClass.simpleName}")
-            return
-        }
-        lastConfigJson = configJson
-        VpnRuntime.setActiveChannel("WARP + AmneziaWG → Cloudflare Worker")
-        VpnRuntime.setState(ConnectionState.CONNECTED)
-        VpnRuntime.appendLog("vpn: libbox started")
-        updateNotification("Подключено", "Активный канал: WARP + AmneziaWG")
-        startPacServerIfNeeded(profile)
-        startStatsLoop()
     }
 
     private fun startLibbox(configJson: String) {
-        val setup =
-            SetupOptions().apply {
-                basePath = filesDir.absolutePath
-                workingPath = filesDir.absolutePath
-                tempPath = cacheDir.absolutePath
-                fixAndroidStack = true
-                logMaxLines = 500
-                debug = false
-                appVersion = BuildConfig.VERSION_NAME
-                appMarketingVersion = BuildConfig.VERSION_NAME
-                crashReportSource = "roadshield"
+        if (libboxInitialized.compareAndSet(false, true)) {
+            val setup =
+                SetupOptions().apply {
+                    basePath = filesDir.absolutePath
+                    workingPath = filesDir.absolutePath
+                    tempPath = cacheDir.absolutePath
+                    fixAndroidStack = true
+                    logMaxLines = 500
+                    debug = false
+                    appVersion = BuildConfig.VERSION_NAME
+                    appMarketingVersion = BuildConfig.VERSION_NAME
+                    crashReportSource = "roadshield"
+                }
+            try {
+                Libbox.setup(setup)
+                VpnRuntime.appendLog("vpn: libbox setup ok")
+            } catch (err: Throwable) {
+                libboxInitialized.set(false)
+                throw err
             }
-        Libbox.setup(setup)
-        VpnRuntime.appendLog("vpn: libbox setup ok")
+        }
         val handler =
             object : CommandServerHandler {
                 override fun connectSSHAgent(): Int = 0
@@ -245,7 +263,7 @@ class RoadShieldVpnService :
         }
     }
 
-    private fun startStatsLoop() {
+    private fun startStatsLoop(channelLabel: String) {
         statsJob?.cancel()
         val uid = Process.myUid()
         var lastRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
@@ -257,10 +275,13 @@ class RoadShieldVpnService :
                     val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
                     val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
                     if (rx >= lastRx && tx >= lastTx) {
-                        VpnRuntime.updateTraffic(tx - lastTx, rx - lastRx)
+                        VpnRuntime.updateTraffic(tx - lastTx, rx - lastRx, intervalSeconds = 2L)
                     }
                     lastRx = rx
                     lastTx = tx
+                    if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                        updateNotification("Подключено", channelLabel)
+                    }
                 }
             }
     }
@@ -334,6 +355,9 @@ class RoadShieldVpnService :
                 .setSession("RoadShield")
                 .setMtu(if (options.mtu > 0) options.mtu else 1280)
                 .setBlocking(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { builder.setMetered(false) }
+        }
         var hasV4 = false
         var hasV6 = false
         forEachRoute(options.inet4Address) { prefix ->
@@ -372,15 +396,18 @@ class RoadShieldVpnService :
             runCatching { builder.addDnsServer(dns) }
         }
         if (dnsCount == 0) builder.addDnsServer("77.88.8.8")
-        val disallowed = LinkedHashSet<String>(excludedPackages)
-        forEachString(options.excludePackage) { disallowed += it }
-        disallowed.forEach { pkg -> runCatching { builder.addDisallowedApplication(pkg) } }
         var allowedCount = 0
         forEachString(options.includePackage) { pkg ->
             if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) allowedCount++
         }
         if (allowedCount > 0) {
             runCatching { builder.allowBypass() }
+        } else {
+            val disallowed = LinkedHashSet<String>(excludedPackages)
+            forEachString(options.excludePackage) { disallowed += it }
+            // Keep our own app outside TUN so direct IP audits and sockets never loop.
+            disallowed += packageName
+            disallowed.forEach { pkg -> runCatching { builder.addDisallowedApplication(pkg) } }
         }
         val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
         runCatching { tunInterface?.close() }
@@ -802,20 +829,28 @@ class RoadShieldVpnService :
         const val ACTION_FIX = "com.roadshield.app.action.FIX"
         const val EXTRA_CONFIG_PATH = "config_path"
         const val EXTRA_PROFILE_JSON = "profile_json"
+        const val EXTRA_ACTIVE_CHANNEL = "active_channel"
+        const val EXTRA_ACTIVE_LATENCY_MS = "active_latency_ms"
         const val CHANNEL_ID = "roadshield_vpn"
         const val NOTIFICATION_ID = 1201
 
+        private val connectMutex = Mutex()
+        private val libboxInitialized = AtomicBoolean(false)
         private val json = Json { ignoreUnknownKeys = true }
 
         fun connectIntent(
             context: Context,
             configPath: String,
             profileJson: String,
+            activeChannel: String = "",
+            activeLatencyMs: Long? = null,
         ): Intent =
             Intent(context, RoadShieldVpnService::class.java)
                 .setAction(ACTION_CONNECT)
                 .putExtra(EXTRA_CONFIG_PATH, configPath)
                 .putExtra(EXTRA_PROFILE_JSON, profileJson)
+                .putExtra(EXTRA_ACTIVE_CHANNEL, activeChannel)
+                .putExtra(EXTRA_ACTIVE_LATENCY_MS, activeLatencyMs ?: -1L)
 
         fun disconnectIntent(context: Context): Intent = Intent(context, RoadShieldVpnService::class.java).setAction(ACTION_DISCONNECT)
     }

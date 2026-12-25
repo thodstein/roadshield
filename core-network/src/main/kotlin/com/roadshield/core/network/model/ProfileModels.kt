@@ -107,9 +107,38 @@ data class WorkerConfig(
     val uuid: String = "",
     val domain: String = "",
     val proxyIp: String = "",
+    val backupProxyIps: List<String> = emptyList(),
 ) {
     val webSocketPath: String
-        get() = "/?ed=2048&proxyip=$proxyIp:443"
+        get() {
+            val all =
+                buildList {
+                    if (proxyIp.isNotBlank()) add(formatProxyTarget(proxyIp))
+                    backupProxyIps.forEach { ip ->
+                        if (ip.isNotBlank()) add(formatProxyTarget(ip))
+                    }
+                }.distinct().take(5)
+            val query = all.joinToString(",")
+            return "/?ed=2048&proxyip=$query"
+        }
+
+    fun withProxyOverride(
+        primaryProxyIp: String,
+        fallbacks: List<String> = emptyList(),
+    ): WorkerConfig = copy(proxyIp = primaryProxyIp, backupProxyIps = fallbacks.filterNot { it.equals(primaryProxyIp, true) })
+
+    private fun formatProxyTarget(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.contains(':') && !trimmed.startsWith('[')) {
+            trimmed
+        } else if (trimmed.endsWith("]")) {
+            "$trimmed:443"
+        } else if (trimmed.contains(':')) {
+            trimmed
+        } else {
+            "$trimmed:443"
+        }
+    }
 
     fun validate(): List<String> {
         val problems = mutableListOf<String>()
@@ -122,6 +151,9 @@ data class WorkerConfig(
         if (server.any { it.isWhitespace() || it in "/?#" }) problems += "Worker server must be a hostname or IP without path/query"
         if (domain.any { it.isWhitespace() || it in "/?#" }) problems += "Worker domain must be a hostname without path/query"
         if (proxyIp.any { it.isWhitespace() || it in "/?#&" }) problems += "Worker ProxyIP must be host[:port] without query characters"
+        backupProxyIps.forEach { ip ->
+            if (ip.any { it.isWhitespace() || it in "/?#&," }) problems += "Worker backup ProxyIP is invalid: $ip"
+        }
         return problems
     }
 }
@@ -190,7 +222,43 @@ data class RoadShieldProfile(
     val customDomains: List<CustomDomainRule> = emptyList(),
     /** Android packages excluded from the VPN (Per-App Split Tunneling, VpnService.addDisallowedApplication). */
     val excludedPackages: List<String> = emptyList(),
+    /** Selected regional ProxyIP relay preset IDs from [CleanServerCatalog.WORKER_RELAYS]. */
+    val extraWorkerRelays: List<String> = emptyList(),
+    /** User-imported external servers (VLESS Reality, Hysteria2, Trojan, SS, WireGuard/AWG). */
+    val customServers: List<CustomServerNode> = emptyList(),
+    /** Empty string means automatic urltest (`primary-auto-out`); otherwise preferred outbound tag. */
+    val preferredServerTag: String = "",
+    /** UI theme preference (dark mode by default per TZ §8). */
+    val darkTheme: Boolean = true,
 ) {
+    fun hasValidWarp(): Boolean = warp.validate().isEmpty()
+
+    fun hasValidWorker(): Boolean = worker.validate().isEmpty()
+
+    fun activeCustomServers(): List<CustomServerNode> = customServers.filter { it.enabled && it.validate().isEmpty() }
+
+    /**
+     * Relaxed validation for runtime connection: at least one proxy channel (WARP, Worker, or an
+     * enabled custom server) must be valid so the user can connect even if WARP registration or
+     * Worker setup is unavailable in the current network.
+     */
+    fun validateForRuntime(): List<String> {
+        val problems = mutableListOf<String>()
+        if (clashApiSecret.isBlank()) problems += "Clash API secret is empty"
+        if (hotspotEnabled) problems += hotspot.validate()
+        if (smartDns.dohHost.isNotBlank()) problems += smartDns.validate()
+        if (!hasValidWarp() && !hasValidWorker() && activeCustomServers().isEmpty()) {
+            problems += "Настройте хотя бы один канал (WARP, Cloudflare Worker или пользовательский сервер)"
+        }
+        if (youtubeChannel != OutboundChannel.WARP && youtubeChannel != OutboundChannel.DIRECT) {
+            problems += "youtube-out must be WARP or DIRECT (never Cloudflare Worker)"
+        }
+        customDomains.forEach { rule ->
+            if (!DOMAIN_REGEX.matches(rule.domain)) problems += "invalid custom domain: ${rule.domain}"
+        }
+        return problems
+    }
+
     fun validate(): List<String> {
         val problems = mutableListOf<String>()
         if (clashApiSecret.isBlank()) problems += "Clash API secret is empty"

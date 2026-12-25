@@ -27,6 +27,38 @@ type ScanResult = {
 };
 type Preset = { jc: number; jmin: number; jmax: number; s1: number; s2: number; h1: number; h2: number; h3: number; h4: number };
 type SrsResult = { updated_tags: string[]; failed_tags: string[]; last_updated_epoch_ms: number };
+type ServerPing = { tag: string; reachable: boolean; latency_ms: number; detail: string };
+type RelayPreset = { id: string; name: string; region: string; proxy_ip: string; description: string; outbound_tag: string };
+type SmartDnsPreset = { host: string; title: string; description: string };
+type CleanCatalog = { relays: RelayPreset[]; edge_ips: string[]; smart_dns: SmartDnsPreset[] };
+type QuarantineEntry = { address: string; reason: string; expires_at_ms: number };
+type NetworkProfile = { key: string; best_channel: string; udp_blocked: boolean; endpoint: string | null };
+type CustomServerNode = {
+  id: string;
+  name: string;
+  protocol: "vless_reality" | "vless_ws" | "hysteria2" | "trojan" | "shadowsocks" | "wireguard";
+  server: string;
+  port: number;
+  enabled: boolean;
+  region?: string;
+  uuid_or_password?: string;
+  sni?: string;
+  flow?: string;
+  public_key?: string;
+  short_id?: string;
+  fingerprint?: string;
+  ws_path?: string;
+  ws_host?: string;
+  obfs_type?: string;
+  obfs_password?: string;
+  ss_method?: string;
+  wg_private_key?: string;
+  wg_peer_public_key?: string;
+  wg_address_v4?: string;
+  wg_address_v6?: string;
+  wg_reserved?: number[];
+};
+
 type ProfileForm = {
   clash_secret: string;
   warp_private_key: string;
@@ -45,6 +77,9 @@ type ProfileForm = {
   hotspot_user: string;
   hotspot_password: string;
   youtube_channel: string;
+  telegram_channel: string;
+  claude_channel: string;
+  ai_general_channel: string;
   process_proxy: string;
   process_direct: string;
   full_tunnel_mode: boolean;
@@ -53,6 +88,10 @@ type ProfileForm = {
   ai_guard_gemini: boolean;
   custom_proxy_domains: string;
   custom_direct_domains: string;
+  extra_worker_relays: string[];
+  backup_proxy_ips: string[];
+  custom_servers: CustomServerNode[];
+  preferred_server_tag: string;
 };
 
 const initialStatus: TunnelStatus = {
@@ -64,12 +103,38 @@ const initialStatus: TunnelStatus = {
   uptime_seconds: 0,
 };
 
+const protocolBadge = (proto: CustomServerNode["protocol"]) => {
+  switch (proto) {
+    case "vless_reality": return "REALITY";
+    case "vless_ws": return "WS+TLS";
+    case "hysteria2": return "HY2";
+    case "trojan": return "TROJAN";
+    case "shadowsocks": return "SS";
+    case "wireguard": return "WG";
+  }
+};
+
+const customTag = (id: string) =>
+  `custom-${id.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "node"}`;
+
+const toCsv = (value: unknown): string => {
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean).join(", ");
+  if (typeof value === "string") return value;
+  return "";
+};
+
+const formatTimer = (secs: number) => {
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+};
+
 export default function App() {
-  const [tab, setTab] = useState<"home" | "diag" | "sync" | "profile">("home");
+  const [tab, setTab] = useState<"home" | "servers" | "routes" | "settings">("home");
   const [profile, setProfile] = useState<ProfileForm>({
     clash_secret: "",
     warp_private_key: "",
-    warp_ipv6: "2606:4700:110:8a36:df92:102a:9602:fa18",
+    warp_ipv6: "",
     warp_server: "162.159.192.1",
     warp_port: 2408,
     reserved: [0, 0, 0],
@@ -84,7 +149,10 @@ export default function App() {
     hotspot_user: "rsuser",
     hotspot_password: "",
     youtube_channel: "warp-amnezia-out",
-    process_proxy: "antigravity.exe",
+    telegram_channel: "warp-amnezia-out",
+    claude_channel: "cf-worker-vless-out",
+    ai_general_channel: "primary-auto-out",
+    process_proxy: "Antigravity.exe",
     process_direct: "",
     full_tunnel_mode: false,
     data_saver_enabled: true,
@@ -92,9 +160,14 @@ export default function App() {
     ai_guard_gemini: true,
     custom_proxy_domains: "",
     custom_direct_domains: "",
+    extra_worker_relays: [],
+    backup_proxy_ips: [],
+    custom_servers: [],
+    preferred_server_tag: "",
   });
   const [profileSaved, setProfileSaved] = useState(false);
   const [status, setStatus] = useState<TunnelStatus>(initialStatus);
+  const [serviceOnline, setServiceOnline] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [health, setHealth] = useState<HealthItem[]>([]);
@@ -102,12 +175,21 @@ export default function App() {
   const [audit, setAudit] = useState<AuditResult | null>(null);
   const [sniffer, setSniffer] = useState<Sniffed[]>([]);
   const [scan, setScan] = useState<ScanResult | null>(null);
+  const [edgePings, setEdgePings] = useState<ServerPing[]>([]);
+  const [pings, setPings] = useState<Record<string, ServerPing>>({});
+  const [catalog, setCatalog] = useState<CleanCatalog>({ relays: [], edge_ips: [], smart_dns: [] });
   const [preset, setPreset] = useState<Preset | null>(null);
   const [srs, setSrs] = useState<SrsResult | null>(null);
+  const [uriInput, setUriInput] = useState("");
+  const [newDomain, setNewDomain] = useState("");
+  const [newDomainRoute, setNewDomainRoute] = useState<"PROXY" | "DIRECT">("PROXY");
+  const [quarantine, setQuarantine] = useState<QuarantineEntry[]>([]);
+  const [netProfiles, setNetProfiles] = useState<NetworkProfile[]>([]);
+  const [coreLogs, setCoreLogs] = useState<string[]>([]);
+  const [showLogs, setShowLogs] = useState(false);
+  const [showSecrets, setShowSecrets] = useState(false);
   const [backupPassword, setBackupPassword] = useState("");
-  const [backupPayload, setBackupPayload] = useState(
-    JSON.stringify([{ key: "domains", value: ["claude.ai"], updated_at: Date.now() }], null, 2),
-  );
+  const [backupPayload, setBackupPayload] = useState("");
   const [backupBlob, setBackupBlob] = useState("");
   const [peerHost, setPeerHost] = useState("192.168.43.1");
   const [syncPin, setSyncPin] = useState("");
@@ -116,11 +198,58 @@ export default function App() {
   const [syncResult, setSyncResult] = useState("");
   const [peers, setPeers] = useState<{ fullname: string; addresses: string[]; port: number; version: string | null }[]>([]);
 
+  const parseLoadedProfile = useCallback((raw: string, prev: ProfileForm): ProfileForm => {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      ...prev,
+      clash_secret: String(parsed.clash_secret ?? prev.clash_secret),
+      warp_private_key: String(parsed.warp_private_key ?? prev.warp_private_key),
+      warp_ipv6: String(parsed.warp_ipv6 ?? prev.warp_ipv6),
+      warp_server: String(parsed.warp_server ?? prev.warp_server),
+      warp_port: Number(parsed.warp_port ?? prev.warp_port),
+      reserved: (Array.isArray(parsed.reserved) && parsed.reserved.length === 3
+        ? parsed.reserved.map((n) => Number(n))
+        : prev.reserved) as [number, number, number],
+      jc: Number(parsed.jc ?? prev.jc),
+      jmin: Number(parsed.jmin ?? prev.jmin),
+      jmax: Number(parsed.jmax ?? prev.jmax),
+      worker_server: String(parsed.worker_server ?? prev.worker_server),
+      worker_uuid: String(parsed.worker_uuid ?? prev.worker_uuid),
+      worker_domain: String(parsed.worker_domain ?? prev.worker_domain),
+      proxy_ip: String(parsed.proxy_ip ?? prev.proxy_ip),
+      smart_dns_host: String(parsed.smart_dns_host ?? prev.smart_dns_host),
+      hotspot_user: String(parsed.hotspot_user ?? prev.hotspot_user),
+      hotspot_password: String(parsed.hotspot_password ?? prev.hotspot_password),
+      youtube_channel: String(parsed.youtube_channel ?? prev.youtube_channel),
+      telegram_channel: String(parsed.telegram_channel ?? prev.telegram_channel),
+      claude_channel: String(parsed.claude_channel ?? prev.claude_channel),
+      ai_general_channel: String(parsed.ai_general_channel ?? prev.ai_general_channel),
+      process_proxy: toCsv(parsed.process_proxy),
+      process_direct: toCsv(parsed.process_direct),
+      full_tunnel_mode: Boolean(parsed.full_tunnel_mode ?? prev.full_tunnel_mode),
+      data_saver_enabled: Boolean(parsed.data_saver_enabled ?? prev.data_saver_enabled),
+      ai_guard_openai: Boolean(parsed.ai_guard_openai ?? prev.ai_guard_openai),
+      ai_guard_gemini: Boolean(parsed.ai_guard_gemini ?? prev.ai_guard_gemini),
+      custom_proxy_domains: toCsv(parsed.custom_proxy_domains),
+      custom_direct_domains: toCsv(parsed.custom_direct_domains),
+      extra_worker_relays: Array.isArray(parsed.extra_worker_relays) ? (parsed.extra_worker_relays as string[]) : [],
+      backup_proxy_ips: Array.isArray(parsed.backup_proxy_ips) ? (parsed.backup_proxy_ips as string[]) : [],
+      custom_servers: Array.isArray(parsed.custom_servers) ? (parsed.custom_servers as CustomServerNode[]) : [],
+      preferred_server_tag: String(parsed.preferred_server_tag ?? ""),
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       setStatus(await invoke<TunnelStatus>("get_status"));
       setProfileSaved(await invoke<boolean>("profile_configured"));
       setHelloLock(await invoke<boolean>("hello_lock_state"));
+      try {
+        await invoke<string>("ping_service");
+        setServiceOnline(true);
+      } catch {
+        setServiceOnline(false);
+      }
     } catch (err) {
       setMessage(`Нет связи с ядром Tauri: ${String(err)}`);
     }
@@ -128,9 +257,15 @@ export default function App() {
 
   useEffect(() => {
     void refresh();
+    void invoke<CleanCatalog>("get_clean_catalog").then(setCatalog).catch(() => {});
+    void invoke<QuarantineEntry[]>("get_quarantine").then(setQuarantine).catch(() => {});
+    void invoke<NetworkProfile[]>("get_network_profiles").then(setNetProfiles).catch(() => {});
+    void invoke<string>("load_profile")
+      .then((raw) => setProfile((prev) => parseLoadedProfile(raw, prev)))
+      .catch(() => {});
     const timer = setInterval(() => void refresh(), 3000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, parseLoadedProfile]);
 
   const run = async (label: string, action: () => Promise<void>) => {
     setBusy(true);
@@ -142,6 +277,26 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const buildPayload = (p: ProfileForm) => ({
+    ...p,
+    process_proxy: p.process_proxy.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
+    process_direct: p.process_direct.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
+    custom_proxy_domains: p.custom_proxy_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+    custom_direct_domains: p.custom_direct_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+  });
+
+  const persistProfile = async (next: ProfileForm, notice?: string) => {
+    setProfile(next);
+    const savedMsg = await invoke<string>("save_profile", { profileJson: JSON.stringify(buildPayload(next)) });
+    setProfileSaved(true);
+    if (notice) setMessage(notice);
+    else setMessage(savedMsg);
+  };
+
+  const setField = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
+    setProfile((prev) => ({ ...prev, [key]: value }));
   };
 
   const toggleTunnel = () =>
@@ -159,11 +314,8 @@ export default function App() {
   const runHealth = () =>
     run("Светофор", async () => {
       setHealth(await invoke<HealthItem[]>("check_health"));
-    });
-
-  const runClaudeSafety = () =>
-    run("Claude Safety", async () => {
       setClaude(await invoke<ClaudeSafety>("check_claude_safety"));
+      setQuarantine(await invoke<QuarantineEntry[]>("get_quarantine"));
     });
 
   const runAudit = () =>
@@ -176,14 +328,59 @@ export default function App() {
       setSniffer(await invoke<Sniffed[]>("fetch_sniffer", { clashSecret: "" }));
     });
 
+  const addDomain = (domain: string, route: "PROXY" | "DIRECT") =>
+    run("Домен", async () => {
+      const msg = await invoke<string>("add_custom_domain", { domain, route });
+      const raw = await invoke<string>("load_profile");
+      setProfile((prev) => parseLoadedProfile(raw, prev));
+      setMessage(msg);
+      if (domain === newDomain) setNewDomain("");
+    });
+
+  const runPingAll = () =>
+    run("Пинг серверов", async () => {
+      const results = await invoke<ServerPing[]>("ping_servers", {
+        warpServer: profile.warp_server,
+        warpPort: profile.warp_port,
+        workerServer: profile.worker_server,
+        customServers: profile.custom_servers,
+      });
+      const map: Record<string, ServerPing> = {};
+      for (const item of results) map[item.tag] = item;
+      setPings(map);
+      const alive = results.filter((r) => r.reachable).length;
+      setMessage(`Доступно серверов: ${alive}/${results.length}`);
+    });
+
+  const runEdgeScan = () =>
+    run("Сканер Edge IP", async () => {
+      const results = await invoke<ServerPing[]>("scan_edge_ips");
+      setEdgePings(results);
+      const best = results.find((r) => r.reachable);
+      if (best) {
+        const next = { ...profile, worker_server: best.tag };
+        if (profileSaved) {
+          await persistProfile(next, `Лучший Edge IP: ${best.tag} (${best.latency_ms} мс)`);
+        } else {
+          setProfile(next);
+          setMessage(`Лучший Edge IP: ${best.tag} (${best.latency_ms} мс)`);
+        }
+      } else {
+        setMessage("Рабочие Cloudflare Edge IP не найдены");
+      }
+    });
+
   const runScan = () =>
     run("Сканер WARP", async () => {
-      setScan(await invoke<ScanResult>("scan_warp_endpoints", { quarantined: [] }));
+      const qAddrs = quarantine.map((q) => q.address);
+      setScan(await invoke<ScanResult>("scan_warp_endpoints", { quarantined: qAddrs }));
     });
 
   const runPreset = () =>
     run("Пресет AmneziaWG", async () => {
-      setPreset(await invoke<Preset>("regenerate_amnezia_preset"));
+      const p = await invoke<Preset>("regenerate_amnezia_preset");
+      setPreset(p);
+      setProfile((prev) => ({ ...prev, jc: p.jc, jmin: p.jmin, jmax: p.jmax }));
     });
 
   const runSrs = () =>
@@ -191,534 +388,647 @@ export default function App() {
       setSrs(await invoke<SrsResult>("update_srs", { targetDir: "rules" }));
     });
 
-  const hello = () =>
-    run("Windows Hello", async () => {
-      const ok = await invoke<boolean>("verify_windows_hello");
-      setMessage(ok ? "Windows Hello подтверждён" : "Windows Hello недоступен или отменён");
-    });
-
-  const enableHelloLock = () =>
-    run("Windows Hello", async () => {
-      setMessage(await invoke<string>("enable_hello_lock"));
-      setHelloLock(true);
-    });
-
-  const disableHelloLock = () =>
-    run("Windows Hello", async () => {
-      setMessage(await invoke<string>("disable_hello_lock"));
-      setHelloLock(false);
-    });
-
-  const generateSyncPin = () =>
-    run("PIN", async () => {
-      setSyncPin(await invoke<string>("generate_sync_pin"));
-    });
-
-  const createBackup = () =>
-    run("Создание .rshield", async () => {
-      setBackupBlob(await invoke<string>("create_rshield_backup", { payloadJson: backupPayload, password: backupPassword }));
-      setMessage("Контейнер .rshield создан (base64)");
-    });
-
-  const openBackup = () =>
-    run("Открытие .rshield", async () => {
-      setBackupPayload(await invoke<string>("open_rshield_backup", { containerB64: backupBlob, password: backupPassword }));
-      setMessage("Контейнер .rshield расшифрован");
-    });
-
-  const syncAsServer = () =>
-    run("Синхронизация (ожидание)", async () => {
-      if (!/^\d{6}$/.test(syncPin)) {
-        setMessage("Введите или сгенерируйте 6-значный PIN");
-        return;
-      }
-      try {
-        const result = await invoke<unknown>("sync_as_server", { timeoutSecs: 60, pin: syncPin });
-        setSyncResult(JSON.stringify(result, null, 2));
-        setMessage("Синхронизация с телефоном завершена");
-      } finally {
-        // One-time PIN: never reuse it after a server session, even on error/timeout.
-        try {
-          setSyncPin(await invoke<string>("generate_sync_pin"));
-        } catch {
-          setSyncPin("");
-        }
+  const toggleRelay = (relay: RelayPreset) =>
+    run("Региональный релей", async () => {
+      const exists = profile.extra_worker_relays.includes(relay.id);
+      const nextRelays = exists
+        ? profile.extra_worker_relays.filter((id) => id !== relay.id)
+        : [...profile.extra_worker_relays, relay.id];
+      const backups = catalog.relays
+        .filter((r) => nextRelays.includes(r.id) && r.proxy_ip.toLowerCase() !== profile.proxy_ip.toLowerCase())
+        .map((r) => r.proxy_ip);
+      const next: ProfileForm = {
+        ...profile,
+        extra_worker_relays: nextRelays,
+        backup_proxy_ips: backups,
+        preferred_server_tag: exists && profile.preferred_server_tag === relay.outbound_tag ? "" : profile.preferred_server_tag,
+      };
+      if (profileSaved) {
+        await persistProfile(next, `${exists ? "Отключён" : "Добавлен"} сервер: ${relay.name}`);
+      } else {
+        setProfile(next);
       }
     });
 
-  const syncAsClient = () =>
-    run("Синхронизация с ПК", async () => {
-      if (!/^\d{6}$/.test(syncPin)) {
-        setMessage("Введите 6-значный PIN, показанный на втором устройстве");
-        return;
+  const importUris = () =>
+    run("Импорт серверов", async () => {
+      const res = await invoke<{ nodes: CustomServerNode[]; errors: string[] }>("import_server_uris", { rawText: uriInput });
+      const merged = [
+        ...profile.custom_servers.filter((old) => !res.nodes.some((n) => n.id === old.id)),
+        ...res.nodes,
+      ];
+      const next = { ...profile, custom_servers: merged };
+      setUriInput("");
+      if (profileSaved) {
+        await persistProfile(next, `Импортировано серверов: ${res.nodes.length}`);
+      } else {
+        setProfile(next);
+        setMessage(`Импортировано серверов: ${res.nodes.length} (сохраните профиль)`);
       }
-      try {
-        const result = await invoke<unknown>("sync_as_client", { host: peerHost, pin: syncPin });
-        setSyncResult(JSON.stringify(result, null, 2));
-        setMessage("Синхронизация с ПК завершена");
-      } finally {
-        setSyncPin("");
-      }
     });
 
-  const forgetSyncPeer = () => {
-    const confirmed = window.confirm(
-      "Забыть доверенное устройство? После этого нужно также сбросить доверие на телефоне или пересопрячь заново.",
-    );
-    if (!confirmed) {
-      return;
-    }
-    void run("Забыть устройство", async () => {
-      setMessage(await invoke<string>("forget_sync_peer"));
-      setSyncResult("");
-      setSyncPin("");
-      setShowPin(false);
-    });
-  };
-
-  const discoverPeers = () =>
-    run("Поиск устройств (mDNS)", async () => {
-      const found = await invoke<{ fullname: string; addresses: string[]; port: number; version: string | null }[]>(
-        "discover_sync_peers",
-        { timeoutMs: 5000 },
-      );
-      setPeers(found);
-      setMessage(found.length > 0 ? `Найдено устройств: ${found.length}` : "Устройства RoadShield в сети не найдены");
+  const removeServer = (id: string) =>
+    run("Удаление сервера", async () => {
+      const tag = customTag(id);
+      const next = {
+        ...profile,
+        custom_servers: profile.custom_servers.filter((n) => n.id !== id),
+        preferred_server_tag: profile.preferred_server_tag === tag ? "" : profile.preferred_server_tag,
+      };
+      if (profileSaved) await persistProfile(next, "Сервер удалён");
+      else setProfile(next);
     });
 
-  const enableProxy = (mode: "Pac" | "Full" | "EnvOnly") =>
-    run("Системный прокси", async () => {
-      setMessage(await invoke<string>("set_system_proxy", { mode }));
+  const selectPreferred = (tag: string) =>
+    run("Выбор узла", async () => {
+      const next = { ...profile, preferred_server_tag: tag };
+      if (profileSaved) await persistProfile(next, tag ? `Выбран узел: ${tag}` : "Выбран авто-режим");
+      else setProfile(next);
     });
 
-  const disableProxy = () =>
-    run("Отключение прокси", async () => {
-      setMessage(await invoke<string>("clear_system_proxy"));
+  const refreshLogs = () =>
+    run("Логи ядра", async () => {
+      setCoreLogs(await invoke<string[]>("get_core_logs"));
+      setShowLogs(true);
     });
 
-  const setField = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
-    setProfile((prev) => ({ ...prev, [key]: value }));
-  };
-
-  const payloadToSend = () => ({
-    ...profile,
-    process_proxy: profile.process_proxy.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
-    process_direct: profile.process_direct.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
-    custom_proxy_domains: profile.custom_proxy_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
-    custom_direct_domains: profile.custom_direct_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
-  });
-
-  const saveProfile = () =>
-    run("Сохранение профиля", async () => {
-      const result = await invoke<string>("save_profile", { profileJson: JSON.stringify(payloadToSend()) });
-      setProfileSaved(true);
-      setMessage(result);
-    });
+  const saveProfile = () => run("Сохранение профиля", async () => persistProfile(profile));
 
   const loadProfile = () =>
     run("Загрузка профиля", async () => {
       const raw = await invoke<string>("load_profile");
-      const parsed = JSON.parse(raw) as Partial<ProfileForm>;
-      setProfile((prev) => ({
-        ...prev,
-        ...parsed,
-        reserved: parsed.reserved ?? prev.reserved,
-        process_proxy: parsed.process_proxy ?? prev.process_proxy,
-        process_direct: parsed.process_direct ?? prev.process_direct,
-        custom_proxy_domains: parsed.custom_proxy_domains ?? prev.custom_proxy_domains,
-        custom_direct_domains: parsed.custom_direct_domains ?? prev.custom_direct_domains,
-      }));
+      setProfile((prev) => parseLoadedProfile(raw, prev));
       setMessage("Профиль загружен (DPAPI)");
     });
 
+  const greenCount = health.filter((h) => h.status === "GREEN").length;
+
   return (
-    <div className="flex h-full w-full flex-col gap-2 p-3">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold text-white">RoadShield</h1>
-          <p className="text-[11px] text-slate-400">Windows companion • v1.2.5</p>
+    <div className="flex h-full w-full flex-col gap-2 bg-rs-bg p-3 text-slate-100">
+      {/* Header */}
+      <header className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-rs-accent/15 ring-1 ring-rs-accent/40">
+            <svg viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-rs-accent" strokeWidth={2}>
+              <path d="M12 2L4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z" />
+              <path d="M9 12l2 2 4-4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </div>
+          <div>
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-sm font-bold tracking-tight text-white">RoadShield</h1>
+              <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-slate-500"}`} />
+            </div>
+            <p className="text-[10px] text-slate-400">
+              v1.2.8 • {serviceOnline ? "CoreService OK" : "Portable mode"}
+            </p>
+          </div>
         </div>
-        <div className="flex gap-1">
-          {(["home", "diag", "sync", "profile"] as const).map((key) => (
+        <nav className="flex rounded-xl border border-rs-border bg-rs-surface p-0.5">
+          {([
+            ["home", "Главная"],
+            ["servers", "Серверы"],
+            ["routes", "Маршруты"],
+            ["settings", "Опции"],
+          ] as const).map(([key, label]) => (
             <button
               key={key}
               type="button"
               onClick={() => setTab(key)}
-              className={`rounded px-2 py-1 text-[11px] ${
-                tab === key ? "bg-rs-accent text-slate-950" : "bg-slate-800 text-slate-300"
+              className={`rounded-lg px-2 py-1 text-[10px] font-medium transition ${
+                tab === key ? "bg-rs-accent text-slate-950" : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              {key === "home" ? "Главная" : key === "diag" ? "Диагностика" : key === "sync" ? "Синхр." : "Профиль"}
+              {label}
             </button>
           ))}
-        </div>
+        </nav>
       </header>
 
       {message && (
-        <div className="rounded-md bg-amber-900/40 px-2 py-1 text-[11px] text-amber-200">{message}</div>
+        <div className="flex items-center gap-2 rounded-xl border border-rs-accent/35 bg-rs-elevated px-2.5 py-1.5 text-[11px] text-sky-100">
+          <span className="flex-1 break-words">{message}</span>
+          <button type="button" onClick={() => setMessage("")} className="text-[10px] text-slate-400 hover:text-white">
+            ✕
+          </button>
+        </div>
       )}
 
+      {/* TAB: HOME */}
       {tab === "home" && (
-        <div className="flex flex-1 flex-col gap-3 overflow-y-auto">
-          <section className="rounded-xl bg-rs-surface p-4">
-            <div className="mb-2 flex items-center justify-between text-xs">
-              <span className={status.running ? "text-rs-green" : "text-slate-400"}>
-                {status.running ? "Подключено" : "Отключено"}
-              </span>
-              <span className="text-slate-500">{status.uptime_seconds}s</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void toggleTunnel()}
-              disabled={busy}
-              className="w-full rounded-lg bg-rs-accent px-4 py-3 text-base font-semibold text-slate-950 disabled:opacity-60"
-            >
-              {status.running ? "Отключить" : "Подключить"}
-            </button>
-            <p className="mt-3 text-sm text-slate-300">Канал: {status.active_channel}</p>
-            <p className="mt-1 break-all text-[10px] text-slate-500">
-              Sidecar: {status.core_path ?? "sing-box.exe не найден (scripts/fetch-desktop-binaries.ps1)"}
-            </p>
-            <div className="mt-3 flex gap-2">
-              <button type="button" onClick={() => void fixConnection()} disabled={busy} className="flex-1 rounded-md border border-slate-600 px-2 py-2 text-xs disabled:opacity-60">
-                Починить связь
-              </button>
-              <button type="button" onClick={() => void runHealth()} disabled={busy} className="flex-1 rounded-md border border-slate-600 px-2 py-2 text-xs disabled:opacity-60">
-                Светофор
-              </button>
-            </div>
-            {health.length > 0 && (
-              <ul className="mt-3 space-y-1">
-                {health.map((item) => (
-                  <li key={item.service} className="flex justify-between text-[11px]">
-                    <span>{item.service}</span>
-                    <span
-                      className={
-                        item.status === "GREEN" ? "text-rs-green" : item.status === "YELLOW" ? "text-rs-yellow" : "text-rs-red"
-                      }
-                    >
-                      {item.status} • {item.latency_ms} мс
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-          <section className="rounded-xl bg-rs-surface p-4 text-[11px] text-slate-400">
-            <h2 className="text-sm font-semibold text-slate-200">TUN и Split Tunneling</h2>
-            <p className="mt-2">
-              Умный режим: домены Telegram / Gemini / Antigravity / ChatGPT / Claude + процессы Telegram.exe,
-              Antigravity.exe; исключения: локальные сети, .ru/.рф/.su/.by, выбранные .exe.
-            </p>
-            <p className="mt-2 break-all">Служба IPC: {status.service_pipe}</p>
-          </section>
-        </div>
-      )}
-
-      {tab === "diag" && (
-        <div className="flex flex-1 flex-col gap-2 overflow-y-auto text-xs">
-          <div className="grid grid-cols-2 gap-2">
-            <button type="button" onClick={() => void runClaudeSafety()} disabled={busy} className="rounded-md border border-slate-600 px-2 py-2 disabled:opacity-60">
-              Claude Safety
-            </button>
-            <button type="button" onClick={() => void runAudit()} disabled={busy} className="rounded-md border border-slate-600 px-2 py-2 disabled:opacity-60">
-              IP &amp; DNS Audit
-            </button>
-            <button type="button" onClick={() => void runSniffer()} disabled={busy} className="rounded-md border border-slate-600 px-2 py-2 disabled:opacity-60">
-              Что не открылось?
-            </button>
-            <button type="button" onClick={() => void runScan()} disabled={busy} className="rounded-md border border-slate-600 px-2 py-2 disabled:opacity-60">
-              Сканер WARP
-            </button>
-            <button type="button" onClick={() => void runPreset()} disabled={busy} className="rounded-md border border-slate-600 px-2 py-2 disabled:opacity-60">
-              Пресет AmneziaWG
-            </button>
-            <button type="button" onClick={() => void runSrs()} disabled={busy} className="rounded-md border border-slate-600 px-2 py-2 disabled:opacity-60">
-              Обновить .srs
-            </button>
-          </div>
-          {claude && (
-            <div className="rounded-md bg-rs-surface p-2">
-              <p className={claude.safe ? "text-rs-green" : "text-rs-red"}>
-                Claude: {claude.indicator} {claude.warning ? `— ${claude.warning}` : "— риск не обнаружен"}
-              </p>
-            </div>
-          )}
-          {audit && (
-            <div className="rounded-md bg-rs-surface p-2">
-              <p>Реальный IP: {audit.direct_ip ?? "—"}</p>
-              <p>
-                Выход: {audit.exit_ip ? `${audit.exit_ip.ip} (${audit.exit_ip.country ?? "?"}, ${audit.exit_ip.org ?? "?"})` : "—"}
-              </p>
-              <p>DNS: {audit.dns_resolver ?? "—"}</p>
-              {audit.error && <p className="text-rs-yellow">{audit.error}</p>}
-            </div>
-          )}
-          {preset && (
-            <div className="rounded-md bg-rs-surface p-2">
-              Пресет: jc={preset.jc}, jmin={preset.jmin}, jmax={preset.jmax}, h1..h4={preset.h1},{preset.h2},{preset.h3},{preset.h4}
-            </div>
-          )}
-          {scan && (
-            <div className="rounded-md bg-rs-surface p-2">
-              <p>Сканирование: {scan.probed} проверено, {scan.skipped_quarantined} в карантине, {scan.duration_ms} мс</p>
-              {scan.endpoints.map((ep) => (
-                <p key={`${ep.host}:${ep.port}`} className="text-[11px] text-slate-300">
-                  {ep.host}:{ep.port} — {ep.rtt_ms} мс
-                </p>
-              ))}
-            </div>
-          )}
-          {srs && (
-            <div className="rounded-md bg-rs-surface p-2">
-              <p>Обновлено: {srs.updated_tags.join(", ") || "—"}</p>
-              <p>Не удалось: {srs.failed_tags.join(", ") || "—"}</p>
-            </div>
-          )}
-          {sniffer.length > 0 && (
-            <div className="rounded-md bg-rs-surface p-2">
-              {sniffer.map((item) => (
-                <p key={item.host} className="flex justify-between text-[11px]">
-                  <span>{item.host}</span>
-                  <span className="text-slate-400">{item.route}</span>
-                </p>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === "sync" && (
-        <div className="flex flex-1 flex-col gap-2 overflow-y-auto text-xs">
-          <section className="rounded-xl bg-rs-surface p-3">
-            <h2 className="mb-2 text-sm font-semibold">Windows Hello</h2>
-            <p className="mb-2 text-[10px] text-slate-500">
-              При включённой защите доступ к ключам, профилю и .rshield требует подтверждения Windows Hello.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={() => void hello()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Проверить Windows Hello
-              </button>
-              {helloLock ? (
-                <button type="button" onClick={() => void disableHelloLock()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                  Отключить защиту
-                </button>
-              ) : (
-                <button type="button" onClick={() => void enableHelloLock()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                  Включить защиту
-                </button>
-              )}
-            </div>
-          </section>
-          <section className="rounded-xl bg-rs-surface p-3">
-            <h2 className="mb-2 text-sm font-semibold">.rshield (PBKDF2 + AES-256-GCM)</h2>
-            <input
-              type="password"
-              value={backupPassword}
-              onChange={(e) => setBackupPassword(e.target.value)}
-              placeholder="Пароль бэкапа"
-              className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
-            />
-            <textarea
-              value={backupPayload}
-              onChange={(e) => setBackupPayload(e.target.value)}
-              rows={4}
-              className="mb-2 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]"
-            />
-            <div className="mb-2 flex gap-2">
-              <button type="button" onClick={() => void createBackup()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Зашифровать
-              </button>
-              <button type="button" onClick={() => void openBackup()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Расшифровать
-              </button>
-            </div>
-            <textarea
-              value={backupBlob}
-              onChange={(e) => setBackupBlob(e.target.value)}
-              rows={3}
-              placeholder="base64 контейнера .rshield"
-              className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]"
-            />
-          </section>
-          <section className="rounded-xl bg-rs-surface p-3">
-            <h2 className="mb-2 text-sm font-semibold">Локальная синхронизация</h2>
-            <input
-              value={peerHost}
-              onChange={(e) => setPeerHost(e.target.value)}
-              placeholder="IP второго устройства"
-              className="mb-2 w-full rounded bg-slate-800 px-2 py-1 text-xs"
-            />
-            <div className="mb-2 flex flex-wrap gap-2">
-              <input
-                type={showPin ? "text" : "password"}
-                value={syncPin}
-                onChange={(e) => setSyncPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                placeholder="PIN из 6 цифр"
-                inputMode="numeric"
-                autoComplete="off"
-                spellCheck={false}
-                className="min-w-0 flex-1 rounded bg-slate-800 px-2 py-1 font-mono text-xs"
+        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
+          <section className="rs-card flex flex-col items-center gap-2.5 py-5">
+            <div className="relative flex h-32 w-32 items-center justify-center">
+              <div
+                className={`absolute inset-0 rounded-full ${
+                  status.running
+                    ? "bg-rs-green/15"
+                    : busy
+                      ? "rs-pulse-ring bg-rs-yellow/20"
+                      : "bg-rs-accent/10"
+                }`}
               />
               <button
                 type="button"
-                onClick={() => setShowPin((value) => !value)}
+                onClick={() => void toggleTunnel()}
                 disabled={busy}
-                aria-label={showPin ? "Скрыть PIN" : "Показать PIN"}
-                className="rounded border border-slate-600 px-2 py-1 text-[10px]"
+                className={`relative flex h-24 w-24 flex-col items-center justify-center rounded-full border-2 transition hover:scale-105 disabled:opacity-60 ${
+                  status.running
+                    ? "border-rs-green bg-rs-green/20 text-rs-green"
+                    : busy
+                      ? "border-rs-yellow bg-rs-yellow/20 text-rs-yellow"
+                      : "border-rs-accent bg-rs-accent/15 text-rs-accent"
+                }`}
               >
-                {showPin ? "Скрыть PIN" : "Показать PIN"}
+                <svg viewBox="0 0 24 24" className="h-7 w-7 fill-none stroke-current" strokeWidth={2.2}>
+                  <path d="M12 3v9" strokeLinecap="round" />
+                  <path d="M6.8 6.8a8 8 0 1010.4 0" strokeLinecap="round" />
+                </svg>
+                <span className="mt-0.5 text-[10px] font-bold tracking-wider">
+                  {status.running ? "СТОП" : "СТАРТ"}
+                </span>
+              </button>
+            </div>
+            <div className="text-center">
+              <p className={`text-sm font-bold ${status.running ? "text-rs-green" : "text-slate-300"}`}>
+                {status.running ? "Подключено и защищено" : busy ? "Выполняется…" : "Отключено"}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                {status.running
+                  ? `${status.active_channel} • ${formatTimer(status.uptime_seconds)}`
+                  : profile.preferred_server_tag
+                    ? `Выбран: ${profile.preferred_server_tag}`
+                    : "Автовыбор (WARP → Worker → Свои)"}
+              </p>
+            </div>
+            <div className="flex w-full gap-1.5 pt-1">
+              <button type="button" onClick={() => void fixConnection()} disabled={busy} className="rs-btn flex-1">
+                Починить
+              </button>
+              <button type="button" onClick={() => void runHealth()} disabled={busy} className="rs-btn flex-1">
+                Светофор
+              </button>
+              <button type="button" onClick={() => void runAudit()} disabled={busy} className="rs-btn flex-1">
+                IP &amp; DNS
+              </button>
+            </div>
+          </section>
+
+          <section className="rs-card flex flex-col gap-2">
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void persistProfile({ ...profile, full_tunnel_mode: false }, "Режим: Умный (Поездка)").catch((e) => setMessage(String(e)))}
+                className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                  !profile.full_tunnel_mode ? "bg-rs-accent text-slate-950" : "border border-rs-border bg-rs-elevated text-slate-300"
+                }`}
+              >
+                Умный
               </button>
               <button
                 type="button"
-                onClick={() => void generateSyncPin()}
-                disabled={busy}
-                className="rounded border border-slate-600 px-2 py-1 text-[10px]"
+                onClick={() => void persistProfile({ ...profile, full_tunnel_mode: true }, "Режим: Весь трафик").catch((e) => setMessage(String(e)))}
+                className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                  profile.full_tunnel_mode ? "bg-rs-accent text-slate-950" : "border border-rs-border bg-rs-elevated text-slate-300"
+                }`}
               >
-                Сгенерировать PIN
+                Весь трафик
               </button>
             </div>
-            <div className="mb-2 flex flex-wrap gap-2">
-              <button type="button" onClick={() => void discoverPeers()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Найти устройства (mDNS)
+            <label className="flex items-center justify-between text-[11px] text-slate-300">
+              <span>Роуминг / Экономия (Data Saver)</span>
+              <input
+                type="checkbox"
+                checked={profile.data_saver_enabled}
+                onChange={(e) => setField("data_saver_enabled", e.target.checked)}
+                className="accent-sky-400"
+              />
+            </label>
+          </section>
+
+          <section className="rs-card flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">Светофор сервисов</h2>
+              {health.length > 0 && (
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${greenCount >= 4 ? "bg-rs-green/15 text-rs-green" : "bg-rs-yellow/15 text-rs-yellow"}`}>
+                  {greenCount}/{health.length}
+                </span>
+              )}
+            </div>
+            {health.length === 0 ? (
+              <p className="text-[11px] text-slate-500">Нажмите «Светофор» для проверки Telegram, Gemini, Antigravity, ChatGPT и Claude.</p>
+            ) : (
+              <ul className="space-y-1">
+                {health.map((item) => {
+                  const color =
+                    item.status === "GREEN" ? "text-rs-green bg-rs-green/15" : item.status === "YELLOW" ? "text-rs-yellow bg-rs-yellow/15" : "text-rs-red bg-rs-red/15";
+                  const dot = item.status === "GREEN" ? "bg-rs-green" : item.status === "YELLOW" ? "bg-rs-yellow" : "bg-rs-red";
+                  return (
+                    <li key={item.service} className="flex items-center gap-2 text-[11px]">
+                      <span className={`h-2 w-2 rounded-full ${dot}`} />
+                      <span className="flex-1 font-medium text-slate-200">{item.service}</span>
+                      <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${color}`}>
+                        {item.latency_ms >= 0 ? `${item.latency_ms} мс` : "—"}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {claude && (
+              <div className={`mt-1 rounded-lg px-2 py-1 text-[10px] ${claude.safe ? "bg-rs-green/10 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
+                Claude Safety: {claude.safe ? "узел безопасен" : claude.warning ?? "риск для аккаунта"}
+              </div>
+            )}
+          </section>
+
+          {audit && (
+            <section className="rs-card space-y-1 text-[11px]">
+              <h2 className="text-xs font-semibold text-white">IP &amp; DNS Audit</h2>
+              <p className="flex justify-between"><span className="text-slate-400">Direct IP</span><span className="font-mono">{audit.direct_ip ?? "—"}</span></p>
+              <p className="flex justify-between">
+                <span className="text-slate-400">Выход</span>
+                <span className="font-mono">{audit.exit_ip ? `${audit.exit_ip.ip} (${audit.exit_ip.country ?? "?"})` : "—"}</span>
+              </p>
+              <p className="flex justify-between"><span className="text-slate-400">DNS</span><span className="font-mono">{audit.dns_resolver ?? "—"}</span></p>
+              {audit.error && <p className="text-[10px] text-rs-yellow">{audit.error}</p>}
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* TAB: SERVERS */}
+      {tab === "servers" && (
+        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
+          <section className="rs-card space-y-2">
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => void runPingAll()} disabled={busy} className="rs-btn-primary flex-1">
+                Пинг всех
               </button>
-              <button type="button" onClick={() => void syncAsServer()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Ждать телефон (60 с)
+              <button type="button" onClick={() => void runEdgeScan()} disabled={busy} className="rs-btn flex-1">
+                Edge IP
               </button>
-              <button type="button" onClick={() => void syncAsClient()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Синхронизировать с ПК
+              <button type="button" onClick={() => void runScan()} disabled={busy} className="rs-btn flex-1">
+                WARP UDP
               </button>
             </div>
-            {peers.length > 0 && (
-              <div className="mb-2 space-y-1">
-                {peers.map((peer) => (
-                  <button
-                    key={peer.fullname}
-                    type="button"
-                    onClick={() => setPeerHost(peer.addresses[0] ?? peerHost)}
-                    className="block w-full rounded border border-slate-700 px-2 py-1 text-left text-[10px]"
-                  >
-                    {peer.fullname} — {peer.addresses.join(", ")}:{peer.port} {peer.version ? `v${peer.version}` : ""}
-                  </button>
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                onClick={() => void selectPreferred("")}
+                className={`rounded-md px-2 py-0.5 text-[10px] ${!profile.preferred_server_tag ? "bg-rs-accent text-slate-950 font-semibold" : "bg-rs-elevated text-slate-300"}`}
+              >
+                Авто
+              </button>
+              <button
+                type="button"
+                onClick={() => void selectPreferred("warp-amnezia-out")}
+                className={`rounded-md px-2 py-0.5 text-[10px] ${profile.preferred_server_tag === "warp-amnezia-out" ? "bg-rs-accent text-slate-950 font-semibold" : "bg-rs-elevated text-slate-300"}`}
+              >
+                WARP
+              </button>
+              <button
+                type="button"
+                onClick={() => void selectPreferred("cf-worker-vless-out")}
+                className={`rounded-md px-2 py-0.5 text-[10px] ${profile.preferred_server_tag === "cf-worker-vless-out" ? "bg-rs-accent text-slate-950 font-semibold" : "bg-rs-elevated text-slate-300"}`}
+              >
+                Worker
+              </button>
+            </div>
+            {edgePings.length > 0 && (
+              <div className="flex flex-wrap gap-1 text-[10px]">
+                {edgePings.slice(0, 4).map((e) => (
+                  <span key={e.tag} className={`rounded px-1.5 py-0.5 font-mono ${e.reachable ? "bg-rs-green/15 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
+                    {e.tag}: {e.reachable ? `${e.latency_ms}мс` : "×"}
+                  </span>
                 ))}
               </div>
             )}
-            {syncResult && (
-              <textarea readOnly value={syncResult} rows={5} className="w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
+            {scan && (
+              <div className="text-[10px] text-slate-400">
+                WARP scan: {scan.probed} проверено, {scan.endpoints.length} найдено ({scan.duration_ms} мс)
+              </div>
             )}
-            <div className="my-2 rounded border border-amber-700/50 bg-amber-950/20 p-2">
-              <button
-                type="button"
-                onClick={() => forgetSyncPeer()}
-                disabled={busy}
-                className="mb-1 rounded border border-slate-600 px-2 py-1 text-[10px] disabled:opacity-60"
-              >
-                Забыть доверенное устройство
-              </button>
-              <p className="text-[10px] text-slate-500">
-                Удаляет закреплённый сертификат и Ed25519-ключ пира и пересоздаёт локальные ключи
-                синхронизации. После забытия сбросьте доверие и на телефоне или пересопрягите заново.
-              </p>
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <h2 className="text-xs font-semibold text-white">Чистые региональные серверы (Worker)</h2>
+            <p className="text-[10px] text-slate-400">Каскадный ProxyIP поверх вашего Cloudflare Worker.</p>
+            <div className="space-y-1">
+              {catalog.relays.map((relay) => {
+                const enabled = profile.extra_worker_relays.includes(relay.id);
+                const selected = profile.preferred_server_tag === relay.outbound_tag;
+                const ping = pings[relay.outbound_tag];
+                return (
+                  <div
+                    key={relay.id}
+                    className={`flex items-center gap-2 rounded-xl border px-2 py-1.5 ${
+                      selected ? "border-rs-accent bg-rs-accent/10" : "border-rs-border/60 bg-rs-elevated/60"
+                    }`}
+                  >
+                    <span className="rounded bg-rs-accent/15 px-1.5 py-0.5 text-[9px] font-bold text-rs-accent">{relay.region}</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[11px] font-semibold text-slate-100">{relay.name}</p>
+                      <p className="truncate text-[9px] text-slate-400">{relay.description}</p>
+                    </div>
+                    {ping && (
+                      <span className={`font-mono text-[10px] ${ping.reachable ? "text-rs-green" : "text-rs-red"}`}>
+                        {ping.reachable ? `${ping.latency_ms}мс` : "—"}
+                      </span>
+                    )}
+                    {enabled && (
+                      <button
+                        type="button"
+                        onClick={() => void selectPreferred(relay.outbound_tag)}
+                        className={`rounded px-1.5 py-0.5 text-[9px] ${selected ? "bg-rs-green text-slate-950 font-bold" : "bg-slate-700 text-slate-200"}`}
+                      >
+                        ✓
+                      </button>
+                    )}
+                    <input
+                      type="checkbox"
+                      checked={enabled}
+                      onChange={() => void toggleRelay(relay)}
+                      className="accent-sky-400"
+                    />
+                  </div>
+                );
+              })}
             </div>
-            <p className="text-[10px] text-slate-500">
-              Служба mDNS <code>_roadshield-sync._tcp.local.</code> рекламируется только во время ожидания телефона;
-              TLS 1.3 mTLS: после первого сопряжения SHA-256 сертификата и Ed25519-ключ пира закрепляются
-              (TOFU-пиннинг) в DPAPI-состоянии, при несовпадении синхронизация отклоняется до передачи записей.
-              Разовый 6-значный PIN (PBKDF2 600k, HMAC-подтверждение обеих сторон) генерируется новый после каждой
-              попытки и не возвращается в результате; шифрованный .rshield (AES-256-GCM) по TCP :45873.
-              Синхронизируются сохранённый DPAPI-профиль (WARP, Worker, домены, Smart DNS, маршрутизация) и записи
-              Android; перед обменом сохраните профиль.
-            </p>
+          </section>
+
+          <section className="rs-card space-y-2">
+            <h2 className="text-xs font-semibold text-white">Свои серверы (URI / подписка)</h2>
+            <textarea
+              value={uriInput}
+              onChange={(e) => setUriInput(e.target.value)}
+              rows={2}
+              placeholder="vless:// (Reality/WS), hy2://, trojan://, ss://, wireguard:// или base64"
+              className="rs-input font-mono text-[10px]"
+            />
+            <button type="button" onClick={() => void importUris()} disabled={busy || !uriInput.trim()} className="rs-btn-primary w-full">
+              Импортировать
+            </button>
+            {profile.custom_servers.map((node) => {
+              const tag = customTag(node.id);
+              const selected = profile.preferred_server_tag === tag;
+              const ping = pings[tag];
+              return (
+                <div
+                  key={node.id}
+                  className={`flex items-center gap-2 rounded-xl border px-2 py-1.5 ${
+                    selected ? "border-rs-accent bg-rs-accent/10" : "border-rs-border/60 bg-rs-elevated/60"
+                  }`}
+                >
+                  <span className="rounded bg-blue-500/20 px-1.5 py-0.5 text-[8px] font-bold text-blue-300">
+                    {protocolBadge(node.protocol)}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[11px] font-semibold">{node.name}</p>
+                    <p className="truncate font-mono text-[9px] text-slate-400">{node.server}:{node.port}</p>
+                  </div>
+                  {ping && (
+                    <span className={`font-mono text-[10px] ${ping.reachable ? "text-rs-green" : "text-rs-red"}`}>
+                      {ping.reachable ? `${ping.latency_ms}мс` : "—"}
+                    </span>
+                  )}
+                  <button type="button" onClick={() => void selectPreferred(tag)} className="text-[11px] text-rs-green">✓</button>
+                  <button type="button" onClick={() => void removeServer(node.id)} className="text-[11px] text-rs-red">✕</button>
+                </div>
+              );
+            })}
           </section>
         </div>
       )}
 
-      {tab === "profile" && (
-        <div className="flex flex-1 flex-col gap-2 overflow-y-auto text-[11px]">
-          <div className="flex gap-2">
-            <button type="button" onClick={() => void saveProfile()} disabled={busy} className="flex-1 rounded bg-rs-accent px-2 py-1 font-semibold text-slate-950 disabled:opacity-60">
-              Сохранить профиль (DPAPI)
-            </button>
-            <button type="button" onClick={() => void loadProfile()} disabled={busy} className="flex-1 rounded border border-slate-600 px-2 py-1">
-              Загрузить
-            </button>
-          </div>
-          <p className={profileSaved ? "text-rs-green" : "text-amber-300"}>
-            {profileSaved ? "Профиль сохранён — можно подключаться" : "Профиль не сохранён (нужны реальные ключи WARP/Worker)"}
-          </p>
-          <section className="rounded-xl bg-rs-surface p-2">
-            <h2 className="mb-1 text-xs font-semibold">Системный прокси Windows (без администратора)</h2>
-            <p className="mb-1 text-[10px] text-slate-500">
-              Fallback: локальный PAC http://127.0.0.1:10809/proxy.pac и mixed-прокси 127.0.0.1:10808.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={() => void enableProxy("Pac")} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                PAC (рекомендуется)
-              </button>
-              <button type="button" onClick={() => void enableProxy("Full")} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Полный прокси
-              </button>
-              <button type="button" onClick={() => void enableProxy("EnvOnly")} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Только env
-              </button>
-              <button type="button" onClick={() => void disableProxy()} disabled={busy} className="rounded border border-slate-600 px-2 py-1">
-                Отключить прокси
-              </button>
+      {/* TAB: ROUTES */}
+      {tab === "routes" && (
+        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 text-[11px]">
+          <section className="rs-card space-y-1.5">
+            <h2 className="text-xs font-semibold text-white">Каналы по сервисам</h2>
+            <label className="flex items-center justify-between gap-2">
+              <span className="text-slate-300">Telegram</span>
+              <select value={profile.telegram_channel} onChange={(e) => setField("telegram_channel", e.target.value)} className="rs-input w-44">
+                <option value="warp-amnezia-out">WARP + AmneziaWG</option>
+                <option value="cf-worker-vless-out">Cloudflare Worker</option>
+                <option value="primary-auto-out">Авто</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span className="text-slate-300">Claude</span>
+              <select value={profile.claude_channel} onChange={(e) => setField("claude_channel", e.target.value)} className="rs-input w-44">
+                <option value="cf-worker-vless-out">Cloudflare Worker</option>
+                <option value="warp-amnezia-out">WARP + AmneziaWG</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span className="text-slate-300">ChatGPT / Gemini</span>
+              <select value={profile.ai_general_channel} onChange={(e) => setField("ai_general_channel", e.target.value)} className="rs-input w-44">
+                <option value="primary-auto-out">Авто</option>
+                <option value="warp-amnezia-out">WARP + AmneziaWG</option>
+                <option value="cf-worker-vless-out">Cloudflare Worker</option>
+              </select>
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span className="text-slate-300">YouTube (без Worker)</span>
+              <select value={profile.youtube_channel} onChange={(e) => setField("youtube_channel", e.target.value)} className="rs-input w-44">
+                <option value="warp-amnezia-out">WARP + AmneziaWG</option>
+                <option value="direct-out">Напрямую</option>
+              </select>
+            </label>
+            <div className="flex gap-3 pt-1">
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={profile.ai_guard_openai} onChange={(e) => setField("ai_guard_openai", e.target.checked)} className="accent-sky-400" /> AI Guard OpenAI</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={profile.ai_guard_gemini} onChange={(e) => setField("ai_guard_gemini", e.target.checked)} className="accent-sky-400" /> Gemini</label>
             </div>
+            <button type="button" onClick={() => void saveProfile()} disabled={busy} className="rs-btn-primary w-full">
+              Сохранить маршруты
+            </button>
           </section>
-          <section className="rounded-xl bg-rs-surface p-2">
-            <h2 className="mb-1 text-xs font-semibold">WARP + AmneziaWG</h2>
-            <input value={profile.warp_private_key} onChange={(e) => setField("warp_private_key", e.target.value)} placeholder="WARP private key (X25519 base64)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
-            <input value={profile.warp_ipv6} onChange={(e) => setField("warp_ipv6", e.target.value)} placeholder="WARP IPv6" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
-            <div className="mb-1 flex gap-1">
-              <input value={profile.warp_server} onChange={(e) => setField("warp_server", e.target.value)} placeholder="Endpoint host" className="flex-1 rounded bg-slate-800 px-2 py-1 text-[10px]" />
-              <input type="number" value={profile.warp_port} onChange={(e) => setField("warp_port", Number(e.target.value))} placeholder="Port" className="w-20 rounded bg-slate-800 px-2 py-1 text-[10px]" />
-            </div>
+
+          <section className="rs-card space-y-1.5">
+            <h2 className="text-xs font-semibold text-white">Домены и процессы Windows</h2>
             <div className="flex gap-1">
-              <input type="number" value={profile.jc} onChange={(e) => setField("jc", Number(e.target.value))} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" title="jc" />
-              <input type="number" value={profile.jmin} onChange={(e) => setField("jmin", Number(e.target.value))} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" title="jmin" />
-              <input type="number" value={profile.jmax} onChange={(e) => setField("jmax", Number(e.target.value))} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" title="jmax" />
+              <input value={newDomain} onChange={(e) => setNewDomain(e.target.value)} placeholder="api.example.com" className="rs-input flex-1" />
+              <select value={newDomainRoute} onChange={(e) => setNewDomainRoute(e.target.value as "PROXY" | "DIRECT")} className="rs-input w-24">
+                <option value="PROXY">Туннель</option>
+                <option value="DIRECT">Прямо</option>
+              </select>
+              <button type="button" onClick={() => void addDomain(newDomain, newDomainRoute)} disabled={!newDomain.trim() || busy} className="rs-btn-primary">+</button>
             </div>
-            <div className="mt-1 flex gap-1">
-              {([0, 1, 2] as const).map((idx) => (
-                <input key={idx} type="number" min={0} max={255} value={profile.reserved[idx]} onChange={(e) => {
-                  const next: [number, number, number] = [...profile.reserved] as [number, number, number];
-                  next[idx] = Number(e.target.value);
-                  setField("reserved", next);
-                }} placeholder={`reserved[${idx}]`} className="w-1/3 rounded bg-slate-800 px-1 py-1 text-[10px]" />
+            <input value={profile.custom_proxy_domains} onChange={(e) => setField("custom_proxy_domains", e.target.value)} placeholder="Домены в туннель (через запятую)" className="rs-input" />
+            <input value={profile.custom_direct_domains} onChange={(e) => setField("custom_direct_domains", e.target.value)} placeholder="Домены напрямую (через запятую)" className="rs-input" />
+            <input value={profile.process_proxy} onChange={(e) => setField("process_proxy", e.target.value)} placeholder="Процессы .exe в туннель" className="rs-input" />
+            <input value={profile.process_direct} onChange={(e) => setField("process_direct", e.target.value)} placeholder="Процессы .exe напрямую" className="rs-input" />
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">Что не открылось? (Сниффер)</h2>
+              <button type="button" onClick={() => void runSniffer()} disabled={busy} className="rs-btn">Обновить</button>
+            </div>
+            {sniffer.length === 0 ? (
+              <p className="text-[10px] text-slate-500">Подключитесь и нажмите «Обновить».</p>
+            ) : (
+              <div className="max-h-40 space-y-1 overflow-y-auto">
+                {sniffer.map((item) => (
+                  <div key={item.host} className="flex items-center gap-1.5 text-[10px]">
+                    <span className="flex-1 truncate font-mono">{item.host}</span>
+                    <span className={item.route === "Proxy" ? "text-rs-green" : item.route === "Blocked" ? "text-rs-red" : "text-slate-400"}>{item.route}</span>
+                    <button type="button" onClick={() => void addDomain(item.host, "PROXY")} className="rounded bg-rs-accent/20 px-1.5 py-0.5 text-[9px] text-rs-accent">
+                      + Туннель
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">Базы правил (.srs)</h2>
+              <button type="button" onClick={() => void runSrs()} disabled={busy} className="rs-btn">Обновить .srs</button>
+            </div>
+            {srs && (
+              <p className="text-[10px] text-slate-400">
+                OK: {srs.updated_tags.join(", ") || "—"} | Ошибки: {srs.failed_tags.join(", ") || "—"}
+              </p>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB: SETTINGS */}
+      {tab === "settings" && (
+        <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 text-[11px]">
+          <section className="rs-card space-y-1.5">
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => void saveProfile()} disabled={busy} className="rs-btn-primary flex-1">Сохранить (DPAPI)</button>
+              <button type="button" onClick={() => void loadProfile()} disabled={busy} className="rs-btn flex-1">Загрузить</button>
+              <button type="button" onClick={() => setShowSecrets((v) => !v)} className="rs-btn">{showSecrets ? "🙈" : "👁"}</button>
+            </div>
+            <p className={`text-[10px] ${profileSaved ? "text-rs-green" : "text-rs-yellow"}`}>
+              {profileSaved ? "Профиль сохранён (DPAPI)" : "Профиль не сохранён — заполните Worker, WARP или свой сервер"}
+            </p>
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <h2 className="text-xs font-semibold text-white">Cloudflare Worker</h2>
+            <input value={profile.worker_domain} onChange={(e) => setField("worker_domain", e.target.value)} placeholder="Worker domain (SNI/Host)" className="rs-input" />
+            <input value={profile.worker_server} onChange={(e) => setField("worker_server", e.target.value)} placeholder="Edge IP (103.31.4.1)" className="rs-input" />
+            <input type={showSecrets ? "text" : "password"} value={profile.worker_uuid} onChange={(e) => setField("worker_uuid", e.target.value)} placeholder="Worker UUID" className="rs-input font-mono" />
+            <input value={profile.proxy_ip} onChange={(e) => setField("proxy_ip", e.target.value)} placeholder="Основной ProxyIP" className="rs-input" />
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">WARP + AmneziaWG</h2>
+              <button type="button" onClick={() => void runPreset()} className="rs-btn py-0.5 text-[10px]">Пресет</button>
+            </div>
+            <input type={showSecrets ? "text" : "password"} value={profile.warp_private_key} onChange={(e) => setField("warp_private_key", e.target.value)} placeholder="WARP private key" className="rs-input font-mono" />
+            <input value={profile.warp_ipv6} onChange={(e) => setField("warp_ipv6", e.target.value)} placeholder="WARP IPv6" className="rs-input font-mono" />
+            <div className="flex gap-1">
+              <input value={profile.warp_server} onChange={(e) => setField("warp_server", e.target.value)} placeholder="Endpoint" className="rs-input flex-1" />
+              <input type="number" value={profile.warp_port} onChange={(e) => setField("warp_port", Number(e.target.value))} className="rs-input w-20" />
+            </div>
+            {preset && <p className="text-[10px] text-slate-400">jc={preset.jc}, jmin={preset.jmin}, jmax={preset.jmax}</p>}
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <h2 className="text-xs font-semibold text-white">Smart DNS и прокси</h2>
+            <div className="flex flex-wrap gap-1">
+              {catalog.smart_dns.map((dns) => (
+                <button
+                  key={dns.host}
+                  type="button"
+                  onClick={() => setField("smart_dns_host", dns.host)}
+                  className={`rounded px-1.5 py-0.5 text-[9px] ${profile.smart_dns_host === dns.host ? "bg-rs-accent text-slate-950 font-semibold" : "bg-rs-elevated text-slate-300"}`}
+                >
+                  {dns.title}
+                </button>
               ))}
             </div>
-          </section>
-          <section className="rounded-xl bg-rs-surface p-2">
-            <h2 className="mb-1 text-xs font-semibold">Cloudflare Worker</h2>
-            <input value={profile.worker_server} onChange={(e) => setField("worker_server", e.target.value)} placeholder="Host / Domain" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
-            <input value={profile.worker_domain} onChange={(e) => setField("worker_domain", e.target.value)} placeholder="Worker domain (SNI/Host)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
-            <input value={profile.worker_uuid} onChange={(e) => setField("worker_uuid", e.target.value)} placeholder="Worker UUID" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
-            <input value={profile.proxy_ip} onChange={(e) => setField("proxy_ip", e.target.value)} placeholder="ProxyIP host:port" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
-          </section>
-          <section className="rounded-xl bg-rs-surface p-2">
-            <h2 className="mb-1 text-xs font-semibold">Smart DNS и раздача</h2>
-            <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="Smart DNS DoH host" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
-            <input value={profile.clash_secret} onChange={(e) => setField("clash_secret", e.target.value)} placeholder="Clash API secret" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 font-mono text-[10px]" />
-            <div className="mb-1 flex gap-1">
-              <input value={profile.hotspot_user} onChange={(e) => setField("hotspot_user", e.target.value)} placeholder="Hotspot user" className="w-1/2 rounded bg-slate-800 px-2 py-1 text-[10px]" />
-              <input value={profile.hotspot_password} onChange={(e) => setField("hotspot_password", e.target.value)} placeholder="Hotspot password" className="w-1/2 rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="DoH host" className="rs-input" />
+            <input type={showSecrets ? "text" : "password"} value={profile.clash_secret} onChange={(e) => setField("clash_secret", e.target.value)} placeholder="Clash API secret" className="rs-input font-mono" />
+            <div className="flex gap-1">
+              <input value={profile.hotspot_user} onChange={(e) => setField("hotspot_user", e.target.value)} placeholder="Proxy user" className="rs-input" />
+              <input type={showSecrets ? "text" : "password"} value={profile.hotspot_password} onChange={(e) => setField("hotspot_password", e.target.value)} placeholder="Proxy pass" className="rs-input" />
             </div>
-            <input value={profile.custom_proxy_domains} onChange={(e) => setField("custom_proxy_domains", e.target.value)} placeholder="Доп. домены в туннель (через запятую)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
-            <input value={profile.custom_direct_domains} onChange={(e) => setField("custom_direct_domains", e.target.value)} placeholder="Доп. домены напрямую (через запятую)" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+            <div className="flex flex-wrap gap-1 pt-1">
+              <button type="button" onClick={() => void run("Прокси", async () => setMessage(await invoke<string>("set_system_proxy", { mode: "Pac" })))} className="rs-btn">PAC</button>
+              <button type="button" onClick={() => void run("Прокси", async () => setMessage(await invoke<string>("set_system_proxy", { mode: "Full" })))} className="rs-btn">Full</button>
+              <button type="button" onClick={() => void run("Прокси", async () => setMessage(await invoke<string>("set_system_proxy", { mode: "EnvOnly" })))} className="rs-btn">Env</button>
+              <button type="button" onClick={() => void run("Прокси", async () => setMessage(await invoke<string>("clear_system_proxy")))} className="rs-btn">Выкл</button>
+            </div>
           </section>
-          <section className="rounded-xl bg-rs-surface p-2">
-            <h2 className="mb-1 text-xs font-semibold">Маршрутизация и процессы</h2>
-            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.full_tunnel_mode} onChange={(e) => setField("full_tunnel_mode", e.target.checked)} /> Весь трафик (Full tunnel)</label>
-            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.data_saver_enabled} onChange={(e) => setField("data_saver_enabled", e.target.checked)} /> Data Saver (блокировка рекламы)</label>
-            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.ai_guard_openai} onChange={(e) => setField("ai_guard_openai", e.target.checked)} /> AI Guard: OpenAI/ChatGPT</label>
-            <label className="mb-1 flex items-center gap-2"><input type="checkbox" checked={profile.ai_guard_gemini} onChange={(e) => setField("ai_guard_gemini", e.target.checked)} /> AI Guard: Google AI/Gemini</label>
-            <select value={profile.youtube_channel} onChange={(e) => setField("youtube_channel", e.target.value)} className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]">
-              <option value="warp-amnezia-out">YouTube → WARP + AmneziaWG</option>
-              <option value="direct-out">YouTube → напрямую</option>
-            </select>
-            <input value={profile.process_proxy} onChange={(e) => setField("process_proxy", e.target.value)} placeholder="Процессы в туннель (exe через запятую)" className="mb-1 w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
-            <input value={profile.process_direct} onChange={(e) => setField("process_direct", e.target.value)} placeholder="Процессы напрямую (exe через запятую)" className="w-full rounded bg-slate-800 px-2 py-1 text-[10px]" />
+
+          <section className="rs-card space-y-1.5">
+            <h2 className="text-xs font-semibold text-white">Безопасность и синхронизация</h2>
+            <div className="flex flex-wrap gap-1">
+              <button type="button" onClick={() => void run("Hello", async () => setMessage((await invoke<boolean>("verify_windows_hello")) ? "Hello OK" : "Отменено"))} className="rs-btn">Проверить Hello</button>
+              <button
+                type="button"
+                onClick={() => void run("Hello", async () => { setMessage(await invoke<string>(helloLock ? "disable_hello_lock" : "enable_hello_lock")); setHelloLock(!helloLock); })}
+                className="rs-btn"
+              >
+                {helloLock ? "Снять Hello-лок" : "Вкл. Hello-лок"}
+              </button>
+            </div>
+            <div className="flex gap-1">
+              <input value={peerHost} onChange={(e) => setPeerHost(e.target.value)} placeholder="IP телефона" className="rs-input flex-1" />
+              <input type={showPin ? "text" : "password"} value={syncPin} onChange={(e) => setSyncPin(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="PIN" className="rs-input w-20 font-mono" />
+              <button type="button" onClick={() => setShowPin((v) => !v)} className="rs-btn">{showPin ? "🙈" : "👁"}</button>
+              <button type="button" onClick={() => void run("PIN", async () => setSyncPin(await invoke<string>("generate_sync_pin")))} className="rs-btn">PIN</button>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              <button type="button" onClick={() => void run("mDNS", async () => setPeers(await invoke("discover_sync_peers", { timeoutMs: 5000 })))} className="rs-btn">Поиск</button>
+              <button type="button" onClick={() => void run("Sync Server", async () => { const r = await invoke("sync_as_server", { timeoutSecs: 60, pin: syncPin }); setSyncResult(JSON.stringify(r)); })} className="rs-btn">Ждать тел.</button>
+              <button type="button" onClick={() => void run("Sync Client", async () => { const r = await invoke("sync_as_client", { host: peerHost, pin: syncPin }); setSyncResult(JSON.stringify(r)); })} className="rs-btn">К ПК</button>
+              <button type="button" onClick={() => { if (window.confirm("Забыть устройство?")) void run("Забыть", async () => setMessage(await invoke<string>("forget_sync_peer"))); }} className="rs-btn text-rs-red">Забыть</button>
+            </div>
+            {peers.map((peer) => (
+              <button key={peer.fullname} type="button" onClick={() => setPeerHost(peer.addresses[0] ?? peerHost)} className="rs-btn w-full text-left text-[10px]">
+                {peer.fullname} ({peer.addresses.join(", ")})
+              </button>
+            ))}
+            {syncResult && <p className="truncate font-mono text-[9px] text-slate-400">{syncResult}</p>}
+            <div className="flex gap-1 pt-1">
+              <input type="password" value={backupPassword} onChange={(e) => setBackupPassword(e.target.value)} placeholder="Пароль .rshield" className="rs-input flex-1" />
+              <button type="button" onClick={() => void run("Экспорт", async () => setBackupBlob(await invoke<string>("create_rshield_backup", { payloadJson: backupPayload || JSON.stringify(buildPayload(profile)), password: backupPassword })))} className="rs-btn">Экспорт</button>
+              <button type="button" onClick={() => void run("Импорт", async () => setBackupPayload(await invoke<string>("open_rshield_backup", { containerB64: backupBlob, password: backupPassword })))} className="rs-btn">Импорт</button>
+            </div>
+            {(backupBlob || backupPayload) && (
+              <textarea value={backupBlob} onChange={(e) => setBackupBlob(e.target.value)} rows={2} placeholder="base64 .rshield" className="rs-input font-mono text-[9px]" />
+            )}
+          </section>
+
+          <section className="rs-card space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">Логи ядра и карантин</h2>
+              <div className="flex gap-1">
+                <button type="button" onClick={() => void refreshLogs()} className="rs-btn py-0.5 text-[10px]">Логи</button>
+                <button type="button" onClick={() => void run("Карантин", async () => { setMessage(await invoke<string>("clear_quarantine")); setQuarantine([]); })} className="rs-btn py-0.5 text-[10px]">Сброс ({quarantine.length})</button>
+              </div>
+            </div>
+            {netProfiles.length > 0 && (
+              <p className="text-[10px] text-slate-400">
+                Сетей в памяти: {netProfiles.length}{" "}
+                <button type="button" onClick={() => void run("Сети", async () => { await invoke("clear_network_profiles"); setNetProfiles([]); })} className="underline">очистить</button>
+              </p>
+            )}
+            {showLogs && (
+              <div className="space-y-1">
+                <pre className="max-h-36 overflow-auto rounded-lg bg-slate-950/70 p-2 font-mono text-[9px] text-slate-300">
+                  {coreLogs.length > 0 ? coreLogs.join("\n") : "Логов пока нет"}
+                </pre>
+                <button
+                  type="button"
+                  onClick={() => { void navigator.clipboard?.writeText(coreLogs.join("\n")); setMessage("Логи скопированы"); }}
+                  className="rs-btn w-full"
+                >
+                  Копировать логи
+                </button>
+              </div>
+            )}
           </section>
         </div>
       )}

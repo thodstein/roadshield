@@ -8,6 +8,7 @@ pub mod pac_server;
 pub mod platform;
 pub mod profile_sync;
 pub use roadshield_core_service as service;
+pub mod servers;
 pub mod sync;
 pub mod sync_state;
 pub mod tls;
@@ -15,25 +16,54 @@ pub mod warp;
 
 use config::ProfileInput;
 use diagnostics::{IpDnsAuditResult, LiveDomainSniffer, SniffedDomain};
+use failover::FailoverClock;
 use health::HealthItem;
 use pac::PacConfig;
 use serde::Serialize;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{Manager, State};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+const MAX_LOCAL_LOGS: usize = 250;
 static HELLO_UNLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
-#[derive(Default)]
 pub struct SidecarState {
     child: Mutex<Option<Child>>,
     active_channel: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
     system_proxy_enabled: AtomicBool,
+    logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Default for SidecarState {
+    fn default() -> Self {
+        Self {
+            child: Mutex::new(None),
+            active_channel: Mutex::new(String::new()),
+            started_at: Mutex::new(None),
+            system_proxy_enabled: AtomicBool::new(false),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOCAL_LOGS))),
+        }
+    }
+}
+
+fn push_local_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    let masked = service::mask_log_line(&line);
+    if masked.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = logs.lock() {
+        guard.push_back(masked);
+        while guard.len() > MAX_LOCAL_LOGS {
+            guard.pop_front();
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -122,11 +152,11 @@ fn config_path() -> Option<PathBuf> {
 }
 
 fn validate_real_profile(profile: &ProfileInput) -> Result<(), String> {
-    let problems = profile.validate();
+    let problems = profile.validate_for_runtime();
     if !problems.is_empty() {
         return Err(problems.join("; "));
     }
-    let secrets = [
+    let checked = [
         ("warp_private_key", profile.warp_private_key.as_str()),
         ("warp_ipv6", profile.warp_ipv6.as_str()),
         ("warp_server", profile.warp_server.as_str()),
@@ -139,18 +169,247 @@ fn validate_real_profile(profile: &ProfileInput) -> Result<(), String> {
         ("hotspot_user", profile.hotspot_user.as_str()),
         ("hotspot_password", profile.hotspot_password.as_str()),
     ];
-    for (name, value) in secrets {
-        if value.trim().is_empty() {
-            return Err(format!("поле {name} не заполнено"));
-        }
+    for (name, value) in checked {
         if value.contains('<') || value.contains('>') {
             return Err(format!("поле {name} содержит плейсхолдер; укажите реальное значение"));
         }
-        if value.chars().any(|c| c.is_whitespace()) && name != "warp_private_key" && name != "worker_uuid" {
-            return Err(format!("поле {name} не должно содержать пробелы"));
-        }
     }
     Ok(())
+}
+
+fn quarantine_file() -> PathBuf {
+    app_data_dir().join("quarantine.json")
+}
+
+fn network_profiles_file() -> PathBuf {
+    app_data_dir().join("network-profiles.json")
+}
+
+fn load_quarantine() -> warp::SmartQuarantine {
+    std::fs::read_to_string(quarantine_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_quarantine(q: &warp::SmartQuarantine) {
+    let dir = app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string(q) {
+        let _ = std::fs::write(quarantine_file(), text);
+    }
+}
+
+fn load_network_profiles() -> warp::NetworkAwareProfiles {
+    std::fs::read_to_string(network_profiles_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_network_profiles(np: &warp::NetworkAwareProfiles) {
+    let dir = app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string(np) {
+        let _ = std::fs::write(network_profiles_file(), text);
+    }
+}
+
+fn resolve_proxy_credentials(
+    proxy_user: Option<String>,
+    proxy_pass: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match (proxy_user, proxy_pass) {
+        (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => (Some(u), Some(p)),
+        _ => {
+            let (u, p) = load_hotspot_credentials();
+            if !u.is_empty() && !p.is_empty() {
+                (Some(u), Some(p))
+            } else {
+                (None, None)
+            }
+        }
+    }
+}
+
+struct RealChannelProbe {
+    custom_servers: Vec<servers::CustomServerNode>,
+}
+
+impl failover::ChannelProbe for RealChannelProbe {
+    fn probe(&self, endpoint: &failover::ChannelEndpoint, timeout_ms: u64) -> failover::ProbeResult {
+        let ping = match endpoint.kind {
+            failover::ChannelKind::Warp => servers::probe_udp_wg(&endpoint.host, endpoint.port, timeout_ms),
+            failover::ChannelKind::Worker | failover::ChannelKind::SmartDns => {
+                servers::probe_tcp(&endpoint.host, endpoint.port, timeout_ms)
+            }
+            failover::ChannelKind::Manual => {
+                let is_udp = self
+                    .custom_servers
+                    .iter()
+                    .find(|n| n.outbound_tag() == endpoint.id)
+                    .map(|n| matches!(n.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Wireguard))
+                    .unwrap_or(false);
+                if is_udp {
+                    servers::probe_udp_wg(&endpoint.host, endpoint.port, timeout_ms)
+                } else {
+                    servers::probe_tcp(&endpoint.host, endpoint.port, timeout_ms)
+                }
+            }
+        };
+        failover::ProbeResult {
+            success: ping.reachable,
+            latency_ms: ping.latency_ms.max(0) as u64,
+            detail: ping.detail,
+        }
+    }
+}
+
+struct SystemClock;
+impl failover::FailoverClock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
+    let now_ms = SystemClock.now_ms() as i64;
+    let quarantine = load_quarantine();
+    let quarantined = quarantine.active_addresses(now_ms);
+    let mut np = load_network_profiles();
+    let prefer_worker = np.should_start_with_worker("desktop:default");
+
+    let mut effective = profile.clone();
+    if !effective.preferred_server_tag.is_empty() {
+        if let Some(node) = effective
+            .custom_servers
+            .iter()
+            .find(|n| n.enabled && n.outbound_tag() == effective.preferred_server_tag)
+        {
+            let ping = if matches!(node.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Wireguard) {
+                servers::probe_udp_wg(&node.server, node.port, 1800)
+            } else {
+                servers::probe_tcp(&node.server, node.port, 1800)
+            };
+            if ping.reachable {
+                let label = format!("{} ({}) • {} мс", node.name, node.protocol.badge(), ping.latency_ms);
+                return (effective, label);
+            }
+        }
+        if let Some(relay) = servers::CLEAN_RELAYS
+            .iter()
+            .find(|r| r.outbound_tag == effective.preferred_server_tag)
+        {
+            if effective.has_valid_worker() {
+                let ping = servers::probe_tcp(&effective.worker_server, 443, 1800);
+                if ping.reachable {
+                    let label = format!("Worker • {} • {} мс", relay.name, ping.latency_ms);
+                    return (effective, label);
+                }
+            }
+        }
+    }
+
+    let primary_warp = if effective.has_valid_warp() {
+        Some(failover::ChannelEndpoint {
+            kind: failover::ChannelKind::Warp,
+            id: "warp-amnezia-out".into(),
+            host: effective.warp_server.clone(),
+            port: effective.warp_port,
+        })
+    } else {
+        None
+    };
+    let manual = effective.active_custom_servers().first().map(|n| failover::ChannelEndpoint {
+        kind: failover::ChannelKind::Manual,
+        id: n.outbound_tag(),
+        host: n.server.clone(),
+        port: n.port,
+    });
+    let worker_ep = if effective.has_valid_worker() {
+        failover::ChannelEndpoint {
+            kind: failover::ChannelKind::Worker,
+            id: "cf-worker-vless-out".into(),
+            host: effective.worker_server.clone(),
+            port: 443,
+        }
+    } else if let Some(ref m) = manual {
+        m.clone()
+    } else {
+        failover::ChannelEndpoint {
+            kind: failover::ChannelKind::SmartDns,
+            id: "dns-smart-ai".into(),
+            host: if effective.smart_dns_host.is_empty() { "dns.google".into() } else { effective.smart_dns_host.clone() },
+            port: 443,
+        }
+    };
+    let smart_dns = failover::ChannelEndpoint {
+        kind: failover::ChannelKind::SmartDns,
+        id: "dns-smart-ai".into(),
+        host: if effective.smart_dns_host.is_empty() { "dns.google".into() } else { effective.smart_dns_host.clone() },
+        port: 443,
+    };
+    let probe = RealChannelProbe {
+        custom_servers: effective.custom_servers.clone(),
+    };
+    let input = failover::FailoverInput {
+        primary_warp,
+        backup_warps: Vec::new(),
+        worker: worker_ep,
+        smart_dns,
+        manual,
+        prefer_worker_immediately: prefer_worker || !effective.has_valid_warp(),
+        quarantined,
+    };
+    let result = failover::failover(&probe, &SystemClock, &failover::FailoverConfig::default(), &input);
+    let udp_blocked = effective.has_valid_warp()
+        && result
+            .steps
+            .iter()
+            .any(|s| s.channel == failover::ChannelKind::Warp && s.outcome.starts_with("failed:"));
+    if udp_blocked && effective.telegram_channel == "warp-amnezia-out" && effective.has_valid_worker() {
+        effective.telegram_channel = "cf-worker-vless-out".into();
+    }
+    let latency = result
+        .selected_id
+        .as_deref()
+        .and_then(|id| result.steps.iter().find(|s| s.endpoint_id == id && s.outcome == "ok"))
+        .and_then(|s| s.latency_ms);
+    let label = match result.selected_kind {
+        Some(failover::ChannelKind::Warp) => {
+            np.record_mobile("desktop:default", "warp-amnezia-out", Some(effective.warp_server.clone()), false, now_ms);
+            save_network_profiles(&np);
+            match latency {
+                Some(ms) => format!("WARP + AmneziaWG • {ms} мс"),
+                None => "WARP + AmneziaWG".into(),
+            }
+        }
+        Some(failover::ChannelKind::Worker) => {
+            np.record_mobile("desktop:default", "cf-worker-vless-out", None, udp_blocked, now_ms);
+            save_network_profiles(&np);
+            match latency {
+                Some(ms) => format!("Cloudflare Worker ({}) • {ms} мс", effective.proxy_ip),
+                None => format!("Cloudflare Worker ({})", effective.proxy_ip),
+            }
+        }
+        Some(failover::ChannelKind::Manual) => {
+            let name = result
+                .selected_id
+                .as_deref()
+                .and_then(|id| effective.custom_servers.iter().find(|n| n.outbound_tag() == id))
+                .map(|n| format!("{} ({})", n.name, n.protocol.badge()))
+                .unwrap_or_else(|| "Ручной сервер".into());
+            match latency {
+                Some(ms) => format!("{name} • {ms} мс"),
+                None => name,
+            }
+        }
+        _ => "Авто (WARP → Worker)".into(),
+    };
+    (effective, label)
 }
 
 fn hello_lock_file() -> PathBuf {
@@ -405,24 +664,25 @@ fn clear_system_proxy(state: State<'_, SidecarState>) -> Result<String, String> 
     result
 }
 
-fn ensure_config_from_profile() -> Result<PathBuf, String> {
+fn ensure_config_from_profile() -> Result<(PathBuf, String), String> {
     if let Some(env_path) = std::env::var("ROADSHIELD_CONFIG_PATH")
         .ok()
         .map(PathBuf::from)
         .filter(|path| path.is_file())
     {
-        return Ok(env_path);
+        return Ok((env_path, "Custom config".into()));
     }
     let raw = load_profile_raw()?;
     let profile: ProfileInput =
         serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
     validate_real_profile(&profile)?;
-    let config_text = config::generate_runtime_config(&profile)?;
+    let (effective, active_label) = select_connect_channel(&profile);
+    let config_text = config::generate_runtime_config(&effective)?;
     let dir = app_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = generated_config_file();
     std::fs::write(&path, config_text).map_err(|e| e.to_string())?;
-    Ok(path)
+    Ok((path, active_label))
 }
 
 #[tauri::command]
@@ -513,17 +773,17 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
             return Ok("Туннель остановлен: RoadShieldCoreService".into());
         }
         require_hello()?;
-        let cfg = ensure_config_from_profile()?;
+        let (cfg, active_label) = ensure_config_from_profile()?;
         let response = service_reply(&format!("TUNNEL_START\t{}", cfg.display()));
         let _ = std::fs::remove_file(&cfg);
         response.ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())??;
         if let Ok(mut channel) = state.active_channel.lock() {
-            *channel = "WARP + AmneziaWG → Cloudflare Worker (service)".into();
+            *channel = active_label.clone();
         }
         if let Ok(mut started) = state.started_at.lock() {
             *started = Some(Instant::now());
         }
-        return Ok("Туннель запущен: RoadShieldCoreService".into());
+        return Ok(format!("Туннель запущен: {active_label}"));
     }
     let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
     if let Some(child) = guard.as_mut() {
@@ -538,7 +798,7 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
     let sidecar = find_sidecar().ok_or_else(|| {
         "sing-box.exe sidecar не найден: запустите scripts/fetch-desktop-binaries.ps1 (Windows amd64, AmneziaWG-сборка)".to_string()
     })?;
-    let cfg = ensure_config_from_profile()?;
+    let (cfg, active_label) = ensure_config_from_profile()?;
     let base_dir = sidecar
         .parent()
         .map(|p| p.to_path_buf())
@@ -550,6 +810,9 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
     } else {
         base_dir
     };
+    if let Ok(mut logs) = state.logs.lock() {
+        logs.clear();
+    }
     let child_result = Command::new(&sidecar)
         .arg("run")
         .arg("-D")
@@ -557,16 +820,49 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         .arg("-c")
         .arg(&cfg)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn();
-    let child = match child_result {
+    let mut child = match child_result {
         Ok(child) => child,
         Err(err) => {
             let _ = std::fs::remove_file(&cfg);
             return Err(format!("Не удалось запустить sing-box.exe: {err}"));
         }
     };
+    if let Some(stdout) = child.stdout.take() {
+        let logs = Arc::clone(&state.logs);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                push_local_log(&logs, line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let logs = Arc::clone(&state.logs);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                push_local_log(&logs, line);
+            }
+        });
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    if let Ok(Some(exit_status)) = child.try_wait() {
+        let _ = std::fs::remove_file(&cfg);
+        let tail: Vec<String> = state
+            .logs
+            .lock()
+            .map(|g| g.iter().rev().take(6).rev().cloned().collect())
+            .unwrap_or_default();
+        let detail = if tail.is_empty() {
+            format!("exit code {:?}", exit_status.code())
+        } else {
+            tail.join(" | ")
+        };
+        return Err(format!("sing-box завершился с ошибкой: {detail}"));
+    }
     *guard = Some(child);
     let cleanup_cfg = cfg.clone();
     std::thread::spawn(move || {
@@ -574,12 +870,12 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         let _ = std::fs::remove_file(cleanup_cfg);
     });
     if let Ok(mut channel) = state.active_channel.lock() {
-        *channel = "WARP + AmneziaWG → Cloudflare Worker".into();
+        *channel = active_label.clone();
     }
     if let Ok(mut started) = state.started_at.lock() {
         *started = Some(Instant::now());
     }
-    Ok("Туннель запущен: sing-box.exe".into())
+    Ok(format!("Туннель запущен: {active_label}"))
 }
 
 fn do_fix(state: &SidecarState) -> Result<String, String> {
@@ -609,7 +905,15 @@ fn fix_connection(state: State<'_, SidecarState>) -> Result<String, String> {
 
 #[tauri::command]
 fn get_config_preview(profile: Option<ProfileInput>) -> Result<String, String> {
-    config::generate_runtime_config(&profile.unwrap_or_default())
+    let p = profile.unwrap_or_default();
+    if p.has_valid_warp() || p.has_valid_worker() || !p.active_custom_servers().is_empty() {
+        config::generate_runtime_config(&p)
+    } else {
+        let legacy = config::generate_config(&p)?;
+        let value: serde_json::Value = serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+        let migrated = config::migrate_config_to_current_schema(value)?;
+        serde_json::to_string_pretty(&migrated).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -636,8 +940,9 @@ fn get_windows_proxy_command(
 
 #[tauri::command]
 async fn check_health(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<Vec<HealthItem>, String> {
+    let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     tauri::async_runtime::spawn_blocking(move || {
-        health::check_services(proxy_user.as_deref(), proxy_pass.as_deref())
+        health::check_services(user.as_deref(), pass.as_deref())
     })
     .await
     .map_err(|e| format!("health check failed: {e}"))
@@ -679,8 +984,9 @@ fn regenerate_amnezia_preset() -> warp::AmneziaPreset {
 
 #[tauri::command]
 async fn run_ip_dns_audit(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<IpDnsAuditResult, String> {
+    let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::run_audit(proxy_user.as_deref(), proxy_pass.as_deref())
+        diagnostics::run_audit(user.as_deref(), pass.as_deref())
     })
     .await
     .map_err(|e| format!("audit failed: {e}"))
@@ -709,12 +1015,144 @@ async fn fetch_sniffer(clash_secret: String) -> Result<Vec<SniffedDomain>, Strin
 
 #[tauri::command]
 async fn check_claude_safety(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<serde_json::Value, String> {
+    let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     let (safe, indicator, warning) = tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::check_claude_safety(proxy_user.as_deref(), proxy_pass.as_deref())
+        diagnostics::check_claude_safety(user.as_deref(), pass.as_deref())
     })
     .await
     .map_err(|e| format!("claude safety failed: {e}"))??;
+    if !safe {
+        if let Ok(raw) = load_profile_raw() {
+            if let Ok(profile) = serde_json::from_str::<ProfileInput>(&raw) {
+                let target = if profile.claude_channel == "warp-amnezia-out" {
+                    format!("{}:{}", profile.warp_server, profile.warp_port)
+                } else {
+                    profile.proxy_ip.clone()
+                };
+                if !target.trim().is_empty() && !target.contains('<') {
+                    let mut q = load_quarantine();
+                    q.quarantine(&target, warp::QuarantineReason::Http403, SystemClock.now_ms() as i64);
+                    save_quarantine(&q);
+                }
+            }
+        }
+    }
     Ok(serde_json::json!({ "safe": safe, "indicator": indicator, "warning": warning }))
+}
+
+#[tauri::command]
+fn get_clean_catalog() -> servers::CleanCatalog {
+    servers::clean_catalog()
+}
+
+#[tauri::command]
+fn import_server_uris(raw_text: String) -> Result<serde_json::Value, String> {
+    let (nodes, errors) = servers::parse_bulk_uris(&raw_text);
+    if nodes.is_empty() {
+        return Err(errors.first().cloned().unwrap_or_else(|| "Не удалось распознать URI".into()));
+    }
+    Ok(serde_json::json!({ "nodes": nodes, "errors": errors }))
+}
+
+#[tauri::command]
+async fn ping_servers(
+    warp_server: Option<String>,
+    warp_port: Option<u16>,
+    worker_server: Option<String>,
+    custom_servers: Option<Vec<servers::CustomServerNode>>,
+) -> Result<Vec<servers::ServerPing>, String> {
+    let (ws, wp, workers, custom) = match load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+    {
+        Some(p) => (
+            warp_server.unwrap_or(p.warp_server),
+            warp_port.unwrap_or(p.warp_port),
+            worker_server.unwrap_or(p.worker_server),
+            custom_servers.unwrap_or(p.custom_servers),
+        ),
+        None => (
+            warp_server.unwrap_or_default(),
+            warp_port.unwrap_or(2408),
+            worker_server.unwrap_or_default(),
+            custom_servers.unwrap_or_default(),
+        ),
+    };
+    tauri::async_runtime::spawn_blocking(move || servers::ping_all(&ws, wp, &workers, &custom))
+        .await
+        .map_err(|e| format!("ping failed: {e}"))
+}
+
+#[tauri::command]
+async fn scan_edge_ips() -> Result<Vec<servers::ServerPing>, String> {
+    tauri::async_runtime::spawn_blocking(servers::scan_edge_ips)
+        .await
+        .map_err(|e| format!("edge scan failed: {e}"))
+}
+
+#[tauri::command]
+fn get_quarantine() -> Vec<warp::QuarantineEntry> {
+    load_quarantine().active(SystemClock.now_ms() as i64)
+}
+
+#[tauri::command]
+fn clear_quarantine() -> Result<String, String> {
+    let mut q = load_quarantine();
+    q.clear();
+    save_quarantine(&q);
+    Ok("Карантин очищен".into())
+}
+
+#[tauri::command]
+fn get_network_profiles() -> Vec<warp::NetworkProfileRecord> {
+    load_network_profiles().records().to_vec()
+}
+
+#[tauri::command]
+fn clear_network_profiles() -> Result<String, String> {
+    save_network_profiles(&warp::NetworkAwareProfiles::default());
+    Ok("Память сетей очищена".into())
+}
+
+#[tauri::command]
+fn add_custom_domain(domain: String, route: String) -> Result<String, String> {
+    require_hello()?;
+    let normalized = domain.trim().to_ascii_lowercase().trim_end_matches('.').to_string();
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || normalized.contains("..")
+        || !normalized.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    {
+        return Err(format!("Некорректный домен: {domain}"));
+    }
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    profile.custom_proxy_domains.retain(|d| d != &normalized);
+    profile.custom_direct_domains.retain(|d| d != &normalized);
+    if route.eq_ignore_ascii_case("DIRECT") {
+        profile.custom_direct_domains.push(normalized.clone());
+    } else {
+        profile.custom_proxy_domains.push(normalized.clone());
+    }
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+    Ok(format!("Домен {normalized} добавлен"))
+}
+
+#[tauri::command]
+fn get_core_logs(state: State<'_, SidecarState>) -> Vec<String> {
+    if let Some(Ok(value)) = service_reply("TUNNEL_LOGS") {
+        if let Some(lines) = value.get("logs").and_then(|v| v.as_array()) {
+            let parsed: Vec<String> = lines.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    state
+        .logs
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -740,6 +1178,7 @@ async fn update_srs(
     let manifest: diagnostics::SrsManifest =
         serde_json::from_str(include_str!("../../../app/src/main/assets/srs-manifest.json"))
             .map_err(|e| format!("manifest parse failed: {e}"))?;
+    let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     tauri::async_runtime::spawn_blocking(move || {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -748,7 +1187,7 @@ async fn update_srs(
         diagnostics::update_srs(
             &rules_dir,
             &manifest.artifacts,
-            |url| diagnostics::fetch_srs_through_tunnel(proxy_user.as_deref(), proxy_pass.as_deref(), url),
+            |url| diagnostics::fetch_srs_through_tunnel(user.as_deref(), pass.as_deref(), url),
             now,
         )
     })
@@ -1219,7 +1658,17 @@ pub fn run() {
             disable_hello_lock,
             hello_lock_state,
             set_system_proxy,
-            clear_system_proxy
+            clear_system_proxy,
+            get_clean_catalog,
+            import_server_uris,
+            ping_servers,
+            scan_edge_ips,
+            get_quarantine,
+            clear_quarantine,
+            get_network_profiles,
+            clear_network_profiles,
+            add_custom_domain,
+            get_core_logs
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");

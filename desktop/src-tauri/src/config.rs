@@ -1,3 +1,4 @@
+use crate::servers::{self, CustomServerNode, ServerProtocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -104,10 +105,36 @@ pub struct ProfileInput {
     pub custom_proxy_domains: Vec<String>,
     #[serde(default)]
     pub custom_direct_domains: Vec<String>,
+    #[serde(default = "default_telegram_channel")]
+    pub telegram_channel: String,
+    #[serde(default = "default_claude_channel")]
+    pub claude_channel: String,
+    #[serde(default = "default_ai_general_channel")]
+    pub ai_general_channel: String,
+    #[serde(default)]
+    pub extra_worker_relays: Vec<String>,
+    #[serde(default)]
+    pub backup_proxy_ips: Vec<String>,
+    #[serde(default)]
+    pub custom_servers: Vec<CustomServerNode>,
+    #[serde(default)]
+    pub preferred_server_tag: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_telegram_channel() -> String {
+    "warp-amnezia-out".into()
+}
+
+fn default_claude_channel() -> String {
+    "cf-worker-vless-out".into()
+}
+
+fn default_ai_general_channel() -> String {
+    "primary-auto-out".into()
 }
 
 impl Default for ProfileInput {
@@ -145,7 +172,81 @@ impl ProfileInput {
             ai_guard_gemini: true,
             custom_proxy_domains: vec![],
             custom_direct_domains: vec![],
+            telegram_channel: default_telegram_channel(),
+            claude_channel: default_claude_channel(),
+            ai_general_channel: default_ai_general_channel(),
+            extra_worker_relays: vec![],
+            backup_proxy_ips: vec![],
+            custom_servers: vec![],
+            preferred_server_tag: String::new(),
         }
+    }
+
+    pub fn has_valid_warp(&self) -> bool {
+        let non_placeholder = |v: &str| !v.trim().is_empty() && !v.contains('<') && !v.contains('>');
+        non_placeholder(&self.warp_private_key)
+            && non_placeholder(&self.warp_ipv6)
+            && non_placeholder(&self.warp_server)
+            && self.warp_port > 0
+            && (3..=6).contains(&self.jc)
+            && (40..=60).contains(&self.jmin)
+            && (80..=120).contains(&self.jmax)
+            && self.jmin < self.jmax
+    }
+
+    pub fn has_valid_worker(&self) -> bool {
+        let clean = |v: &str| {
+            !v.trim().is_empty()
+                && !v.contains('<')
+                && !v.contains('>')
+                && !v.chars().any(|c| matches!(c, '?' | '#' | '/' | ' '))
+        };
+        clean(&self.worker_server)
+            && clean(&self.worker_domain)
+            && !self.worker_uuid.trim().is_empty()
+            && !self.worker_uuid.contains('<')
+            && !self.worker_uuid.chars().any(char::is_whitespace)
+            && clean(&self.proxy_ip)
+            && !self.proxy_ip.contains('&')
+    }
+
+    pub fn active_custom_servers(&self) -> Vec<&CustomServerNode> {
+        self.custom_servers
+            .iter()
+            .filter(|node| node.enabled && node.validate().is_ok())
+            .collect()
+    }
+
+    pub fn validate_for_runtime(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.youtube_channel != "warp-amnezia-out" && self.youtube_channel != "direct-out" {
+            problems.push("youtube-out must be warp-amnezia-out or direct-out (never Cloudflare Worker)".into());
+        }
+        if self.clash_secret.trim().is_empty() || self.clash_secret.contains('<') {
+            problems.push("clash_secret is required".into());
+        }
+        if self.hotspot_user.trim().is_empty() || self.hotspot_password.trim().is_empty() {
+            problems.push("hotspot credentials are required".into());
+        }
+        if !self.has_valid_warp() && !self.has_valid_worker() && self.active_custom_servers().is_empty() {
+            problems.push("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
+        }
+        for domain in self.custom_proxy_domains.iter().chain(self.custom_direct_domains.iter()) {
+            let ok = !domain.is_empty()
+                && domain.len() <= 253
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+                && !domain.starts_with('.')
+                && !domain.starts_with('-')
+                && !domain.ends_with('.')
+                && !domain.ends_with('-')
+                && !domain.contains("..");
+            if !ok {
+                problems.push(format!("invalid custom domain: {domain}"));
+            }
+        }
+        problems
     }
 
     pub fn validate(&self) -> Vec<String> {
@@ -490,25 +591,32 @@ fn migrate_dns_server(
     let mut migrated = Map::new();
     if let Some(rest) = address.strip_prefix("https://") {
         let (host, port, path) = parse_https_dns_address(rest, address)?;
-        migrated.insert("type".to_string(), Value::String("https".to_string()));
-        migrated.insert("tag".to_string(), Value::String(tag.to_string()));
-        migrated.insert("server".to_string(), Value::String(host));
-        if let Some(port) = port {
-            migrated.insert("server_port".to_string(), json!(port));
-        }
-        migrated.insert("path".to_string(), Value::String(path));
-        if let Some(resolver) = server
-            .get("address_resolver")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            migrated.insert(
-                "domain_resolver".to_string(),
-                Value::String(resolver.to_string()),
-            );
-        }
-        if let Some(detour) = detour {
-            migrated.insert("detour".to_string(), Value::String(detour.to_string()));
+        // Yandex 77.88.8.8 does not serve DoH over raw IP (closes TLS with empty reply).
+        if host == "77.88.8.8" {
+            migrated.insert("type".to_string(), Value::String("udp".to_string()));
+            migrated.insert("tag".to_string(), Value::String(tag.to_string()));
+            migrated.insert("server".to_string(), Value::String(host));
+        } else {
+            migrated.insert("type".to_string(), Value::String("https".to_string()));
+            migrated.insert("tag".to_string(), Value::String(tag.to_string()));
+            migrated.insert("server".to_string(), Value::String(host));
+            if let Some(port) = port {
+                migrated.insert("server_port".to_string(), json!(port));
+            }
+            migrated.insert("path".to_string(), Value::String(path));
+            if let Some(resolver) = server
+                .get("address_resolver")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                migrated.insert(
+                    "domain_resolver".to_string(),
+                    Value::String(resolver.to_string()),
+                );
+            }
+            if let Some(detour) = detour {
+                migrated.insert("detour".to_string(), Value::String(detour.to_string()));
+            }
         }
     } else if address.contains("://") {
         return Err(format!("unsupported dns server address scheme: {address}"));
@@ -695,10 +803,385 @@ pub fn migrate_config_to_current_schema(mut config: Value) -> Result<Value, Stri
     Ok(config)
 }
 
-/// Generates the sing-box config and migrates it to the current sing-box schema used at runtime.
+fn build_worker_ws_path(primary_proxy_ip: &str, fallbacks: &[String]) -> String {
+    let format_target = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.contains(':') {
+            if trimmed.ends_with(']') {
+                format!("{trimmed}:443")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            format!("{trimmed}:443")
+        }
+    };
+    let mut all: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        if raw.trim().is_empty() {
+            return;
+        }
+        let formatted = format_target(raw);
+        if !all.iter().any(|existing| existing.eq_ignore_ascii_case(&formatted)) && all.len() < 5 {
+            all.push(formatted);
+        }
+    };
+    push_unique(primary_proxy_ip);
+    for ip in fallbacks {
+        push_unique(ip);
+    }
+    format!("/?ed=2048&proxyip={}", all.join(","))
+}
+
+fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks: &[String]) -> Value {
+    json!({
+        "type": "vless",
+        "tag": tag,
+        "server": p.worker_server,
+        "server_port": 443,
+        "uuid": p.worker_uuid,
+        "tls": { "enabled": true, "server_name": p.worker_domain, "utls": { "enabled": true, "fingerprint": "chrome" } },
+        "transport": {
+            "type": "ws",
+            "path": build_worker_ws_path(proxy_ip, fallbacks),
+            "headers": { "Host": p.worker_domain },
+            "max_early_data": 2048,
+            "early_data_header_name": "Sec-WebSocket-Protocol"
+        }
+    })
+}
+
+fn build_custom_outbound(node: &CustomServerNode) -> Value {
+    let tag = node.outbound_tag();
+    match node.protocol {
+        ServerProtocol::VlessReality => {
+            let mut reality = Map::new();
+            reality.insert("enabled".into(), json!(true));
+            reality.insert("public_key".into(), json!(node.public_key));
+            if !node.short_id.is_empty() {
+                reality.insert("short_id".into(), json!(node.short_id));
+            }
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("vless"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("uuid".into(), json!(node.uuid_or_password));
+            if !node.flow.is_empty() {
+                obj.insert("flow".into(), json!(node.flow));
+            }
+            obj.insert(
+                "tls".into(),
+                json!({
+                    "enabled": true,
+                    "server_name": node.sni,
+                    "utls": { "enabled": true, "fingerprint": if node.fingerprint.is_empty() { "chrome" } else { node.fingerprint.as_str() } },
+                    "reality": Value::Object(reality),
+                }),
+            );
+            Value::Object(obj)
+        }
+        ServerProtocol::VlessWs => {
+            let sni = if node.sni.is_empty() { node.ws_host.as_str() } else { node.sni.as_str() };
+            let ws_host = if node.ws_host.is_empty() { sni } else { node.ws_host.as_str() };
+            let ws_path = if node.ws_path.is_empty() { "/" } else { node.ws_path.as_str() };
+            json!({
+                "type": "vless",
+                "tag": tag,
+                "server": node.server,
+                "server_port": node.port,
+                "uuid": node.uuid_or_password,
+                "tls": { "enabled": true, "server_name": sni, "utls": { "enabled": true, "fingerprint": "chrome" } },
+                "transport": { "type": "ws", "path": ws_path, "headers": { "Host": ws_host } }
+            })
+        }
+        ServerProtocol::Hysteria2 => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("hysteria2"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("password".into(), json!(node.uuid_or_password));
+            if !node.obfs_type.is_empty() && !node.obfs_password.is_empty() {
+                obj.insert("obfs".into(), json!({ "type": node.obfs_type, "password": node.obfs_password }));
+            }
+            obj.insert("tls".into(), json!({
+                "enabled": true,
+                "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() },
+            }));
+            Value::Object(obj)
+        }
+        ServerProtocol::Trojan => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("trojan"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("password".into(), json!(node.uuid_or_password));
+            obj.insert("tls".into(), json!({
+                "enabled": true,
+                "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() },
+                "utls": { "enabled": true, "fingerprint": "chrome" }
+            }));
+            if !node.ws_path.is_empty() {
+                let mut tr = Map::new();
+                tr.insert("type".into(), json!("ws"));
+                tr.insert("path".into(), json!(node.ws_path));
+                if !node.ws_host.is_empty() {
+                    tr.insert("headers".into(), json!({ "Host": node.ws_host }));
+                }
+                obj.insert("transport".into(), Value::Object(tr));
+            }
+            Value::Object(obj)
+        }
+        ServerProtocol::Shadowsocks => json!({
+            "type": "shadowsocks",
+            "tag": tag,
+            "server": node.server,
+            "server_port": node.port,
+            "method": node.ss_method,
+            "password": node.uuid_or_password,
+        }),
+        ServerProtocol::Wireguard => {
+            let mut addrs: Vec<String> = Vec::new();
+            if !node.wg_address_v4.is_empty() {
+                addrs.push(node.wg_address_v4.clone());
+            }
+            if !node.wg_address_v6.is_empty() {
+                addrs.push(node.wg_address_v6.clone());
+            }
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("wireguard"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("local_address".into(), json!(addrs));
+            obj.insert("private_key".into(), json!(node.wg_private_key));
+            obj.insert("peer_public_key".into(), json!(node.wg_peer_public_key));
+            if node.wg_reserved.len() == 3 {
+                obj.insert("reserved".into(), json!(node.wg_reserved));
+            }
+            obj.insert("mtu".into(), json!(1280));
+            if let (Some(jc), Some(jmin), Some(jmax)) = (node.jc, node.jmin, node.jmax) {
+                obj.insert("jc".into(), json!(jc));
+                obj.insert("jmin".into(), json!(jmin));
+                obj.insert("jmax".into(), json!(jmax));
+                obj.insert("s1".into(), json!(0));
+                obj.insert("s2".into(), json!(0));
+                obj.insert("h1".into(), json!(1));
+                obj.insert("h2".into(), json!(2));
+                obj.insert("h3".into(), json!(3));
+                obj.insert("h4".into(), json!(4));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+/// Generates the sing-box config and migrates it to the current sing-box 1.15 schema used at runtime.
+/// Supports partial profiles (at least one valid channel), curated regional ProxyIP relays, and
+/// custom servers (VLESS Reality/WS, Hysteria2, Trojan, Shadowsocks, WireGuard/AWG).
 pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
-    let legacy = generate_config(p)?;
-    let value: Value = serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+    let mut effective = p.clone();
+    if effective.smart_dns_host.trim().is_empty() || effective.smart_dns_host.contains('<') {
+        effective.smart_dns_host = "dns.google".into();
+    }
+    let warp_ok = effective.has_valid_warp();
+    let worker_ok = effective.has_valid_worker();
+    let custom_nodes: Vec<CustomServerNode> = effective
+        .custom_servers
+        .iter()
+        .filter(|n| n.enabled && n.validate().is_ok())
+        .cloned()
+        .collect();
+    let relays: Vec<&servers::CleanRelayPreset> = if worker_ok {
+        effective
+            .extra_worker_relays
+            .iter()
+            .filter_map(|id| servers::find_relay(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut proxy_tags: Vec<String> = Vec::new();
+    let mut worker_tags: Vec<String> = Vec::new();
+    let mut non_worker_tags: Vec<String> = Vec::new();
+    if warp_ok {
+        proxy_tags.push("warp-amnezia-out".into());
+        non_worker_tags.push("warp-amnezia-out".into());
+    }
+    if worker_ok {
+        proxy_tags.push("cf-worker-vless-out".into());
+        worker_tags.push("cf-worker-vless-out".into());
+    }
+    for relay in &relays {
+        if !worker_tags.iter().any(|t| t == relay.outbound_tag) {
+            proxy_tags.push(relay.outbound_tag.into());
+            worker_tags.push(relay.outbound_tag.into());
+        }
+    }
+    for node in &custom_nodes {
+        let tag = node.outbound_tag();
+        if !proxy_tags.contains(&tag) {
+            proxy_tags.push(tag.clone());
+            non_worker_tags.push(tag);
+        }
+    }
+    if proxy_tags.is_empty() {
+        return Err("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
+    }
+
+    // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
+    let mut scaffold = effective.clone();
+    if !warp_ok {
+        scaffold.warp_private_key = format!("{}=", "A".repeat(43));
+        scaffold.warp_ipv6 = "2606:4700:110:8a36:df92:102a:9602:fa18".into();
+        scaffold.warp_server = "162.159.192.1".into();
+        scaffold.warp_port = 2408;
+        scaffold.jc = 4;
+        scaffold.jmin = 40;
+        scaffold.jmax = 80;
+    }
+    if !worker_ok {
+        scaffold.worker_server = "103.31.4.1".into();
+        scaffold.worker_domain = "worker.invalid".into();
+        scaffold.worker_uuid = "unused-worker-id".into();
+        scaffold.proxy_ip = "139.100.227.28".into();
+    }
+    let legacy = generate_config(&scaffold)?;
+    let mut value: Value = serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+
+    let primary_tag = "primary-auto-out";
+    let direct_tag = "direct-out";
+    let block_tag = "ai-leak-guard-block";
+    let preferred = if !effective.preferred_server_tag.is_empty()
+        && proxy_tags.contains(&effective.preferred_server_tag)
+    {
+        Some(effective.preferred_server_tag.clone())
+    } else {
+        None
+    };
+    let mut urltest_outbounds = Vec::new();
+    if let Some(pref) = &preferred {
+        urltest_outbounds.push(pref.clone());
+        for tag in &proxy_tags {
+            if tag != pref {
+                urltest_outbounds.push(tag.clone());
+            }
+        }
+    } else {
+        urltest_outbounds = proxy_tags.clone();
+    }
+    let auto_default = preferred
+        .as_deref()
+        .unwrap_or_else(|| proxy_tags.first().map(String::as_str).unwrap_or(primary_tag));
+
+    let mut telegram_choices = proxy_tags.clone();
+    telegram_choices.push(primary_tag.into());
+    let telegram_default = if let Some(pref) = &preferred {
+        pref.as_str()
+    } else if telegram_choices.contains(&effective.telegram_channel) {
+        effective.telegram_channel.as_str()
+    } else {
+        auto_default
+    };
+
+    let mut claude_choices = proxy_tags.clone();
+    claude_choices.push(block_tag.into());
+    let claude_default = if let Some(pref) = &preferred {
+        pref.as_str()
+    } else if proxy_tags.contains(&effective.claude_channel) {
+        effective.claude_channel.as_str()
+    } else if let Some(first_worker) = worker_tags.first() {
+        first_worker.as_str()
+    } else {
+        auto_default
+    };
+
+    let mut ai_choices = vec![primary_tag.to_string()];
+    ai_choices.extend(proxy_tags.clone());
+    if effective.ai_guard_openai || effective.ai_guard_gemini {
+        ai_choices.push(block_tag.into());
+    }
+    let ai_default = if let Some(pref) = &preferred {
+        pref.as_str()
+    } else if ai_choices.contains(&effective.ai_general_channel) {
+        effective.ai_general_channel.as_str()
+    } else {
+        primary_tag
+    };
+
+    // YouTube invariant: NEVER route video streams through Cloudflare Worker.
+    let mut yt_choices = non_worker_tags.clone();
+    yt_choices.push(direct_tag.into());
+    let yt_default = if effective.youtube_channel == direct_tag {
+        direct_tag
+    } else if let Some(pref) = &preferred {
+        if non_worker_tags.contains(pref) {
+            pref.as_str()
+        } else if warp_ok {
+            "warp-amnezia-out"
+        } else {
+            non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+        }
+    } else if warp_ok {
+        "warp-amnezia-out"
+    } else {
+        non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+    };
+
+    let mut outbounds: Vec<Value> = vec![
+        json!({
+            "type": "urltest",
+            "tag": primary_tag,
+            "outbounds": urltest_outbounds,
+            "url": "https://detectportal.firefox.com/canonical.html",
+            "interval": "3m",
+            "tolerance": 150,
+            "interrupt_exist_connections": false
+        }),
+        json!({ "type": "selector", "tag": "telegram-out", "outbounds": telegram_choices, "default": telegram_default, "interrupt_exist_connections": true }),
+        json!({ "type": "selector", "tag": "claude-out", "outbounds": claude_choices, "default": claude_default, "interrupt_exist_connections": true }),
+        json!({ "type": "selector", "tag": "ai-general-out", "outbounds": ai_choices, "default": ai_default, "interrupt_exist_connections": true }),
+        json!({ "type": "selector", "tag": "youtube-out", "outbounds": yt_choices, "default": yt_default, "interrupt_exist_connections": true }),
+    ];
+    if warp_ok {
+        outbounds.push(json!({
+            "type": "wireguard", "tag": "warp-amnezia-out", "server": effective.warp_server, "server_port": effective.warp_port,
+            "local_address": ["172.16.0.2/32", format!("{}/128", effective.warp_ipv6)],
+            "private_key": effective.warp_private_key, "peer_public_key": WARP_PEER_PUBLIC_KEY,
+            "reserved": effective.reserved, "mtu": 1280, "jc": effective.jc, "jmin": effective.jmin, "jmax": effective.jmax,
+            "s1": 0, "s2": 0, "h1": 1, "h2": 2, "h3": 3, "h4": 4
+        }));
+    }
+    if worker_ok {
+        let mut fallbacks: Vec<String> = effective.backup_proxy_ips.clone();
+        for relay in &relays {
+            if !relay.proxy_ip.eq_ignore_ascii_case(&effective.proxy_ip) {
+                fallbacks.push(relay.proxy_ip.to_string());
+            }
+        }
+        outbounds.push(build_worker_outbound("cf-worker-vless-out", &effective, &effective.proxy_ip, &fallbacks));
+        for relay in &relays {
+            let mut r_fallbacks: Vec<String> = vec![effective.proxy_ip.clone()];
+            r_fallbacks.extend(effective.backup_proxy_ips.iter().cloned());
+            r_fallbacks.extend(
+                relays
+                    .iter()
+                    .filter(|other| other.id != relay.id)
+                    .map(|other| other.proxy_ip.to_string()),
+            );
+            outbounds.push(build_worker_outbound(relay.outbound_tag, &effective, relay.proxy_ip, &r_fallbacks));
+        }
+    }
+    for node in &custom_nodes {
+        outbounds.push(build_custom_outbound(node));
+    }
+    outbounds.push(json!({ "type": "direct", "tag": direct_tag }));
+    outbounds.push(json!({ "type": "block", "tag": block_tag }));
+    value["outbounds"] = Value::Array(outbounds);
+
     let migrated = migrate_config_to_current_schema(value)?;
     serde_json::to_string_pretty(&migrated).map_err(|e| e.to_string())
 }
@@ -739,6 +1222,13 @@ mod tests {
             ai_guard_gemini: true,
             custom_proxy_domains: vec![],
             custom_direct_domains: vec![],
+            telegram_channel: default_telegram_channel(),
+            claude_channel: default_claude_channel(),
+            ai_general_channel: default_ai_general_channel(),
+            extra_worker_relays: vec![],
+            backup_proxy_ips: vec![],
+            custom_servers: vec![],
+            preferred_server_tag: String::new(),
         }
     }
 
@@ -1104,8 +1594,9 @@ mod tests {
 
     #[test]
     fn runtime_preview_is_migrated_json() {
-        let text = generate_runtime_config(&ProfileInput::default()).expect("preview config");
-        let cfg: Value = serde_json::from_str(&text).expect("preview json");
+        let legacy = generate_config(&ProfileInput::default()).expect("preview legacy config");
+        let value: Value = serde_json::from_str(&legacy).expect("preview json");
+        let cfg = migrate_config_to_current_schema(value).expect("migrated preview");
         assert!(cfg["endpoints"].is_array());
         assert!(cfg["outbounds"]
             .as_array()
@@ -1113,5 +1604,33 @@ mod tests {
             .iter()
             .all(|o| o["type"] != "wireguard"));
         assert_eq!(cfg["route"]["default_domain_resolver"], "dns-bootstrap");
+        let servers = cfg["dns"]["servers"].as_array().expect("servers");
+        let direct = servers.iter().find(|s| s["tag"] == "dns-direct").expect("dns-direct");
+        assert_eq!(direct["type"], "udp");
+        assert_eq!(direct["server"], "77.88.8.8");
+    }
+
+    #[test]
+    fn runtime_config_supports_worker_relays_and_custom_servers_without_warp() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let reality = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@rel.example.com:443?security=reality&sni=www.microsoft.com&pbk=TESTKEY123&sid=aa#EU%20Reality"
+        ))
+        .expect("reality");
+        let mut p = test_profile();
+        p.warp_private_key = String::new();
+        p.extra_worker_relays = vec!["nl".into(), "de".into()];
+        p.custom_servers = vec![reality.clone()];
+        let text = generate_runtime_config(&p).expect("runtime config");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        assert!(cfg.get("endpoints").is_none());
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        let yt = outbounds.iter().find(|o| o["tag"] == "youtube-out").expect("youtube-out");
+        let yt_list = yt["outbounds"].as_array().expect("yt list");
+        assert!(yt_list.iter().all(|v| !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+        assert!(yt_list.iter().any(|v| v.as_str() == Some(reality.outbound_tag().as_str())));
+        let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").expect("claude-out");
+        assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
+        crate::service::validate_config_text(&text).expect("service validator must accept");
     }
 }

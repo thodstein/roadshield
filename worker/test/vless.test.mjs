@@ -12,9 +12,11 @@ import {
   parseProxyTarget,
   parseVlessHeader,
   resolveFallbackProxyIp,
+  resolveFallbackProxyIps,
   MAX_DOMAIN_LENGTH,
   MAX_EARLY_DATA_BYTES,
   MAX_EARLY_DATA_HEADER_LENGTH,
+  MAX_FALLBACK_PROXY_IPS,
   MAX_PROXY_TARGET_LENGTH,
 } from "../src/vless.ts";
 
@@ -369,6 +371,25 @@ test("extractProxyIpFromRequestUrl: query and sing-box encoded-path forms", () =
   assert.equal(extractProxyIpFromRequestUrl("https://worker.example/%E0%A4%A"), null);
   assert.equal(extractProxyIpFromRequestUrl("not a url"), null);
   assert.equal(extractProxyIpFromRequestUrl(null), null);
+});
+
+test("resolveFallbackProxyIps: comma list, dedup, filtering and limit", () => {
+  assert.deepEqual(
+    resolveFallbackProxyIps(
+      "a.example:443, bad host, b.example, A.EXAMPLE:443, c.example:8443",
+      "d.example:443, e.example:443, f.example:443",
+    ),
+    ["a.example:443", "b.example", "c.example:8443", "d.example:443", "e.example:443"],
+  );
+  assert.equal(MAX_FALLBACK_PROXY_IPS, 5);
+  assert.deepEqual(resolveFallbackProxyIps("", "env1.example:443, env2.example:443"), [
+    "env1.example:443",
+    "env2.example:443",
+  ]);
+  assert.deepEqual(resolveFallbackProxyIps(null, undefined), []);
+  assert.deepEqual(resolveFallbackProxyIps("bad:0, also bad, :443", "valid.example:443"), [
+    "valid.example:443",
+  ]);
 });
 
 test("resolveFallbackProxyIp: query overrides env only when valid", () => {

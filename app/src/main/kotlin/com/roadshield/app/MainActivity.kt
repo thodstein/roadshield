@@ -12,6 +12,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.roadshield.app.ui.RoadShieldApp
@@ -43,7 +45,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            RoadShieldTheme {
+            val profile by viewModel.profile.collectAsState()
+            RoadShieldTheme(darkTheme = profile.darkTheme) {
                 RoadShieldApp(
                     vm = viewModel,
                     onConnectRequested = ::requestConnect,

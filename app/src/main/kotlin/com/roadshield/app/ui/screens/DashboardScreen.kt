@@ -1,6 +1,14 @@
 package com.roadshield.app.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,16 +22,23 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,14 +47,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roadshield.app.runtime.ConnectionState
@@ -48,7 +67,10 @@ import com.roadshield.app.ui.theme.RoadShieldGreen
 import com.roadshield.app.ui.theme.RoadShieldMuted
 import com.roadshield.app.ui.theme.RoadShieldRed
 import com.roadshield.app.ui.theme.RoadShieldYellow
+import com.roadshield.app.ui.theme.RsCard
 import com.roadshield.core.health.HealthStatus
+import com.roadshield.core.network.model.CleanServerCatalog
+import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoutingMode
 import kotlinx.coroutines.delay
 
@@ -58,10 +80,14 @@ fun DashboardScreen(
     vm: RoadShieldViewModel,
     onConnectRequested: () -> Unit,
     onOpenWifi: () -> Unit,
+    onOpenServers: () -> Unit = {},
 ) {
     val profile by vm.profile.collectAsState()
     val state by vm.connectionState.collectAsState()
     val channel by vm.activeChannel.collectAsState()
+    val activeLatency by vm.activeLatencyMs.collectAsState()
+    val uploadSpeed by vm.uploadSpeedBps.collectAsState()
+    val downloadSpeed by vm.downloadSpeedBps.collectAsState()
     val health by vm.health.collectAsState()
     val claudeSafety by vm.claudeSafety.collectAsState()
     val audit by vm.audit.collectAsState()
@@ -70,6 +96,7 @@ fun DashboardScreen(
     val lastError by vm.lastError.collectAsState()
     val busy by vm.busy.collectAsState()
     val lastHeal by vm.lastHealResult.collectAsState()
+    var showHotspotPassword by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val copyToClipboard: (String) -> Unit = { text ->
         val manager = context.getSystemService(android.content.ClipboardManager::class.java)
@@ -89,219 +116,418 @@ fun DashboardScreen(
         }
     }
 
+    val ringColor by animateColorAsState(
+        targetValue =
+            when (state) {
+                ConnectionState.CONNECTED -> RoadShieldGreen
+                ConnectionState.CONNECTING, ConnectionState.SEARCHING -> RoadShieldYellow
+                ConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
+            },
+        label = "ringColor",
+    )
+    val pulseTransition = rememberInfiniteTransition(label = "pulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.07f,
+        animationSpec = infiniteRepeatable(animation = tween(900), repeatMode = RepeatMode.Reverse),
+        label = "pulseScale",
+    )
+
+    val selectedServerTitle =
+        when {
+            profile.preferredServerTag.isBlank() -> "Авто (лучший маршрут)"
+            profile.preferredServerTag == OutboundChannel.WARP.outboundTag -> "WARP + AmneziaWG"
+            profile.preferredServerTag == OutboundChannel.WORKER.outboundTag -> "Cloudflare Worker"
+            else ->
+                CleanServerCatalog.WORKER_RELAYS.firstOrNull { it.outboundTag == profile.preferredServerTag }?.let {
+                    "Worker • ${it.name}"
+                }
+                    ?: profile.customServers.firstOrNull { it.outboundTag == profile.preferredServerTag }?.name
+                    ?: profile.preferredServerTag
+        }
+
     Column(
         modifier =
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         message?.let { text ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(text, modifier = Modifier.weight(1f), fontSize = 13.sp)
+            RsCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(text, modifier = Modifier.weight(1f), fontSize = 12.sp)
                     TextButton(onClick = { vm.clearMessage() }) { Text("OK") }
                 }
             }
         }
 
         if (network.captivePortal) {
-            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF7C2D12))) {
-                Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                    Text("Обнаружен Captive Portal (вход в Wi-Fi)", fontWeight = FontWeight.Bold)
-                    Text("Туннель приостановлен. Войдите в сеть, затем включите режим «Весь трафик».", fontSize = 13.sp)
-                    Spacer(Modifier.height(8.dp))
+            RsCard(
+                containerColor = Color(0xFF431407),
+                borderColor = RoadShieldYellow,
+            ) {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = RoadShieldYellow, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Требуется вход в Wi-Fi (Captive Portal)", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
+                    }
+                    Text(
+                        "Туннель приостановлен. После авторизации автоматически включится режим «Весь трафик».",
+                        fontSize = 12.sp,
+                        color = Color(0xFFFED7AA),
+                    )
                     Button(onClick = onOpenWifi) { Text("Войти в Wi-Fi") }
                 }
             }
         }
 
-        Card {
+        // Hero Power Card
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp, horizontal = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val label =
+                val statusText =
                     when (state) {
                         ConnectionState.DISCONNECTED -> "Отключено"
                         ConnectionState.CONNECTING -> "Подключение…"
-                        ConnectionState.CONNECTED -> "Подключено"
+                        ConnectionState.CONNECTED -> "Защищено"
                         ConnectionState.SEARCHING -> "Поиск маршрута…"
                     }
-                Button(
-                    onClick = {
-                        when (state) {
-                            ConnectionState.CONNECTED, ConnectionState.CONNECTING -> vm.disconnect()
-                            else -> onConnectRequested()
+                Box(contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .size(144.dp)
+                                .scale(if (state == ConnectionState.CONNECTING || state == ConnectionState.SEARCHING) pulseScale else 1f)
+                                .clip(CircleShape)
+                                .background(ringColor.copy(alpha = if (state == ConnectionState.CONNECTED) 0.16f else 0.10f)),
+                    )
+                    Surface(
+                        modifier =
+                            Modifier
+                                .size(116.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    when (state) {
+                                        ConnectionState.CONNECTED, ConnectionState.CONNECTING, ConnectionState.SEARCHING -> vm.disconnect()
+                                        ConnectionState.DISCONNECTED -> onConnectRequested()
+                                    }
+                                },
+                        shape = CircleShape,
+                        color = ringColor.copy(alpha = 0.22f),
+                        border = BorderStroke(3.dp, ringColor),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (state == ConnectionState.CONNECTED) Icons.Default.Check else Icons.Default.PlayArrow,
+                                contentDescription = statusText,
+                                tint = ringColor,
+                                modifier = Modifier.size(34.dp),
+                            )
+                            Text(
+                                text = if (state == ConnectionState.CONNECTED) "СТОП" else "СТАРТ",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ringColor,
+                            )
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(64.dp),
-                ) {
-                    Text(
-                        if (state == ConnectionState.DISCONNECTED) "Подключить" else label,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    }
                 }
-                if (state == ConnectionState.CONNECTING || busy) {
-                    CircularProgressIndicator(modifier = Modifier.size(22.dp))
-                }
+                Text(statusText, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = ringColor)
                 if (state == ConnectionState.CONNECTED) {
-                    Text(channel.ifBlank { "Активный канал" }, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        "Сессия: %02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60),
-                        color = RoadShieldMuted,
-                        fontSize = 13.sp,
-                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(
+                            text = channel.ifBlank { selectedServerTitle } + (activeLatency?.let { " • $it мс" } ?: ""),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        TelemetryCell("Сессия", "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60))
+                        TelemetryCell("Загрузка ↑", formatSpeed(uploadSpeed))
+                        TelemetryCell("Приём ↓", formatSpeed(downloadSpeed))
+                    }
                 } else {
-                    Text(label, color = RoadShieldMuted)
+                    Text(
+                        "Узел: $selectedServerTitle",
+                        color = RoadShieldMuted,
+                        fontSize = 12.sp,
+                    )
                 }
                 lastError?.let { error ->
-                    Text(error, color = RoadShieldRed, fontSize = 12.sp)
+                    Surface(
+                        color = RoadShieldRed.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(
+                            error,
+                            color = RoadShieldRed,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { vm.fixConnection() }, enabled = !busy) { Text("Починить связь") }
-                    OutlinedButton(onClick = { vm.refreshHealth() }, enabled = !busy) { Text("Обновить") }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.fixConnection() },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Починить", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.refreshHealth() },
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Проверить", fontSize = 12.sp)
+                    }
                 }
                 lastHeal?.let { heal ->
-                    Text(heal.message, fontSize = 12.sp, color = if (heal.success) RoadShieldGreen else RoadShieldRed)
+                    Text(
+                        heal.message,
+                        fontSize = 11.sp,
+                        color = if (heal.success) RoadShieldGreen else RoadShieldRed,
+                    )
                 }
             }
         }
 
-        Card {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Светофор сервисов", fontWeight = FontWeight.Bold)
-                if (health.isEmpty()) {
-                    Text("Проверки ещё не выполнялись", color = RoadShieldMuted, fontSize = 13.sp)
-                }
-                health.forEach { result ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .size(12.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when (result.status) {
-                                        HealthStatus.GREEN -> RoadShieldGreen
-                                        HealthStatus.YELLOW -> RoadShieldYellow
-                                        HealthStatus.RED -> RoadShieldRed
-                                    },
-                                ),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(result.service.title, fontWeight = FontWeight.Medium)
-                            Text(result.detail, fontSize = 11.sp, color = RoadShieldMuted)
-                        }
-                        Text(
-                            if (result.latencyMs >= 0) "${result.latencyMs} мс" else "—",
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-                claudeSafety?.let { safety ->
-                    val text =
-                        if (safety.safe) {
-                            "Claude Safety: риск не обнаружен"
-                        } else {
-                            safety.warning ?: "Высокий риск для аккаунта Claude"
-                        }
+        // Quick server selector card
+        RsCard(modifier = Modifier.fillMaxWidth().clickable { onOpenServers() }) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Активный маршрут", fontSize = 11.sp, color = RoadShieldMuted)
+                    Text(selectedServerTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text,
-                        color = if (safety.safe) RoadShieldGreen else RoadShieldRed,
-                        fontSize = 12.sp,
-                        fontWeight = if (safety.safe) FontWeight.Normal else FontWeight.Bold,
-                    )
-                    if (!safety.safe) {
-                        OutlinedButton(onClick = { vm.switchClaudeRoute() }) { Text("Сменить маршрут для Claude") }
-                    }
-                }
-            }
-        }
-
-        Card {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Режим и раздача", fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = profile.routingMode == RoutingMode.SMART,
-                        onClick = { vm.setRoutingMode(RoutingMode.SMART) },
-                        label = { Text("Умный (Поездка)") },
-                    )
-                    FilterChip(
-                        selected = profile.routingMode == RoutingMode.FULL_TUNNEL,
-                        onClick = { vm.setRoutingMode(RoutingMode.FULL_TUNNEL) },
-                        label = { Text("Весь трафик") },
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Роуминг / Экономия (Data Saver)", modifier = Modifier.weight(1f))
-                    Switch(
-                        checked = profile.dataSaverEnabled,
-                        onCheckedChange = { vm.setDataSaver(it) },
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Прокси для ноутбука (Hotspot Share)", modifier = Modifier.weight(1f))
-                    Switch(
-                        checked = profile.hotspotEnabled,
-                        onCheckedChange = { vm.setHotspotEnabled(it) },
-                    )
-                }
-                if (profile.hotspotEnabled) {
-                    val hotspot = profile.hotspot
-                    val pacUrl = vm.pacUrl()
-                    Text(
-                        "IP:Port: ${hotspot.phoneIp}:${hotspot.proxyPort}",
-                        fontSize = 13.sp,
-                    )
-                    Text(
-                        "Логин: ${hotspot.username}  •  Пароль: ${hotspot.password}",
-                        fontSize = 13.sp,
-                    )
-                    Text("PAC: $pacUrl", fontSize = 12.sp, color = RoadShieldMuted)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AssistChip(
-                            onClick = {
-                                copyToClipboard(pacUrl)
-                                vm.showMessage("PAC URL скопирован")
-                            },
-                            label = { Text("Копировать PAC URL") },
-                        )
-                        AssistChip(
-                            onClick = {
-                                copyToClipboard(vm.windowsProxyCommand())
-                                vm.showMessage("Команда для Windows скопирована")
-                            },
-                            label = { Text("Команда для Windows") },
-                        )
-                    }
-                    Text(
-                        "В Windows: Параметры → Сеть → Прокси → Сценарий настройки прокси → $pacUrl",
+                        "Чистых релеев: ${profile.extraWorkerRelays.size} • Польз. серверов: ${profile.customServers.size}",
                         fontSize = 11.sp,
                         color = RoadShieldMuted,
                     )
                 }
+                Text("Сменить →", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
             }
         }
 
-        Card {
+        // Traffic Light
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("IP & DNS Audit", fontWeight = FontWeight.Bold)
-                OutlinedButton(onClick = { vm.runAudit() }, enabled = !busy) { Text("Проверить IP и DNS") }
-                audit?.let { result ->
-                    Text("Реальный IP: ${result.directIp ?: "—"}", fontSize = 13.sp)
-                    Text(
-                        "Выход туннеля: ${result.exitIp?.let { "${it.ip} (${it.country ?: "?"}, ${it.org ?: "?"})" } ?: "—"}",
-                        fontSize = 13.sp,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Светофор сервисов", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    val greenCount = health.count { it.status == HealthStatus.GREEN }
+                    if (health.isNotEmpty()) {
+                        Surface(
+                            color = (if (greenCount >= 4) RoadShieldGreen else RoadShieldYellow).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                "$greenCount/${health.size}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (greenCount >= 4) RoadShieldGreen else RoadShieldYellow,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                if (health.isEmpty()) {
+                    Text("Нажмите «Проверить» для реальной проверки через туннель", color = RoadShieldMuted, fontSize = 12.sp)
+                }
+                health.forEach { result ->
+                    val dot =
+                        when (result.status) {
+                            HealthStatus.GREEN -> RoadShieldGreen
+                            HealthStatus.YELLOW -> RoadShieldYellow
+                            HealthStatus.RED -> RoadShieldRed
+                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(dot))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(result.service.title, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                            Text(result.detail, fontSize = 10.sp, color = RoadShieldMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Surface(color = dot.copy(alpha = 0.14f), shape = RoundedCornerShape(8.dp)) {
+                            Text(
+                                if (result.latencyMs >= 0) "${result.latencyMs} мс" else "—",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = dot,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+                claudeSafety?.let { safety ->
+                    val bg = if (safety.safe) RoadShieldGreen.copy(alpha = 0.12f) else RoadShieldRed.copy(alpha = 0.14f)
+                    val fg = if (safety.safe) RoadShieldGreen else RoadShieldRed
+                    Surface(color = bg, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                if (safety.safe) "Claude Safety: узел безопасен" else (safety.warning ?: "Высокий риск для аккаунта Claude"),
+                                color = fg,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (!safety.safe) {
+                                OutlinedButton(onClick = { vm.switchClaudeRoute() }) { Text("Сменить маршрут для Claude") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mode & Hotspot Share
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Режим и раздача", fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(
+                        selected = profile.routingMode == RoutingMode.SMART,
+                        onClick = { vm.setRoutingMode(RoutingMode.SMART) },
+                        label = { Text("Умный (Поездка)", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f),
                     )
-                    Text("DNS-резолвер: ${result.dnsResolver ?: "—"}", fontSize = 13.sp)
-                    result.error?.let { Text(it, color = RoadShieldYellow, fontSize = 12.sp) }
+                    FilterChip(
+                        selected = profile.routingMode == RoutingMode.FULL_TUNNEL,
+                        onClick = { vm.setRoutingMode(RoutingMode.FULL_TUNNEL) },
+                        label = { Text("Весь трафик", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Роуминг / Экономия (Data Saver)", fontSize = 13.sp)
+                        Text("Блокировка рекламы DNS, без фоновых проверок", fontSize = 10.sp, color = RoadShieldMuted)
+                    }
+                    Switch(checked = profile.dataSaverEnabled, onCheckedChange = { vm.setDataSaver(it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Прокси для ноутбука (Hotspot)", fontSize = 13.sp)
+                        Text("HTTP/SOCKS5 :${profile.hotspot.proxyPort} + proxy.pac", fontSize = 10.sp, color = RoadShieldMuted)
+                    }
+                    Switch(checked = profile.hotspotEnabled, onCheckedChange = { vm.setHotspotEnabled(it) })
+                }
+                if (profile.hotspotEnabled) {
+                    val hotspot = profile.hotspot
+                    val pacUrl = vm.pacUrl()
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Адрес: ${hotspot.phoneIp}:${hotspot.proxyPort}", fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val shownPass = if (showHotspotPassword) hotspot.password else "••••••••"
+                                Text(
+                                    "${hotspot.username} : $shownPass",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { showHotspotPassword = !showHotspotPassword }) {
+                                    Text(if (showHotspotPassword) "Скрыть" else "Показать", fontSize = 11.sp)
+                                }
+                            }
+                            Text("PAC: $pacUrl", fontSize = 11.sp, color = RoadShieldMuted, fontFamily = FontFamily.Monospace)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                AssistChip(
+                                    onClick = {
+                                        copyToClipboard(pacUrl)
+                                        vm.showMessage("PAC URL скопирован")
+                                    },
+                                    label = { Text("PAC URL", fontSize = 11.sp) },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                )
+                                AssistChip(
+                                    onClick = {
+                                        copyToClipboard(vm.windowsProxyCommand())
+                                        vm.showMessage("Команда PowerShell скопирована")
+                                    },
+                                    label = { Text("Команда Windows", fontSize = 11.sp) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // IP & DNS Audit
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("IP & DNS Audit", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { vm.runAudit() }, enabled = !busy) { Text("Запустить", fontSize = 12.sp) }
+                }
+                audit?.let { result ->
+                    AuditRow("Реальный IP (Direct)", result.directIp ?: "—")
+                    AuditRow(
+                        "Выход туннеля",
+                        result.exitIp?.let { "${it.ip} (${it.country ?: "?"}, ${it.org ?: "?"})" } ?: "—",
+                    )
+                    AuditRow("DNS-резолвер", result.dnsResolver ?: "—")
+                    result.error?.let { Text(it, color = RoadShieldYellow, fontSize = 11.sp) }
                 }
             }
         }
     }
 }
+
+@Composable
+private fun TelemetryCell(
+    label: String,
+    value: String,
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, fontSize = 10.sp, color = RoadShieldMuted)
+        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun AuditRow(
+    label: String,
+    value: String,
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 12.sp, color = RoadShieldMuted, modifier = Modifier.width(132.dp))
+        Text(value, fontSize = 12.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
+    }
+}
+
+private fun formatSpeed(bytesPerSec: Long): String =
+    when {
+        bytesPerSec >= 1024 * 1024 -> "%.1f МБ/с".format(bytesPerSec / (1024.0 * 1024.0))
+        bytesPerSec >= 1024 -> "${bytesPerSec / 1024} КБ/с"
+        else -> "$bytesPerSec Б/с"
+    }

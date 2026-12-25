@@ -36,6 +36,9 @@ object SingboxConfigMigrator {
         )
 
     private const val DIRECT_OUTBOUND_TAG = "direct-out"
+    private const val LEGACY_URLTEST_URL = "https://www.gstatic.com/generate_204"
+    private const val RUNTIME_URLTEST_URL = "https://detectportal.firefox.com/canonical.html"
+    private const val YANDEX_DNS_IP = "77.88.8.8"
 
     private val defaultAllowedIps =
         JsonArray(
@@ -73,6 +76,8 @@ object SingboxConfigMigrator {
                     val outbound = element as? JsonObject
                     if (outbound != null && outbound.stringOrNull("type") == "wireguard") {
                         migratedEndpoints += migrateWireguardOutbound(outbound)
+                    } else if (outbound != null && outbound.stringOrNull("type") == "urltest") {
+                        kept += migrateUrltestOutbound(outbound)
                     } else {
                         kept += element
                     }
@@ -181,7 +186,7 @@ object SingboxConfigMigrator {
                         continue
                     }
                     if (server.containsKey("type")) {
-                        converted += stripDirectDetour(server)
+                        converted += fixYandexDohServer(stripDirectDetour(server))
                         continue
                     }
                     val address =
@@ -194,7 +199,7 @@ object SingboxConfigMigrator {
                             server.stringOrNull("tag")?.let { tag -> rcodeServers[tag] = parsed.rcode }
                         }
                         is ConvertedAddress.Server -> {
-                            converted += buildMigratedDnsServer(server, parsed)
+                            converted += fixYandexDohServer(buildMigratedDnsServer(server, parsed))
                         }
                     }
                 }
@@ -301,6 +306,30 @@ object SingboxConfigMigrator {
         val detour = (server["detour"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         if (detour != DIRECT_OUTBOUND_TAG) return server
         return JsonObject(server.filterKeys { it != "detour" })
+    }
+
+    /**
+     * Yandex 77.88.8.8 does not serve DoH over raw IP (closes TLS with empty reply); use UDP 53
+     * so `dns-direct` resolves domestic/bypassed domains reliably inside sing-box 1.15.
+     */
+    private fun fixYandexDohServer(server: JsonObject): JsonObject {
+        val type = server.stringOrNull("type")
+        val host = server.stringOrNull("server")
+        if (type == "https" && host == YANDEX_DNS_IP) {
+            val result = LinkedHashMap<String, JsonElement>()
+            result["type"] = JsonPrimitive("udp")
+            server["tag"]?.let { result["tag"] = it }
+            result["server"] = JsonPrimitive(YANDEX_DNS_IP)
+            return JsonObject(result)
+        }
+        return server
+    }
+
+    private fun migrateUrltestOutbound(outbound: JsonObject): JsonObject {
+        if (outbound.stringOrNull("url") != LEGACY_URLTEST_URL) return outbound
+        val updated = LinkedHashMap<String, JsonElement>(outbound)
+        updated["url"] = JsonPrimitive(RUNTIME_URLTEST_URL)
+        return JsonObject(updated)
     }
 
     private fun ensureRouteAction(rule: JsonObject): JsonObject {

@@ -2,6 +2,7 @@ package com.roadshield.app.data
 
 import com.roadshield.core.network.model.AmneziaPreset
 import com.roadshield.core.network.model.CustomDomainRule
+import com.roadshield.core.network.model.CustomServerNode
 import com.roadshield.core.network.model.DomainRoute
 import com.roadshield.core.network.model.HotspotConfig
 import com.roadshield.core.network.model.OutboundChannel
@@ -14,6 +15,7 @@ import com.roadshield.core.network.model.WorkerConfig
 import com.roadshield.core.warp.NetworkProfileRecord
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -78,6 +80,7 @@ object ProfileSyncCodec {
     const val KEY_DOMAINS = "domains"
     const val KEY_ROUTING = "routing"
     const val KEY_NETWORK_PROFILES = "network_profiles"
+    const val KEY_SERVERS = "servers"
 
     private val json =
         Json {
@@ -136,6 +139,16 @@ object ProfileSyncCodec {
             }
         if (!networkProfilesJson.isNullOrBlank()) {
             records[KEY_NETWORK_PROFILES] = JsonPrimitive(networkProfilesJson)
+        }
+        if (profile.extraWorkerRelays.isNotEmpty() || profile.customServers.isNotEmpty()) {
+            records[KEY_SERVERS] =
+                buildJsonObject {
+                    put("extra_worker_relays", buildJsonArray { profile.extraWorkerRelays.forEach { add(JsonPrimitive(it)) } })
+                    put(
+                        "custom_servers",
+                        json.encodeToJsonElement(ListSerializer(CustomServerNode.serializer()), profile.customServers),
+                    )
+                }
         }
         return records
     }
@@ -355,6 +368,24 @@ object ProfileSyncCodec {
                     networkProfilesJson = payload
                     applied += KEY_NETWORK_PROFILES
                 }
+            }
+        }
+        remote[KEY_SERVERS]?.let { value ->
+            runCatching {
+                val obj = value.jsonObject
+                val relays =
+                    obj["extra_worker_relays"]
+                        ?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                        ?.distinct()
+                        ?: updated.extraWorkerRelays
+                val servers =
+                    obj["custom_servers"]?.let { element ->
+                        json.decodeFromJsonElement(ListSerializer(CustomServerNode.serializer()), element)
+                    } ?: updated.customServers
+                require(servers.size <= 64 && servers.all { it.validate().isEmpty() })
+                updated = updated.copy(extraWorkerRelays = relays, customServers = servers)
+                applied += KEY_SERVERS
             }
         }
         return AppliedSync(updated, applied, networkProfilesJson)

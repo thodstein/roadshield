@@ -2,6 +2,7 @@ package com.roadshield.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,7 +17,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -45,6 +46,8 @@ import com.roadshield.app.data.UpdateState
 import com.roadshield.app.ui.RoadShieldViewModel
 import com.roadshield.app.ui.theme.RoadShieldMuted
 import com.roadshield.app.ui.theme.RoadShieldRed
+import com.roadshield.app.ui.theme.RsCard
+import com.roadshield.core.network.model.CleanServerCatalog
 import kotlinx.coroutines.flow.first
 
 @Composable
@@ -121,7 +124,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         message?.let { text ->
-            Card {
+            RsCard(modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(text, modifier = Modifier.weight(1f), fontSize = 12.sp)
                     TextButton(onClick = { vm.clearMessage() }) { Text("OK") }
@@ -129,7 +132,27 @@ fun SettingsScreen(
             }
         }
 
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Оформление и система", fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Тёмная тема", modifier = Modifier.weight(1f), fontSize = 13.sp)
+                    Switch(checked = profile.darkTheme, onCheckedChange = { vm.setDarkTheme(it) })
+                }
+                OutlinedButton(
+                    onClick = {
+                        val intent = android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        runCatching { context.startActivity(intent) }
+                            .onFailure { vm.showMessage("Откройте настройки батареи вручную") }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Исключение из оптимизации батареи (Doze)", fontSize = 12.sp)
+                }
+            }
+        }
+
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("WARP + AmneziaWG", fontWeight = FontWeight.Bold)
                 val warp = profile.warp
@@ -152,7 +175,7 @@ fun SettingsScreen(
             }
         }
 
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Cloudflare Worker", fontWeight = FontWeight.Bold)
                 OutlinedTextField(
@@ -195,9 +218,24 @@ fun SettingsScreen(
             }
         }
 
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Smart DNS (DoH)", fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.forEach { preset ->
+                        FilterChip(
+                            selected = smartDnsHost.equals(preset.host, ignoreCase = true),
+                            onClick = {
+                                smartDnsHost = preset.host
+                                vm.updateSmartDns(preset.host)
+                            },
+                            label = { Text(preset.title, fontSize = 10.sp) },
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = smartDnsHost,
                     onValueChange = { smartDnsHost = it },
@@ -209,7 +247,7 @@ fun SettingsScreen(
             }
         }
 
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Безопасность и бэкап", fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -244,7 +282,7 @@ fun SettingsScreen(
 
         val updateBusy = updateState == UpdateState.Checking || updateState is UpdateState.Downloading
         val readyUpdate = updateState as? UpdateState.Ready
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Автообновление", fontWeight = FontWeight.Bold)
                 Text(
@@ -302,7 +340,7 @@ fun SettingsScreen(
         }
 
         val syncBusy = busy || pendingSync != null
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Синхронизация с Windows по Wi-Fi", fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -407,7 +445,7 @@ fun SettingsScreen(
             }
         }
 
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -420,6 +458,13 @@ fun SettingsScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { vm.clearLogs() }) { Text("Очистить логи") }
+                    TextButton(
+                        onClick = {
+                            val manager = context.getSystemService(android.content.ClipboardManager::class.java)
+                            manager?.setPrimaryClip(android.content.ClipData.newPlainText("RoadShield logs", logs.joinToString("\n")))
+                            vm.showMessage("Маскированные логи скопированы")
+                        },
+                    ) { Text("Копировать") }
                 }
                 if (showLogs) {
                     Text(
@@ -432,7 +477,7 @@ fun SettingsScreen(
             }
         }
 
-        Card {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Память сетей (Network-Aware Profiles)", fontWeight = FontWeight.Bold)
                 if (networkProfiles.isEmpty()) {

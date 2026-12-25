@@ -1,5 +1,6 @@
 package com.roadshield.app.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,15 +12,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,14 +35,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roadshield.app.ui.RoadShieldViewModel
+import com.roadshield.app.ui.theme.RoadShieldGreen
 import com.roadshield.app.ui.theme.RoadShieldMuted
+import com.roadshield.app.ui.theme.RoadShieldRed
+import com.roadshield.app.ui.theme.RsCard
+import com.roadshield.app.util.AppCategory
+import com.roadshield.app.util.InstalledApps
 import com.roadshield.core.health.SniffedRoute
 import com.roadshield.core.network.model.DomainRoute
 import com.roadshield.core.network.model.OutboundChannel
+import com.roadshield.core.network.model.ServiceDomains
 import com.roadshield.core.network.model.ServiceGroup
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -52,11 +61,12 @@ fun RoutingScreen(vm: RoadShieldViewModel) {
     val message by vm.message.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
+    var appCategory by remember { mutableStateOf(AppCategory.ALL) }
     var newDomain by remember { mutableStateOf("") }
     var newDomainProxy by remember { mutableStateOf(true) }
-    val tabs = listOf("Приложения", "Домены", "Что не открылось?")
+    val tabs = listOf("Приложения", "Домены", "Сниффер")
 
-    Column(Modifier.fillMaxSize().padding(12.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             tabs.forEachIndexed { index, title ->
                 FilterChip(
@@ -66,29 +76,46 @@ fun RoutingScreen(vm: RoadShieldViewModel) {
                 )
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         message?.let { text ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(text, modifier = Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
-                TextButton(onClick = { vm.clearMessage() }) { Text("OK") }
+            RsCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(text, modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    TextButton(onClick = { vm.clearMessage() }) { Text("OK") }
+                }
             }
         }
         when (selectedTab) {
-            0 ->
+            0 -> {
+                val excludedSet = profile.excludedPackages.toSet()
+                val filteredApps =
+                    apps.filter { entry ->
+                        val matchesQuery =
+                            entry.label.contains(search, ignoreCase = true) ||
+                                entry.packageName.contains(search, ignoreCase = true)
+                        val matchesCategory =
+                            when (appCategory) {
+                                AppCategory.ALL -> true
+                                AppCategory.EXCLUDED -> entry.packageName in excludedSet
+                                else -> entry.category == appCategory
+                            }
+                        matchesQuery && matchesCategory
+                    }
                 AppsTab(
                     vm = vm,
                     search = search,
                     onSearchChange = { search = it },
-                    apps =
-                        apps.filter {
-                            it.label.contains(
-                                search,
-                                ignoreCase = true,
-                            ) ||
-                                it.packageName.contains(search, ignoreCase = true)
-                        },
+                    selectedCategory = appCategory,
+                    onCategoryChange = { appCategory = it },
+                    allApps = apps,
+                    apps = filteredApps,
                     excludedCount = profile.excludedPackages.size,
                 )
+            }
             1 ->
                 DomainsTab(
                     vm = vm,
@@ -107,6 +134,9 @@ private fun AppsTab(
     vm: RoadShieldViewModel,
     search: String,
     onSearchChange: (String) -> Unit,
+    selectedCategory: AppCategory,
+    onCategoryChange: (AppCategory) -> Unit,
+    allApps: List<com.roadshield.app.util.AppEntry>,
     apps: List<com.roadshield.app.util.AppEntry>,
     excludedCount: Int,
 ) {
@@ -121,22 +151,60 @@ private fun AppsTab(
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
-        Text(
-            "В обход VPN (банки, Госуслуги, такси, навигаторы): выбрано $excludedCount",
-            fontSize = 12.sp,
-            color = RoadShieldMuted,
-            modifier = Modifier.padding(vertical = 6.dp),
-        )
-        LazyColumn(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            AppCategory.entries.forEach { cat ->
+                FilterChip(
+                    selected = selectedCategory == cat,
+                    onClick = { onCategoryChange(cat) },
+                    label = { Text(cat.title, fontSize = 11.sp) },
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+            Text(
+                "В обход VPN: $excludedCount",
+                fontSize = 12.sp,
+                color = RoadShieldMuted,
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
+                onClick = {
+                    val recommended = allApps.filter { InstalledApps.isRecommendedExclusion(it) }.map { it.packageName }
+                    vm.applyRecommendedExclusions(recommended)
+                },
+            ) {
+                Text("Исключить банки/Гос", fontSize = 11.sp)
+            }
+        }
+        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             items(apps, key = { it.packageName }) { app ->
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Checkbox(
-                        checked = app.packageName in excluded,
-                        onCheckedChange = { vm.setExcludedPackage(app.packageName, it) },
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(app.label, fontSize = 14.sp)
-                        Text(app.packageName, fontSize = 10.sp, color = RoadShieldMuted)
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(end = 10.dp)) {
+                        Checkbox(
+                            checked = app.packageName in excluded,
+                            onCheckedChange = { vm.setExcludedPackage(app.packageName, it) },
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(app.label, fontSize = 13.sp)
+                            Text(app.packageName, fontSize = 10.sp, color = RoadShieldMuted, fontFamily = FontFamily.Monospace)
+                        }
+                        if (app.category != AppCategory.ALL) {
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(6.dp)) {
+                                Text(
+                                    app.category.title,
+                                    fontSize = 9.sp,
+                                    color = RoadShieldMuted,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -154,12 +222,14 @@ private fun DomainsTab(
 ) {
     val profile by vm.profile.collectAsState()
     val lastSrs by vm.lastSrsUpdate.collectAsState()
+    var showPresets by remember { mutableStateOf(false) }
+
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Card {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Каналы по сервисам (Per-Service Outbound)", fontWeight = FontWeight.Bold)
                 ServiceGroup.entries.forEach { group ->
                     val current =
@@ -176,8 +246,11 @@ private fun DomainsTab(
                             ServiceGroup.AI_GENERAL -> listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER)
                             ServiceGroup.YOUTUBE -> listOf(OutboundChannel.WARP, OutboundChannel.DIRECT)
                         }
-                    Text("${group.title}: ${current.title}", fontSize = 13.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${group.title}: ${current.title}", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
                         allowed.forEach { channel ->
                             FilterChip(
                                 selected = current == channel,
@@ -194,10 +267,10 @@ private fun DomainsTab(
             }
         }
 
-        Card {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("AI Geo-Leak Guard", fontWeight = FontWeight.Bold)
-                Text("Claude / Anthropic защищается всегда (fail-closed).", fontSize = 12.sp, color = RoadShieldMuted)
+                Text("Claude / Anthropic защищается всегда (fail-closed).", fontSize = 11.sp, color = RoadShieldMuted)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Защищать OpenAI / ChatGPT", modifier = Modifier.weight(1f), fontSize = 13.sp)
                     Switch(
@@ -215,17 +288,37 @@ private fun DomainsTab(
             }
         }
 
-        Card {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Встроенные группы доменов", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showPresets = !showPresets }) {
+                        Text(if (showPresets) "Скрыть" else "Показать", fontSize = 11.sp)
+                    }
+                }
+                if (showPresets) {
+                    PresetGroup("Telegram", ServiceDomains.TELEGRAM)
+                    PresetGroup("Claude / Anthropic", ServiceDomains.CLAUDE)
+                    PresetGroup("OpenAI / ChatGPT", ServiceDomains.OPENAI)
+                    PresetGroup("Google AI / Flow / Antigravity", ServiceDomains.GOOGLE_AI)
+                    PresetGroup("YouTube (без Worker)", ServiceDomains.YOUTUBE)
+                    PresetGroup("Напрямую (Direct)", ServiceDomains.DIRECT_TLDS)
+                }
+            }
+        }
+
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Пользовательские домены", fontWeight = FontWeight.Bold)
                 profile.customDomains.forEach { rule ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "${rule.domain} → ${if (rule.route == DomainRoute.PROXY) "туннель" else "напрямую"}",
                             modifier = Modifier.weight(1f),
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
                         )
-                        TextButton(onClick = { vm.removeCustomDomain(rule.domain) }) { Text("Удалить") }
+                        TextButton(onClick = { vm.removeCustomDomain(rule.domain) }) { Text("Удалить", fontSize = 11.sp) }
                     }
                 }
                 OutlinedTextField(
@@ -236,33 +329,42 @@ private fun DomainsTab(
                     singleLine = true,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = newDomainProxy, onClick = { onRouteChange(true) }, label = { Text("В туннель") })
-                    FilterChip(selected = !newDomainProxy, onClick = { onRouteChange(false) }, label = { Text("Напрямую") })
+                    FilterChip(selected = newDomainProxy, onClick = { onRouteChange(true) }, label = { Text("В туннель", fontSize = 11.sp) })
+                    FilterChip(selected = !newDomainProxy, onClick = { onRouteChange(false) }, label = { Text("Напрямую", fontSize = 11.sp) })
                     Button(onClick = {
                         vm.addCustomDomain(newDomain, if (newDomainProxy) DomainRoute.PROXY else DomainRoute.DIRECT)
                         onNewDomainChange("")
-                    }) { Text("Добавить") }
+                    }) { Text("Добавить", fontSize = 12.sp) }
                 }
             }
         }
 
-        Card {
-            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Базы правил (.srs)", fontWeight = FontWeight.Bold)
                 Text(
-                    if (lastSrs >
-                        0
-                    ) {
+                    if (lastSrs > 0) {
                         "Последнее обновление: ${java.util.Date(lastSrs)}"
                     } else {
                         "Обновление выполняется только через активный туннель с проверкой SHA-256"
                     },
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     color = RoadShieldMuted,
                 )
-                OutlinedButton(onClick = { vm.updateSrs() }) { Text("Обновить базы правил") }
+                OutlinedButton(onClick = { vm.updateSrs() }) { Text("Обновить базы правил", fontSize = 12.sp) }
             }
         }
+    }
+}
+
+@Composable
+private fun PresetGroup(
+    title: String,
+    domains: List<String>,
+) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Text("$title (${domains.size})", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Text(domains.joinToString(", "), fontSize = 10.sp, color = RoadShieldMuted, fontFamily = FontFamily.Monospace)
     }
 }
 
@@ -273,28 +375,30 @@ private fun SnifferTab(
 ) {
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Последние домены из лога sing-box (Clash API)", modifier = Modifier.weight(1f), fontSize = 12.sp, color = RoadShieldMuted)
-            OutlinedButton(onClick = { vm.refreshSniffer() }) { Text("Обновить") }
+            Text("Что не открылось? (Clash API)", modifier = Modifier.weight(1f), fontSize = 12.sp, color = RoadShieldMuted)
+            OutlinedButton(onClick = { vm.refreshSniffer() }) { Text("Обновить", fontSize = 12.sp) }
         }
         if (sniffer.isEmpty()) {
             Text("Список пуст. Подключитесь и обновите список.", color = RoadShieldMuted, fontSize = 13.sp)
         }
-        LazyColumn(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(sniffer, key = { it.host }) { entry ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(entry.host, fontSize = 13.sp)
-                        Text(
-                            when (entry.route) {
-                                SniffedRoute.PROXY -> "Proxy"
-                                SniffedRoute.DIRECT -> "Direct"
-                                SniffedRoute.BLOCKED -> "Blocked"
-                            },
-                            fontSize = 11.sp,
-                            color = RoadShieldMuted,
-                        )
+                val (label, color) =
+                    when (entry.route) {
+                        SniffedRoute.PROXY -> "Proxy" to RoadShieldGreen
+                        SniffedRoute.DIRECT -> "Direct" to RoadShieldMuted
+                        SniffedRoute.BLOCKED -> "Blocked" to RoadShieldRed
                     }
-                    TextButton(onClick = { vm.addDomainFromSniffer(entry.host) }) { Text("+ В туннель") }
+                Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.host, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
+                                Text(label, fontSize = 10.sp, color = color, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                            }
+                        }
+                        TextButton(onClick = { vm.addDomainFromSniffer(entry.host) }) { Text("+ В туннель", fontSize = 11.sp) }
+                    }
                 }
             }
         }

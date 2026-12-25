@@ -21,13 +21,23 @@ import com.roadshield.core.health.ServiceCheckResult
 import com.roadshield.core.health.ServiceHealthChecker
 import com.roadshield.core.health.SniffedDomain
 import com.roadshield.core.health.SniffedRoute
+import com.roadshield.core.network.failover.ChannelEndpoint
+import com.roadshield.core.network.failover.ChannelKind
+import com.roadshield.core.network.failover.ChannelProbe
+import com.roadshield.core.network.failover.ChannelProbeResult
+import com.roadshield.core.network.failover.FailoverEngine
+import com.roadshield.core.network.failover.FailoverInput
 import com.roadshield.core.network.model.AmneziaPreset
+import com.roadshield.core.network.model.CleanServerCatalog
 import com.roadshield.core.network.model.CustomDomainRule
+import com.roadshield.core.network.model.CustomServerNode
 import com.roadshield.core.network.model.DomainRoute
 import com.roadshield.core.network.model.HotspotConfig
 import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.model.RoutingMode
+import com.roadshield.core.network.model.ServerProtocol
+import com.roadshield.core.network.model.ServerUriParser
 import com.roadshield.core.network.model.ServiceGroup
 import com.roadshield.core.network.model.SmartDnsConfig
 import com.roadshield.core.network.model.WarpConfig
@@ -55,12 +65,16 @@ import com.roadshield.core.warp.toWarpConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Dns
@@ -69,10 +83,19 @@ import okhttp3.Request
 import java.io.File
 import java.net.ConnectException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
+
+data class ServerProbeStatus(
+    val tag: String,
+    val reachable: Boolean,
+    val latencyMs: Long = -1L,
+    val detail: String = "",
+)
 
 /**
  * Single source of truth for the Android UI. Coordinates the profile, secrets, generators,
@@ -142,8 +165,22 @@ class RoadShieldRepository(
     private val _biometricLockEnabled = MutableStateFlow(false)
     val biometricLockEnabled: StateFlow<Boolean> = _biometricLockEnabled
 
+    private val _serverPings = MutableStateFlow<Map<String, ServerProbeStatus>>(emptyMap())
+    val serverPings: StateFlow<Map<String, ServerProbeStatus>> = _serverPings
+
+    @Volatile
+    private var pausedByCaptivePortal = false
+
+    @Volatile
+    private var lastObservedNetworkKey: String? = null
+
     val connectionState: StateFlow<ConnectionState> = VpnRuntime.state
     val activeChannel: StateFlow<String> = VpnRuntime.activeChannel
+    val activeLatencyMs: StateFlow<Long?> = VpnRuntime.activeLatencyMs
+    val uploadBytes: StateFlow<Long> = VpnRuntime.uploadBytes
+    val downloadBytes: StateFlow<Long> = VpnRuntime.downloadBytes
+    val uploadSpeedBps: StateFlow<Long> = VpnRuntime.uploadSpeedBps
+    val downloadSpeedBps: StateFlow<Long> = VpnRuntime.downloadSpeedBps
     val lastError: StateFlow<String?> = VpnRuntime.lastError
     val logs: StateFlow<List<String>> = VpnRuntime.logs
     val network = networkMonitor.snapshot
@@ -162,22 +199,44 @@ class RoadShieldRepository(
             ) {
                 registerWarpInternal(silent = true)
             }
-            try {
-                refreshHealthInternal()
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Throwable) {
-                log("startup health check failed (${err.javaClass.simpleName})")
+            // Respect Data Saver (TZ §4): skip automatic background health check when enabled.
+            if (!_profile.value.dataSaverEnabled) {
+                try {
+                    refreshHealthInternal()
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Throwable) {
+                    log("startup health check failed (${err.javaClass.simpleName})")
+                }
             }
         }
         scope.launch {
             networkMonitor.snapshot.collectLatest { snapshot ->
+                val previousKey = lastObservedNetworkKey
+                lastObservedNetworkKey = snapshot.networkKey
                 if (snapshot.captivePortal && VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                    pausedByCaptivePortal = true
                     log("captive portal detected — pausing tunnel until Wi-Fi sign-in")
                     runCatching {
                         ContextCompat.startForegroundService(context, RoadShieldVpnService.disconnectIntent(context))
                     }
-                    _message.value = "Captive Portal: войдите в Wi-Fi и включите «Весь трафик»"
+                    _message.value = "Captive Portal: войдите в Wi-Fi — туннель включится автоматически"
+                } else if (!snapshot.captivePortal && snapshot.connected && pausedByCaptivePortal) {
+                    pausedByCaptivePortal = false
+                    log("captive portal cleared — resuming in FULL_TUNNEL mode")
+                    updateProfile("Wi-Fi авторизован: включаем «Весь трафик»") {
+                        it.copy(routingMode = RoutingMode.FULL_TUNNEL)
+                    }
+                    connect()
+                } else if (
+                    previousKey != null &&
+                    previousKey != snapshot.networkKey &&
+                    snapshot.connected &&
+                    !snapshot.captivePortal &&
+                    VpnRuntime.state.value == ConnectionState.CONNECTED
+                ) {
+                    log("network changed ($previousKey -> ${snapshot.networkKey}) — rechecking tunnel")
+                    connect()
                 }
             }
         }
@@ -261,6 +320,21 @@ class RoadShieldRepository(
         val hotspotPassword =
             readSecretSafe(SecretKeys.HOTSPOT_PASSWORD)
                 ?: SecureRandomGenerator.randomPassword()
+        val storedServersRaw = readSecretSafe(SecretKeys.CUSTOM_SERVERS_JSON)
+        val secretServersById =
+            if (!storedServersRaw.isNullOrBlank()) {
+                runCatching {
+                    json
+                        .decodeFromString(ListSerializer(CustomServerNode.serializer()), storedServersRaw)
+                        .associateBy { it.id }
+                }.getOrDefault(emptyMap())
+            } else {
+                emptyMap()
+            }
+        val hydratedServers =
+            decoded.customServers.map { node ->
+                node.withSecrets(secretServersById[node.id])
+            }
         return decoded.copy(
             warp =
                 decoded.warp.copy(
@@ -275,6 +349,7 @@ class RoadShieldRepository(
             clashApiSecret =
                 readSecretSafe(SecretKeys.CLASH_API_SECRET)
                     ?: decoded.clashApiSecret.ifBlank { SecureRandomGenerator.randomSecret() },
+            customServers = hydratedServers,
         )
     }
 
@@ -284,6 +359,7 @@ class RoadShieldRepository(
             worker = profile.worker.copy(uuid = ""),
             hotspot = profile.hotspot.copy(password = ""),
             clashApiSecret = "",
+            customServers = profile.customServers.map { it.sanitizedForStorage() },
         )
 
     private suspend fun persist() {
@@ -301,6 +377,8 @@ class RoadShieldRepository(
         writeSecret(SecretKeys.WORKER_UUID, current.worker.uuid)
         writeSecret(SecretKeys.HOTSPOT_PASSWORD, current.hotspot.password)
         writeSecret(SecretKeys.CLASH_API_SECRET, current.clashApiSecret)
+        val encodedServers = json.encodeToString(ListSerializer(CustomServerNode.serializer()), current.customServers)
+        writeSecret(SecretKeys.CUSTOM_SERVERS_JSON, encodedServers)
         runCatching { settingsStore.saveProfileJson(json.encodeToString(RoadShieldProfile.serializer(), sanitize(current))) }
             .onFailure { log("profile persist failed (${it.javaClass.simpleName})") }
         _profile.value = current
@@ -389,67 +467,220 @@ class RoadShieldRepository(
 
     fun connect() {
         val current = _profile.value
-        val problems = current.validate()
+        val problems = current.validateForRuntime()
         if (problems.isNotEmpty()) {
             val message = "Проверьте настройки: ${problems.first()}"
             _message.value = message
             log(message)
             return
         }
-        val configJson =
-            runCatching {
-                SingboxConfigMigrator.migrateToCurrentSchema(generator.generate(current))
-            }.getOrElse { error ->
-                log("sing-box config generation failed (${error.javaClass.simpleName})")
-                _message.value = "Ошибка генерации конфигурации"
-                return
+        VpnRuntime.setState(ConnectionState.SEARCHING)
+        scope.launch {
+            val snapshot = networkMonitor.snapshot.value
+            val preferWorker = networkProfiles.shouldStartWithWorker(snapshot.networkKey)
+            val quarantined = quarantine.activeAddresses(System.currentTimeMillis())
+            val selected =
+                withContext(Dispatchers.IO) {
+                    runConnectFailover(current, preferWorker, quarantined)
+                }
+            val effectiveProfile =
+                when {
+                    selected.udpBlocked && current.telegramChannel == OutboundChannel.WARP && current.hasValidWorker() ->
+                        current.copy(telegramChannel = OutboundChannel.WORKER)
+                    selected.preferredTag.isNotBlank() && current.preferredServerTag.isBlank() ->
+                        current.copy(preferredServerTag = selected.preferredTag)
+                    else -> current
+                }
+            val configJson =
+                runCatching {
+                    generator.generateRuntime(effectiveProfile)
+                }.getOrElse { error ->
+                    log("sing-box config generation failed (${error.javaClass.simpleName})")
+                    VpnRuntime.setError("Ошибка генерации конфигурации")
+                    _message.value = "Ошибка генерации конфигурации"
+                    return@launch
+                }
+            val rulesAvailable = RuleSetAssets.ensureBundledRules(context)
+            if (rulesAvailable == 0) {
+                log("rules: bundled .srs rule sets are missing")
             }
-        val rulesAvailable = RuleSetAssets.ensureBundledRules(context)
-        if (rulesAvailable == 0) {
-            log("rules: bundled .srs rule sets are missing")
-        }
-        val configDir = File(context.filesDir, "singbox").apply { mkdirs() }
-        val staleCutoff = System.currentTimeMillis() - 60_000L
-        runCatching {
-            configDir
-                .listFiles()
-                ?.filter {
-                    it.name.startsWith("config") &&
-                        it.name.endsWith(".json") &&
-                        it.lastModified() < staleCutoff
-                }?.forEach { it.delete() }
-        }
-        // Unique file per connect: duplicate start intents consume their own copy and never race.
-        val configFile = File(configDir, "config-${System.currentTimeMillis()}-${System.nanoTime()}.json")
-        val written = runCatching { configFile.writeText(configJson) }.isSuccess
-        if (!written) {
-            log("sing-box config write failed")
-            _message.value = "Не удалось подготовить конфигурацию"
-            return
-        }
-        runCatching {
-            configFile.setReadable(false, false)
-            configFile.setReadable(true, true)
-        }
-        logBuffer.append("sing-box config generated (${configJson.length} bytes)")
-        recordCurrentNetworkProfile(current)
-        VpnRuntime.setState(ConnectionState.CONNECTING)
-        // Only non-secret fields are needed by the service (split tunneling, hotspot/PAC settings).
-        val profileJson = json.encodeToString(RoadShieldProfile.serializer(), sanitize(current))
-        runCatching {
-            ContextCompat.startForegroundService(
-                context,
-                RoadShieldVpnService.connectIntent(context, configFile.absolutePath, profileJson),
-            )
-        }.onFailure { err ->
-            VpnRuntime.setError("Не удалось запустить VPN-сервис: ${err.javaClass.simpleName}")
+            val configDir = File(context.filesDir, "singbox").apply { mkdirs() }
+            val staleCutoff = System.currentTimeMillis() - 60_000L
+            runCatching {
+                configDir
+                    .listFiles()
+                    ?.filter {
+                        it.name.startsWith("config") &&
+                            it.name.endsWith(".json") &&
+                            it.lastModified() < staleCutoff
+                    }?.forEach { it.delete() }
+            }
+            // Unique file per connect: duplicate start intents consume their own copy and never race.
+            val configFile = File(configDir, "config-${System.currentTimeMillis()}-${System.nanoTime()}.json")
+            val written = runCatching { configFile.writeText(configJson) }.isSuccess
+            if (!written) {
+                log("sing-box config write failed")
+                VpnRuntime.setError("Не удалось подготовить конфигурацию")
+                _message.value = "Не удалось подготовить конфигурацию"
+                return@launch
+            }
+            runCatching {
+                configFile.setReadable(false, false)
+                configFile.setReadable(true, true)
+            }
+            logBuffer.append("sing-box runtime config generated (${configJson.length} bytes, channel=${selected.label})")
+            recordCurrentNetworkProfile(effectiveProfile, selected.channel, selected.udpBlocked)
+            VpnRuntime.setState(ConnectionState.CONNECTING)
+            // Only non-secret fields are needed by the service (split tunneling, hotspot/PAC settings).
+            val profileJson = json.encodeToString(RoadShieldProfile.serializer(), sanitize(effectiveProfile))
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    RoadShieldVpnService.connectIntent(
+                        context = context,
+                        configPath = configFile.absolutePath,
+                        profileJson = profileJson,
+                        activeChannel = selected.label,
+                        activeLatencyMs = selected.latencyMs,
+                    ),
+                )
+            }.onFailure { err ->
+                VpnRuntime.setError("Не удалось запустить VPN-сервис: ${err.javaClass.simpleName}")
+            }
         }
     }
 
-    private fun recordCurrentNetworkProfile(profile: RoadShieldProfile) {
+    private data class ConnectSelection(
+        val label: String,
+        val channel: OutboundChannel,
+        val preferredTag: String,
+        val latencyMs: Long?,
+        val udpBlocked: Boolean,
+    )
+
+    private fun runConnectFailover(
+        profile: RoadShieldProfile,
+        preferWorkerImmediately: Boolean,
+        quarantined: Set<String>,
+    ): ConnectSelection {
+        val preferredCustom =
+            profile.activeCustomServers().firstOrNull { it.outboundTag == profile.preferredServerTag }
+        if (preferredCustom != null) {
+            val probe = probeCustomServer(preferredCustom, 2000)
+            if (probe.reachable) {
+                return ConnectSelection(
+                    label = "${preferredCustom.name} (${preferredCustom.protocol.badge})",
+                    channel = OutboundChannel.PRIMARY_AUTO,
+                    preferredTag = preferredCustom.outboundTag,
+                    latencyMs = probe.latencyMs,
+                    udpBlocked = false,
+                )
+            }
+        }
+        val preferredRelay =
+            CleanServerCatalog.WORKER_RELAYS.firstOrNull {
+                it.outboundTag == profile.preferredServerTag && it.id in profile.extraWorkerRelays
+            }
+        if (preferredRelay != null && profile.hasValidWorker()) {
+            val probe = probeTcpHost(profile.worker.server, 443, 2000)
+            if (probe.reachable) {
+                return ConnectSelection(
+                    label = "Worker • ${preferredRelay.name}",
+                    channel = OutboundChannel.WORKER,
+                    preferredTag = preferredRelay.outboundTag,
+                    latencyMs = probe.latencyMs,
+                    udpBlocked = preferWorkerImmediately,
+                )
+            }
+        }
+
+        val probe =
+            ChannelProbe { endpoint, timeoutMs ->
+                val result =
+                    when (endpoint.kind) {
+                        ChannelKind.WARP -> probeUdpWarp(endpoint.host, endpoint.port, timeoutMs.toInt())
+                        ChannelKind.WORKER -> probeTcpHost(endpoint.host, endpoint.port, timeoutMs.toInt())
+                        ChannelKind.MANUAL -> {
+                            val node = profile.activeCustomServers().firstOrNull { it.outboundTag == endpoint.id }
+                            if (node != null) probeCustomServer(node, timeoutMs.toInt()) else ServerProbeStatus(endpoint.id, false)
+                        }
+                        ChannelKind.SMART_DNS -> probeTcpHost(endpoint.host, 443, timeoutMs.toInt())
+                    }
+                ChannelProbeResult(result.reachable, result.latencyMs.coerceAtLeast(0L), result.detail)
+            }
+        val warpEp =
+            if (profile.hasValidWarp()) {
+                ChannelEndpoint(ChannelKind.WARP, OutboundChannel.WARP.outboundTag, profile.warp.server, profile.warp.serverPort)
+            } else {
+                null
+            }
+        val workerEp =
+            ChannelEndpoint(
+                ChannelKind.WORKER,
+                OutboundChannel.WORKER.outboundTag,
+                profile.worker.server.ifBlank { "103.31.4.1" },
+                443,
+            )
+        val smartDnsEp =
+            ChannelEndpoint(
+                ChannelKind.SMART_DNS,
+                "dns-smart-ai",
+                profile.smartDns.dohHost.ifBlank { "dns.google" },
+                443,
+            )
+        val firstCustom = profile.activeCustomServers().firstOrNull()
+        val manualEp =
+            firstCustom?.let {
+                ChannelEndpoint(ChannelKind.MANUAL, it.outboundTag, it.server, it.port)
+            }
+        val result =
+            FailoverEngine(probe).failover(
+                FailoverInput(
+                    primaryWarp = warpEp,
+                    backupWarps = emptyList(),
+                    worker = if (profile.hasValidWorker()) workerEp else manualEp ?: smartDnsEp,
+                    smartDns = smartDnsEp,
+                    manual = manualEp,
+                    preferWorkerImmediately = preferWorkerImmediately || !profile.hasValidWarp(),
+                    quarantined = quarantined,
+                ),
+            )
+        val selected = result.selected
+        val udpBlocked = profile.hasValidWarp() && result.steps.any { it.channel == ChannelKind.WARP && it.outcome.startsWith("failed:") }
+        val latency = result.steps.firstOrNull { it.endpointId == selected?.id && it.outcome == "ok" }?.latencyMs
+        return when (selected?.kind) {
+            ChannelKind.WARP ->
+                ConnectSelection("WARP + AmneziaWG", OutboundChannel.WARP, "", latency, false)
+            ChannelKind.WORKER ->
+                ConnectSelection("Cloudflare Worker (${profile.worker.proxyIp})", OutboundChannel.WORKER, "", latency, udpBlocked)
+            ChannelKind.MANUAL -> {
+                val node = profile.activeCustomServers().firstOrNull { it.outboundTag == selected.id }
+                ConnectSelection(
+                    label = node?.let { "${it.name} (${it.protocol.badge})" } ?: "Ручной сервер",
+                    channel = OutboundChannel.PRIMARY_AUTO,
+                    preferredTag = selected.id,
+                    latencyMs = latency,
+                    udpBlocked = udpBlocked,
+                )
+            }
+            else ->
+                ConnectSelection(
+                    label = if (profile.hasValidWorker()) "Cloudflare Worker" else if (profile.hasValidWarp()) "WARP + AmneziaWG" else "Активный сервер",
+                    channel = if (profile.hasValidWorker()) OutboundChannel.WORKER else OutboundChannel.WARP,
+                    preferredTag = "",
+                    latencyMs = null,
+                    udpBlocked = udpBlocked,
+                )
+        }
+    }
+
+    private fun recordCurrentNetworkProfile(
+        profile: RoadShieldProfile,
+        channel: OutboundChannel = OutboundChannel.WARP,
+        udpBlocked: Boolean = false,
+    ) {
         val snapshot = networkMonitor.snapshot.value
         val now = System.currentTimeMillis()
-        val channel = if (snapshot.networkKey.startsWith("mobile:")) OutboundChannel.WORKER else OutboundChannel.WARP
         if (snapshot.networkKey.startsWith("wifi:")) {
             networkProfiles.recordWifi(
                 ssid = snapshot.networkKey.removePrefix("wifi:"),
@@ -457,7 +688,7 @@ class RoadShieldRepository(
                 endpoint = profile.warp.server,
                 endpointPort = profile.warp.serverPort,
                 preset = profile.warp.preset,
-                udpBlocked = false,
+                udpBlocked = udpBlocked,
                 nowMs = now,
             )
         } else if (snapshot.mccMnc != null) {
@@ -467,7 +698,7 @@ class RoadShieldRepository(
                 endpoint = profile.warp.server,
                 endpointPort = profile.warp.serverPort,
                 preset = profile.warp.preset,
-                udpBlocked = channel == OutboundChannel.WORKER,
+                udpBlocked = udpBlocked || channel == OutboundChannel.WORKER,
                 nowMs = now,
             )
         }
@@ -512,7 +743,32 @@ class RoadShieldRepository(
         withContext(Dispatchers.IO) {
             val checker = buildHealthChecker()
             _health.value = checker.checkAll()
-            _claudeSafety.value = checker.checkClaudeSafety()
+            val safety = checker.checkClaudeSafety()
+            _claudeSafety.value = safety
+            if (!safety.safe && VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                val httpStatus = safety.claude.httpStatus ?: safety.api.httpStatus
+                val reason =
+                    when {
+                        httpStatus == 403 -> QuarantineReason.HTTP_403
+                        httpStatus == 451 -> QuarantineReason.HTTP_451
+                        safety.claude.detail.contains("Challenge", ignoreCase = true) ||
+                            safety.api.detail.contains("Challenge", ignoreCase = true) -> QuarantineReason.CLOUDFLARE_CHALLENGE
+                        else -> null
+                    }
+                if (reason != null) {
+                    val profile = _profile.value
+                    val dirtyTarget =
+                        if (profile.claudeChannel == OutboundChannel.WARP) {
+                            "${profile.warp.server}:${profile.warp.serverPort}"
+                        } else {
+                            profile.worker.proxyIp
+                        }
+                    if (dirtyTarget.isNotBlank()) {
+                        quarantineAddress(dirtyTarget, reason)
+                        log("quarantine: added $dirtyTarget (${reason.code}) for 24h")
+                    }
+                }
+            }
         }
     }
 
@@ -659,6 +915,212 @@ class RoadShieldRepository(
         gemini: Boolean,
     ) {
         updateProfile { it.copy(aiGuardOpenAi = openAi, aiGuardGemini = gemini) }
+    }
+
+    fun setDarkTheme(enabled: Boolean) {
+        updateProfile { it.copy(darkTheme = enabled) }
+    }
+
+    fun applyRecommendedExclusions(packages: List<String>) {
+        if (packages.isEmpty()) {
+            _message.value = "Рекомендуемые приложения не найдены"
+            return
+        }
+        updateProfile("Добавлено в обход VPN: ${packages.size} приложений") {
+            it.copy(excludedPackages = (it.excludedPackages + packages).distinct())
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Servers catalog, custom URI nodes, Cloudflare edge scanner, pings
+    // ---------------------------------------------------------------------
+
+    fun toggleWorkerRelay(relayId: String) {
+        val relay = CleanServerCatalog.findRelay(relayId) ?: return
+        val current = _profile.value
+        val nextRelays =
+            if (relayId in current.extraWorkerRelays) {
+                current.extraWorkerRelays - relayId
+            } else {
+                (current.extraWorkerRelays + relayId).distinct()
+            }
+        val nextBackups =
+            nextRelays
+                .mapNotNull { CleanServerCatalog.findRelay(it)?.proxyIp }
+                .filterNot { it.equals(current.worker.proxyIp, ignoreCase = true) }
+                .distinct()
+        val label = if (relayId in nextRelays) "Добавлен сервер: ${relay.name}" else "Отключён сервер: ${relay.name}"
+        updateProfile(label) {
+            it.copy(
+                extraWorkerRelays = nextRelays,
+                worker = it.worker.copy(backupProxyIps = nextBackups),
+                preferredServerTag = if (it.preferredServerTag == relay.outboundTag && relayId !in nextRelays) "" else it.preferredServerTag,
+            )
+        }
+    }
+
+    fun selectPreferredServer(tag: String) {
+        updateProfile(if (tag.isBlank()) "Маршрут: Авто (лучший сервер)" else "Выбран маршрут: $tag") {
+            it.copy(preferredServerTag = tag)
+        }
+        if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+            connect()
+        }
+    }
+
+    fun importServerUris(rawText: String) {
+        val (nodes, errors) = ServerUriParser.parseBulk(rawText)
+        if (nodes.isEmpty()) {
+            _message.value = errors.firstOrNull() ?: "Не удалось распознать URI сервера"
+            return
+        }
+        val current = _profile.value
+        val merged = (current.customServers.filterNot { old -> nodes.any { it.id == old.id } } + nodes)
+        val suffix = if (errors.isNotEmpty()) " (пропущено строк: ${errors.size})" else ""
+        updateProfile("Импортировано серверов: ${nodes.size}$suffix") {
+            it.copy(customServers = merged)
+        }
+    }
+
+    fun removeCustomServer(id: String) {
+        val removed = _profile.value.customServers.firstOrNull { it.id == id }
+        updateProfile(removed?.let { "Удалён сервер: ${it.name}" }) {
+            it.copy(
+                customServers = it.customServers.filterNot { node -> node.id == id },
+                preferredServerTag = if (it.preferredServerTag == removed?.outboundTag) "" else it.preferredServerTag,
+            )
+        }
+    }
+
+    fun toggleCustomServer(
+        id: String,
+        enabled: Boolean,
+    ) {
+        updateProfile {
+            it.copy(
+                customServers = it.customServers.map { node -> if (node.id == id) node.copy(enabled = enabled) else node },
+            )
+        }
+    }
+
+    fun scanCloudflareEdgeIps() {
+        scope.launch {
+            _busy.value = true
+            try {
+                val results =
+                    withContext(Dispatchers.IO) {
+                        coroutineScope {
+                            CleanServerCatalog.CLEAN_CLOUDFLARE_EDGE_IPS
+                                .map { ip ->
+                                    async {
+                                        val status = probeTcpHost(ip, 443, 2000)
+                                        ip to status
+                                    }
+                                }.awaitAll()
+                        }
+                    }
+                val best =
+                    results
+                        .filter { it.second.reachable }
+                        .minByOrNull { it.second.latencyMs }
+                if (best != null) {
+                    updateProfile("Лучший Cloudflare Edge IP: ${best.first} (${best.second.latencyMs} мс)") {
+                        it.copy(worker = it.worker.copy(server = best.first))
+                    }
+                } else {
+                    _message.value = "Не удалось найти доступный Cloudflare Edge IP"
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun pingAllServers() {
+        scope.launch {
+            _busy.value = true
+            try {
+                val current = _profile.value
+                val results =
+                    withContext(Dispatchers.IO) {
+                        coroutineScope {
+                            val jobs = mutableListOf<kotlinx.coroutines.Deferred<ServerProbeStatus>>()
+                            if (current.warp.server.isNotBlank()) {
+                                jobs +=
+                                    async {
+                                        probeUdpWarp(current.warp.server, current.warp.serverPort, 1800)
+                                            .copy(tag = OutboundChannel.WARP.outboundTag)
+                                    }
+                            }
+                            if (current.worker.server.isNotBlank()) {
+                                jobs +=
+                                    async {
+                                        probeTcpHost(current.worker.server, 443, 2000)
+                                            .copy(tag = OutboundChannel.WORKER.outboundTag)
+                                    }
+                            }
+                            CleanServerCatalog.WORKER_RELAYS.forEach { relay ->
+                                val host = relay.proxyIp.substringBefore(':')
+                                val port = relay.proxyIp.substringAfter(':', "443").toIntOrNull() ?: 443
+                                jobs += async { probeTcpHost(host, port, 2000).copy(tag = relay.outboundTag) }
+                            }
+                            current.customServers.forEach { node ->
+                                jobs += async { probeCustomServer(node, 2000) }
+                            }
+                            jobs.awaitAll()
+                        }
+                    }
+                _serverPings.value = results.associateBy { it.tag }
+                val alive = results.count { it.reachable }
+                _message.value = "Проверено серверов: $alive/${results.size} доступны"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private fun probeCustomServer(
+        node: CustomServerNode,
+        timeoutMs: Int,
+    ): ServerProbeStatus =
+        when (node.protocol) {
+            ServerProtocol.HYSTERIA2, ServerProtocol.WIREGUARD ->
+                probeUdpWarp(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
+            else -> probeTcpHost(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
+        }
+
+    private fun probeTcpHost(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+    ): ServerProbeStatus {
+        val started = System.nanoTime()
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs.coerceIn(300, 4000))
+            }
+            val rtt = (System.nanoTime() - started) / 1_000_000
+            ServerProbeStatus(tag = "$host:$port", reachable = true, latencyMs = rtt, detail = "${rtt} мс")
+        } catch (err: Exception) {
+            ServerProbeStatus(tag = "$host:$port", reachable = false, latencyMs = -1L, detail = err.javaClass.simpleName)
+        }
+    }
+
+    private fun probeUdpWarp(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+    ): ServerProbeStatus {
+        val outcome =
+            com.roadshield.core.warp
+                .UdpEndpointProber()
+                .probe(host, port, timeoutMs.coerceIn(300, 3000))
+        return ServerProbeStatus(
+            tag = "$host:$port",
+            reachable = outcome.success,
+            latencyMs = if (outcome.success) outcome.rttMs else -1L,
+            detail = if (outcome.success) "${outcome.rttMs} мс" else "UDP недоступен",
+        )
     }
 
     fun setChannel(

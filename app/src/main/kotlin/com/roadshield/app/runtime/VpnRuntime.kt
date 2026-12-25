@@ -24,6 +24,9 @@ object VpnRuntime {
     private val _activeChannel = MutableStateFlow("")
     val activeChannel: StateFlow<String> = _activeChannel
 
+    private val _activeLatencyMs = MutableStateFlow<Long?>(null)
+    val activeLatencyMs: StateFlow<Long?> = _activeLatencyMs
+
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError
 
@@ -33,6 +36,12 @@ object VpnRuntime {
     private val _downloadBytes = MutableStateFlow(0L)
     val downloadBytes: StateFlow<Long> = _downloadBytes
 
+    private val _uploadSpeedBps = MutableStateFlow(0L)
+    val uploadSpeedBps: StateFlow<Long> = _uploadSpeedBps
+
+    private val _downloadSpeedBps = MutableStateFlow(0L)
+    val downloadSpeedBps: StateFlow<Long> = _downloadSpeedBps
+
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs
 
@@ -40,26 +49,48 @@ object VpnRuntime {
         _state.value = newState
         if (newState == ConnectionState.CONNECTED) {
             _lastError.value = null
+        } else if (newState == ConnectionState.DISCONNECTED) {
+            _uploadSpeedBps.value = 0L
+            _downloadSpeedBps.value = 0L
+            _activeLatencyMs.value = null
         }
     }
 
-    fun setActiveChannel(channel: String) {
+    fun setActiveChannel(
+        channel: String,
+        latencyMs: Long? = null,
+    ) {
         _activeChannel.value = channel
+        _activeLatencyMs.value = latencyMs
     }
 
     fun setError(message: String?) {
         _lastError.value = message
         if (message != null) {
             _state.value = ConnectionState.DISCONNECTED
+            _uploadSpeedBps.value = 0L
+            _downloadSpeedBps.value = 0L
+            _activeLatencyMs.value = null
         }
     }
 
     fun updateTraffic(
-        upload: Long,
-        download: Long,
+        uploadDelta: Long,
+        downloadDelta: Long,
+        intervalSeconds: Long = 2L,
     ) {
-        _uploadBytes.value = upload
-        _downloadBytes.value = download
+        val divisor = intervalSeconds.coerceAtLeast(1L)
+        _uploadBytes.value += uploadDelta.coerceAtLeast(0L)
+        _downloadBytes.value += downloadDelta.coerceAtLeast(0L)
+        _uploadSpeedBps.value = uploadDelta.coerceAtLeast(0L) / divisor
+        _downloadSpeedBps.value = downloadDelta.coerceAtLeast(0L) / divisor
+    }
+
+    fun resetTraffic() {
+        _uploadBytes.value = 0L
+        _downloadBytes.value = 0L
+        _uploadSpeedBps.value = 0L
+        _downloadSpeedBps.value = 0L
     }
 
     @Synchronized

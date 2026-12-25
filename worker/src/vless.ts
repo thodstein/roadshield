@@ -7,6 +7,7 @@ export const MAX_DOMAIN_LENGTH = 253;
 export const MAX_EARLY_DATA_BYTES = 2048;
 export const MAX_EARLY_DATA_HEADER_LENGTH = 4096;
 export const MAX_PROXY_TARGET_LENGTH = 300;
+export const MAX_FALLBACK_PROXY_IPS = 5;
 
 export interface ParsedVlessHeader {
   hasError: boolean;
@@ -259,18 +260,39 @@ export function extractProxyIpFromRequestUrl(rawUrl: string | null | undefined):
   }
 }
 
+/**
+ * Resolves up to `MAX_FALLBACK_PROXY_IPS` unique, validated ProxyIP targets.
+ * Both `queryProxyIp` and `envProxyIp` may contain a comma-separated list.
+ */
+export function resolveFallbackProxyIps(
+  queryProxyIp: string | null | undefined,
+  envProxyIp: string | null | undefined
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const rawList of [queryProxyIp, envProxyIp]) {
+    if (typeof rawList !== "string") continue;
+    for (const part of rawList.split(",")) {
+      const candidate = part.trim();
+      if (candidate.length === 0 || candidate.length > MAX_PROXY_TARGET_LENGTH) continue;
+      if (parseProxyTarget(candidate, 443) === null) continue;
+      const key = candidate.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(candidate);
+      if (result.length >= MAX_FALLBACK_PROXY_IPS) {
+        return result;
+      }
+    }
+  }
+  return result;
+}
+
 export function resolveFallbackProxyIp(
   queryProxyIp: string | null | undefined,
   envProxyIp: string | null | undefined
 ): string {
-  for (const raw of [queryProxyIp, envProxyIp]) {
-    if (typeof raw !== "string") continue;
-    const candidate = raw.trim();
-    if (candidate.length === 0 || candidate.length > MAX_PROXY_TARGET_LENGTH) continue;
-    if (parseProxyTarget(candidate, 443) === null) continue;
-    return candidate;
-  }
-  return "";
+  return resolveFallbackProxyIps(queryProxyIp, envProxyIp)[0] ?? "";
 }
 
 export function isWebSocketUpgradeHeader(headerValue: string | null | undefined): boolean {

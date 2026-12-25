@@ -26,6 +26,12 @@ class RoadShieldViewModel(
     val profile = repository.profile
     val connectionState = repository.connectionState
     val activeChannel = repository.activeChannel
+    val activeLatencyMs = repository.activeLatencyMs
+    val uploadBytes = repository.uploadBytes
+    val downloadBytes = repository.downloadBytes
+    val uploadSpeedBps = repository.uploadSpeedBps
+    val downloadSpeedBps = repository.downloadSpeedBps
+    val serverPings = repository.serverPings
     val lastError = repository.lastError
     val logs = repository.logs
     val health = repository.health
@@ -90,6 +96,27 @@ class RoadShieldViewModel(
         openAi: Boolean,
         gemini: Boolean,
     ) = repository.setAiGuard(openAi, gemini)
+
+    fun setDarkTheme(enabled: Boolean) = repository.setDarkTheme(enabled)
+
+    fun applyRecommendedExclusions(packages: List<String>) = repository.applyRecommendedExclusions(packages)
+
+    fun toggleWorkerRelay(relayId: String) = repository.toggleWorkerRelay(relayId)
+
+    fun selectPreferredServer(tag: String) = repository.selectPreferredServer(tag)
+
+    fun importServerUris(rawText: String) = repository.importServerUris(rawText)
+
+    fun removeCustomServer(id: String) = repository.removeCustomServer(id)
+
+    fun toggleCustomServer(
+        id: String,
+        enabled: Boolean,
+    ) = repository.toggleCustomServer(id, enabled)
+
+    fun scanCloudflareEdgeIps() = repository.scanCloudflareEdgeIps()
+
+    fun pingAllServers() = repository.pingAllServers()
 
     fun setChannel(
         group: ServiceGroup,

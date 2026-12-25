@@ -3,15 +3,32 @@
 //! through `request_blocking`. Tunnel configs are validated and copied into a protected
 //! directory before `sing-box.exe` is started as LocalSystem.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_COMMAND_BYTES: usize = 4096;
 const MAX_CONFIG_BYTES: usize = 512 * 1024;
+const MAX_LOG_LINES: usize = 250;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Masks obvious secret-like tokens before exposing core log lines over IPC.
+pub fn mask_log_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    for marker in ["private_key", "password", "secret", "uuid", "authorization", "bearer ", "basic "] {
+        if lowered.contains(marker) {
+            return format!("[masked: {marker}]");
+        }
+    }
+    trimmed.chars().take(400).collect()
+}
 
 static ALLOWED_SID: OnceLock<String> = OnceLock::new();
 
@@ -284,10 +301,33 @@ pub use imp::PipeService;
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\RoadShieldCore";
 
-#[derive(Default)]
 struct HostState {
     child: Option<(Child, Instant)>,
     run_config: Option<PathBuf>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        Self {
+            child: None,
+            run_config: None,
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+        }
+    }
+}
+
+fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    let masked = mask_log_line(&line);
+    if masked.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = logs.lock() {
+        guard.push_back(masked);
+        while guard.len() > MAX_LOG_LINES {
+            guard.pop_front();
+        }
+    }
 }
 
 /// Process host owned by RoadShieldCoreService: starts/stops sing-box (TUN/wintun requires
@@ -456,6 +496,10 @@ impl TunnelHost {
         if std::fs::write(&run_path, text.as_bytes()).is_err() {
             return serde_json::json!({"status": "error", "message": "failed to write runtime config"});
         }
+        let logs_ref = Arc::clone(&state.logs);
+        if let Ok(mut guard) = logs_ref.lock() {
+            guard.clear();
+        }
         match Command::new(&self.sing_box)
             .arg("run")
             .arg("-D")
@@ -463,11 +507,47 @@ impl TunnelHost {
             .arg("-c")
             .arg(&run_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
         {
-            Ok(child) => {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    let logs_out = Arc::clone(&logs_ref);
+                    std::thread::spawn(move || {
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines().map_while(Result::ok) {
+                            push_log(&logs_out, line);
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let logs_err = Arc::clone(&logs_ref);
+                    std::thread::spawn(move || {
+                        let reader = BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            push_log(&logs_err, line);
+                        }
+                    });
+                }
+                // Detect immediate sing-box startup failures instead of reporting false success.
+                std::thread::sleep(Duration::from_millis(450));
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    let _ = std::fs::remove_file(&run_path);
+                    let tail: Vec<String> = logs_ref
+                        .lock()
+                        .map(|g| g.iter().rev().take(6).rev().cloned().collect())
+                        .unwrap_or_default();
+                    let detail = if tail.is_empty() {
+                        format!("exit code {:?}", exit_status.code())
+                    } else {
+                        tail.join(" | ")
+                    };
+                    return serde_json::json!({
+                        "status": "error",
+                        "message": format!("sing-box завершился с ошибкой: {detail}"),
+                    });
+                }
                 let pid = child.id();
                 state.child = Some((child, Instant::now()));
                 state.run_config = Some(run_path.clone());
@@ -507,12 +587,24 @@ impl TunnelHost {
         serde_json::json!({"status": "ok", "stopped": stopped, "running": false})
     }
 
+    fn logs_json(&self) -> serde_json::Value {
+        let lines: Vec<String> = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.logs.lock().ok().map(|g| g.iter().cloned().collect()))
+            .unwrap_or_default();
+        serde_json::json!({ "status": "ok", "logs": lines })
+    }
+
     pub fn handle_command(&self, command: &str) -> String {
         let trimmed = command.trim();
         let value = if trimmed == "TUNNEL_STATUS" {
             self.status_json()
         } else if trimmed == "TUNNEL_STOP" {
             self.stop_json()
+        } else if trimmed == "TUNNEL_LOGS" {
+            self.logs_json()
         } else if let Some(rest) = trimmed.strip_prefix("TUNNEL_START") {
             let config = rest.trim_start_matches(|c| c == ' ' || c == '\t');
             self.start_json(config)
@@ -953,7 +1045,7 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
         .get("outbounds")
         .and_then(|v| v.as_array())
         .ok_or("outbounds must be an array")?;
-    if outbounds.is_empty() || outbounds.len() > 64 {
+    if outbounds.is_empty() || outbounds.len() > 96 {
         return Err("outbounds count invalid".into());
     }
     for outbound in outbounds {
@@ -961,14 +1053,14 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
         let kind = outbound.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if !matches!(
             kind,
-            "urltest" | "selector" | "wireguard" | "vless" | "direct" | "block"
+            "urltest" | "selector" | "wireguard" | "vless" | "hysteria2" | "trojan" | "shadowsocks" | "direct" | "block"
         ) {
             return Err(format!("outbound type not allowed: {kind}"));
         }
     }
     if let Some(endpoints) = obj.get("endpoints") {
         let endpoints = endpoints.as_array().ok_or("endpoints must be an array")?;
-        if endpoints.is_empty() || endpoints.len() > 16 {
+        if endpoints.is_empty() || endpoints.len() > 32 {
             return Err("endpoints count invalid".into());
         }
         for endpoint in endpoints {

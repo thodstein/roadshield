@@ -1,11 +1,16 @@
 package com.roadshield.core.network.singbox
 
 import com.roadshield.core.network.model.CLASH_API_CONTROLLER
+import com.roadshield.core.network.model.CleanServerCatalog
+import com.roadshield.core.network.model.CustomServerNode
 import com.roadshield.core.network.model.DomainRoute
 import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.model.RoutingMode
+import com.roadshield.core.network.model.ServerProtocol
 import com.roadshield.core.network.model.ServiceDomains
+import com.roadshield.core.network.model.SmartDnsConfig
+import com.roadshield.core.network.model.WorkerConfig
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +41,418 @@ class SingboxConfigGenerator(
         require(problems.isEmpty()) { "Invalid RoadShield profile: ${problems.joinToString("; ")}" }
         return prettyJson.encodeToString(JsonObject.serializer(), buildConfig(profile))
     }
+
+    /**
+     * Generates a runtime sing-box 1.15 configuration supporting partial profiles (at least one
+     * working channel), curated regional ProxyIP relays over the user's Worker, and custom
+     * VLESS Reality / VLESS WS / Hysteria2 / Trojan / Shadowsocks / WireGuard servers.
+     *
+     * Preserves all RoadShield invariants:
+     * - `youtube-out` NEVER uses Cloudflare Worker outbounds;
+     * - `claude-out` always includes `ai-leak-guard-block` and never `direct-out`;
+     * - `dns-direct` uses UDP `77.88.8.8` (no broken DoH on IP).
+     */
+    fun generateRuntime(profile: RoadShieldProfile): String {
+        val problems = profile.validateForRuntime()
+        require(problems.isEmpty()) { "Invalid RoadShield runtime profile: ${problems.joinToString("; ")}" }
+        val effectiveProfile =
+            if (profile.smartDns.dohHost.isBlank()) {
+                profile.copy(smartDns = SmartDnsConfig(dohHost = "dns.google"))
+            } else {
+                profile
+            }
+        val legacyJson = buildRuntimeConfig(effectiveProfile)
+        return SingboxConfigMigrator.migrateToCurrentSchema(
+            prettyJson.encodeToString(JsonObject.serializer(), legacyJson),
+        )
+    }
+
+    private fun buildRuntimeConfig(profile: RoadShieldProfile): JsonObject =
+        buildJsonObject {
+            putJsonObject("log") {
+                put("level", "info")
+                put("timestamp", true)
+            }
+            putJsonObject("experimental") {
+                putJsonObject("cache_file") {
+                    put("enabled", true)
+                    put("path", "cache.db")
+                    put("store_fakeip", false)
+                }
+                putJsonObject("clash_api") {
+                    put("external_controller", CLASH_API_CONTROLLER)
+                    put("secret", profile.clashApiSecret)
+                }
+            }
+            put("dns", buildDns(profile))
+            put("inbounds", buildInbounds(profile))
+            put("outbounds", buildRuntimeOutbounds(profile))
+            put("route", buildRoute(profile))
+        }
+
+    private fun buildRuntimeOutbounds(profile: RoadShieldProfile): JsonArray =
+        buildJsonArray {
+            val warpTag = OutboundChannel.WARP.outboundTag
+            val workerTag = OutboundChannel.WORKER.outboundTag
+            val primaryTag = OutboundChannel.PRIMARY_AUTO.outboundTag
+            val directTag = OutboundChannel.DIRECT.outboundTag
+            val blockTag = OutboundChannel.AI_GUARD_BLOCK.outboundTag
+
+            val hasWarp = profile.hasValidWarp()
+            val hasWorker = profile.hasValidWorker()
+            val customServers = profile.activeCustomServers()
+            val relayPresets =
+                if (hasWorker) {
+                    profile.extraWorkerRelays.distinct().mapNotNull { CleanServerCatalog.findRelay(it) }
+                } else {
+                    emptyList()
+                }
+            val workerTags =
+                buildList {
+                    if (hasWorker) add(workerTag)
+                    relayPresets.forEach { add(it.outboundTag) }
+                }
+            val customNonWgTags = customServers.map { it.outboundTag }
+            val allProxyTags =
+                buildList {
+                    if (hasWarp) add(warpTag)
+                    addAll(workerTags)
+                    addAll(customNonWgTags)
+                }
+            val nonWorkerTags =
+                buildList {
+                    if (hasWarp) add(warpTag)
+                    addAll(customNonWgTags)
+                }
+
+            val preferredTag = profile.preferredServerTag.takeIf { it in allProxyTags }
+            val autoDefaultTag = preferredTag ?: allProxyTags.first()
+
+            val urltestCandidates =
+                if (preferredTag != null) {
+                    listOf(preferredTag) + allProxyTags.filterNot { it == preferredTag }
+                } else {
+                    allProxyTags
+                }
+
+            add(
+                buildJsonObject {
+                    put("type", "urltest")
+                    put("tag", primaryTag)
+                    putJsonArray("outbounds") { urltestCandidates.forEach { add(it) } }
+                    put("url", "https://detectportal.firefox.com/canonical.html")
+                    put("interval", "3m")
+                    put("tolerance", 150)
+                    put("interrupt_exist_connections", false)
+                },
+            )
+
+            val telegramChoices = (allProxyTags + primaryTag).distinct()
+            val telegramDefault =
+                when {
+                    preferredTag != null && preferredTag in telegramChoices -> preferredTag
+                    profile.telegramChannel.outboundTag in telegramChoices -> profile.telegramChannel.outboundTag
+                    else -> autoDefaultTag
+                }
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "telegram-out")
+                    putJsonArray("outbounds") { telegramChoices.forEach { add(it) } }
+                    put("default", telegramDefault)
+                    put("interrupt_exist_connections", true)
+                },
+            )
+
+            val claudeChoices = (allProxyTags + blockTag).distinct()
+            val claudeDefault =
+                when {
+                    preferredTag != null && preferredTag in allProxyTags -> preferredTag
+                    profile.claudeChannel.outboundTag in allProxyTags -> profile.claudeChannel.outboundTag
+                    hasWorker -> workerTag
+                    relayPresets.isNotEmpty() -> relayPresets.first().outboundTag
+                    else -> allProxyTags.first()
+                }
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "claude-out")
+                    putJsonArray("outbounds") { claudeChoices.forEach { add(it) } }
+                    put("default", claudeDefault)
+                    put("interrupt_exist_connections", true)
+                },
+            )
+
+            val aiChoices =
+                buildList {
+                    add(primaryTag)
+                    addAll(allProxyTags)
+                    if (profile.aiGuardOpenAi || profile.aiGuardGemini) add(blockTag)
+                }.distinct()
+            val aiDefault =
+                when {
+                    preferredTag != null && preferredTag in aiChoices -> preferredTag
+                    profile.aiGeneralChannel.outboundTag in aiChoices -> profile.aiGeneralChannel.outboundTag
+                    else -> primaryTag
+                }
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "ai-general-out")
+                    putJsonArray("outbounds") { aiChoices.forEach { add(it) } }
+                    put("default", aiDefault)
+                    put("interrupt_exist_connections", true)
+                },
+            )
+
+            // YouTube invariant: NEVER route video streams through Cloudflare Worker.
+            val youtubeChoices = (nonWorkerTags + directTag).distinct()
+            val youtubeDefault =
+                when {
+                    !profile.youtubeEnabled -> directTag
+                    profile.youtubeChannel == OutboundChannel.DIRECT -> directTag
+                    preferredTag != null && preferredTag in nonWorkerTags -> preferredTag
+                    hasWarp -> warpTag
+                    customNonWgTags.isNotEmpty() -> customNonWgTags.first()
+                    else -> directTag
+                }
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "youtube-out")
+                    putJsonArray("outbounds") { youtubeChoices.forEach { add(it) } }
+                    put("default", youtubeDefault)
+                    put("interrupt_exist_connections", true)
+                },
+            )
+
+            if (hasWarp) {
+                add(buildWarpOutbound(warpTag, profile))
+            }
+            if (hasWorker) {
+                val backupList =
+                    (
+                        profile.worker.backupProxyIps +
+                            relayPresets.map { it.proxyIp }
+                    ).distinct().filterNot { it.equals(profile.worker.proxyIp, true) }
+                add(buildWorkerOutbound(workerTag, profile.worker.copy(backupProxyIps = backupList)))
+                relayPresets.forEach { relay ->
+                    val fallbacks =
+                        (
+                            listOf(profile.worker.proxyIp) +
+                                relayPresets.map { it.proxyIp } +
+                                profile.worker.backupProxyIps
+                        ).distinct().filterNot { it.equals(relay.proxyIp, true) }
+                    add(buildWorkerOutbound(relay.outboundTag, profile.worker.withProxyOverride(relay.proxyIp, fallbacks)))
+                }
+            }
+            customServers.forEach { node ->
+                add(buildCustomOutbound(node))
+            }
+            add(
+                buildJsonObject {
+                    put("type", "direct")
+                    put("tag", directTag)
+                },
+            )
+            add(
+                buildJsonObject {
+                    put("type", "block")
+                    put("tag", blockTag)
+                },
+            )
+        }
+
+    private fun buildWarpOutbound(
+        tag: String,
+        profile: RoadShieldProfile,
+    ): JsonObject {
+        val warp = profile.warp
+        return buildJsonObject {
+            put("type", "wireguard")
+            put("tag", tag)
+            put("server", warp.server)
+            put("server_port", warp.serverPort)
+            putJsonArray("local_address") {
+                add(warp.localIpv4)
+                add("${warp.ipv6Address}/128")
+            }
+            put("private_key", warp.privateKey)
+            put("peer_public_key", warp.peerPublicKey)
+            putJsonArray("reserved") { warp.reserved.forEach { add(it) } }
+            put("mtu", 1280)
+            put("jc", warp.preset.jc)
+            put("jmin", warp.preset.jmin)
+            put("jmax", warp.preset.jmax)
+            put("s1", warp.preset.s1)
+            put("s2", warp.preset.s2)
+            put("h1", warp.preset.h1)
+            put("h2", warp.preset.h2)
+            put("h3", warp.preset.h3)
+            put("h4", warp.preset.h4)
+        }
+    }
+
+    private fun buildWorkerOutbound(
+        tag: String,
+        worker: WorkerConfig,
+    ): JsonObject =
+        buildJsonObject {
+            put("type", "vless")
+            put("tag", tag)
+            put("server", worker.server)
+            put("server_port", worker.serverPort)
+            put("uuid", worker.uuid)
+            putJsonObject("tls") {
+                put("enabled", true)
+                put("server_name", worker.domain)
+                putJsonObject("utls") {
+                    put("enabled", true)
+                    put("fingerprint", "chrome")
+                }
+            }
+            putJsonObject("transport") {
+                put("type", "ws")
+                put("path", worker.webSocketPath)
+                putJsonObject("headers") {
+                    put("Host", worker.domain)
+                }
+                put("max_early_data", 2048)
+                put("early_data_header_name", "Sec-WebSocket-Protocol")
+            }
+        }
+
+    private fun buildCustomOutbound(node: CustomServerNode): JsonObject =
+        when (node.protocol) {
+            ServerProtocol.VLESS_REALITY ->
+                buildJsonObject {
+                    put("type", "vless")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("uuid", node.uuidOrPassword)
+                    if (node.flow.isNotBlank()) put("flow", node.flow)
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", node.sni)
+                        putJsonObject("utls") {
+                            put("enabled", true)
+                            put("fingerprint", node.fingerprint.ifBlank { "chrome" })
+                        }
+                        putJsonObject("reality") {
+                            put("enabled", true)
+                            put("public_key", node.publicKey)
+                            if (node.shortId.isNotBlank()) put("short_id", node.shortId)
+                        }
+                    }
+                }
+            ServerProtocol.VLESS_WS ->
+                buildJsonObject {
+                    put("type", "vless")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("uuid", node.uuidOrPassword)
+                    val sniHost = node.sni.ifBlank { node.wsHost }
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", sniHost)
+                        putJsonObject("utls") {
+                            put("enabled", true)
+                            put("fingerprint", node.fingerprint.ifBlank { "chrome" })
+                        }
+                    }
+                    putJsonObject("transport") {
+                        put("type", "ws")
+                        put("path", node.wsPath.ifBlank { "/" })
+                        putJsonObject("headers") {
+                            put("Host", node.wsHost.ifBlank { sniHost })
+                        }
+                    }
+                }
+            ServerProtocol.HYSTERIA2 ->
+                buildJsonObject {
+                    put("type", "hysteria2")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("password", node.uuidOrPassword)
+                    if (node.obfsType.isNotBlank() && node.obfsPassword.isNotBlank()) {
+                        putJsonObject("obfs") {
+                            put("type", node.obfsType)
+                            put("password", node.obfsPassword)
+                        }
+                    }
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", node.sni.ifBlank { node.server })
+                    }
+                }
+            ServerProtocol.TROJAN ->
+                buildJsonObject {
+                    put("type", "trojan")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("password", node.uuidOrPassword)
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", node.sni.ifBlank { node.server })
+                        putJsonObject("utls") {
+                            put("enabled", true)
+                            put("fingerprint", node.fingerprint.ifBlank { "chrome" })
+                        }
+                    }
+                    if (node.wsPath.isNotBlank()) {
+                        putJsonObject("transport") {
+                            put("type", "ws")
+                            put("path", node.wsPath)
+                            if (node.wsHost.isNotBlank()) {
+                                putJsonObject("headers") {
+                                    put("Host", node.wsHost)
+                                }
+                            }
+                        }
+                    }
+                }
+            ServerProtocol.SHADOWSOCKS ->
+                buildJsonObject {
+                    put("type", "shadowsocks")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("method", node.ssMethod)
+                    put("password", node.uuidOrPassword)
+                }
+            ServerProtocol.WIREGUARD ->
+                buildJsonObject {
+                    put("type", "wireguard")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    putJsonArray("local_address") {
+                        if (node.wgAddressV4.isNotBlank()) add(node.wgAddressV4)
+                        if (node.wgAddressV6.isNotBlank()) add(node.wgAddressV6)
+                    }
+                    put("private_key", node.wgPrivateKey)
+                    put("peer_public_key", node.wgPeerPublicKey)
+                    if (node.wgReserved.size == 3) {
+                        putJsonArray("reserved") { node.wgReserved.forEach { add(it) } }
+                    }
+                    put("mtu", 1280)
+                    node.wgPreset?.let { preset ->
+                        put("jc", preset.jc)
+                        put("jmin", preset.jmin)
+                        put("jmax", preset.jmax)
+                        put("s1", preset.s1)
+                        put("s2", preset.s2)
+                        put("h1", preset.h1)
+                        put("h2", preset.h2)
+                        put("h3", preset.h3)
+                        put("h4", preset.h4)
+                    }
+                }
+        }
 
     private fun buildConfig(profile: RoadShieldProfile): JsonObject =
         buildJsonObject {

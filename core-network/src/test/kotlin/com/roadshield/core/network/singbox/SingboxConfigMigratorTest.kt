@@ -153,10 +153,10 @@ class SingboxConfigMigratorTest {
         assertTrue(dnsServers.none { (it["detour"] as? JsonPrimitive)?.content == "direct-out" })
 
         val dnsDirect = serversByTag.getValue("dns-direct")
-        assertEquals("https", dnsDirect.str("type"))
+        assertEquals("udp", dnsDirect.str("type"))
         assertEquals("77.88.8.8", dnsDirect.str("server"))
-        assertEquals("/dns-query", dnsDirect.str("path"))
-        assertEquals("dns-bootstrap", dnsDirect.str("domain_resolver"))
+        assertFalse(dnsDirect.containsKey("path"))
+        assertFalse(dnsDirect.containsKey("domain_resolver"))
         assertFalse(dnsDirect.containsKey("detour"))
 
         val smartAi = serversByTag.getValue("dns-smart-ai")
@@ -204,7 +204,16 @@ class SingboxConfigMigratorTest {
         val migratedOutbounds = migrated.arr("outbounds")
         assertEquals(rawOutbounds.size - 1, migratedOutbounds.size)
         val expectedOutbounds =
-            rawOutbounds.filter { (it as JsonObject).str("type") != "wireguard" }
+            rawOutbounds
+                .filter { (it as JsonObject).str("type") != "wireguard" }
+                .map { element ->
+                    val obj = element.jsonObject
+                    if (obj.str("type") == "urltest" && obj.str("url") == "https://www.gstatic.com/generate_204") {
+                        JsonObject(obj + ("url" to JsonPrimitive("https://detectportal.firefox.com/canonical.html")))
+                    } else {
+                        element
+                    }
+                }
         assertEquals(expectedOutbounds, migratedOutbounds)
         assertTrue(
             migratedOutbounds.none { (it as JsonObject).str("tag") == "warp-amnezia-out" },
