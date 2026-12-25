@@ -10,7 +10,9 @@ import java.security.SecureRandom
 object X25519 {
     private val P: BigInteger = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
     private val A24: BigInteger = BigInteger.valueOf(121665)
-    private val EXPONENT: BigInteger = P.subtract(BigInteger.TWO)
+
+    // BigInteger.TWO exists only on Android 13+ (API 33); minSdk is 29, so use valueOf(2).
+    private val EXPONENT: BigInteger = P.subtract(BigInteger.valueOf(2))
     private const val KEY_SIZE = 32
 
     fun generatePrivateKey(random: SecureRandom = SecureRandom()): ByteArray {

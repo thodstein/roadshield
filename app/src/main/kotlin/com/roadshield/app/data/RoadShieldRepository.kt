@@ -70,6 +70,7 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Single source of truth for the Android UI. Coordinates the profile, secrets, generators,
@@ -147,13 +148,25 @@ class RoadShieldRepository(
 
     init {
         scope.launch {
-            hydrate()
+            try {
+                hydrate()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                log("startup hydrate failed (${err.javaClass.simpleName})")
+            }
             if (_profile.value.warp.privateKey
                     .isBlank()
             ) {
                 registerWarpInternal(silent = true)
             }
-            refreshHealthInternal()
+            try {
+                refreshHealthInternal()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                log("startup health check failed (${err.javaClass.simpleName})")
+            }
         }
         scope.launch {
             networkMonitor.snapshot.collectLatest { snapshot ->
@@ -168,13 +181,28 @@ class RoadShieldRepository(
         }
     }
 
+    private fun loadOrCreateSecret(
+        key: String,
+        generator: () -> String,
+    ): String =
+        try {
+            secretStore.get(key) ?: generator().also { secretStore.put(key, it) }
+        } catch (err: Throwable) {
+            log("secret store unavailable (${err.javaClass.simpleName})")
+            generator()
+        }
+
+    private fun readSecretSafe(key: String): String? =
+        try {
+            secretStore.get(key)
+        } catch (err: Throwable) {
+            log("secret store read failed (${err.javaClass.simpleName})")
+            null
+        }
+
     private fun buildDefaultProfile(): RoadShieldProfile {
-        val hotspotPassword =
-            secretStore.get(SecretKeys.HOTSPOT_PASSWORD)
-                ?: SecureRandomGenerator.randomPassword().also { secretStore.put(SecretKeys.HOTSPOT_PASSWORD, it) }
-        val clashSecret =
-            secretStore.get(SecretKeys.CLASH_API_SECRET)
-                ?: SecureRandomGenerator.randomSecret().also { secretStore.put(SecretKeys.CLASH_API_SECRET, it) }
+        val hotspotPassword = loadOrCreateSecret(SecretKeys.HOTSPOT_PASSWORD) { SecureRandomGenerator.randomPassword() }
+        val clashSecret = loadOrCreateSecret(SecretKeys.CLASH_API_SECRET) { SecureRandomGenerator.randomSecret() }
         return RoadShieldProfile(
             warp = WarpConfig(privateKey = "", ipv6Address = ""),
             worker = WorkerConfig(),
@@ -204,12 +232,18 @@ class RoadShieldRepository(
             }
         }
         val quarantineJson = runCatching { settingsStore.quarantineJson.first() }.getOrNull()
-        if (quarantineJson != null) quarantine.importJson(quarantineJson, System.currentTimeMillis())
-        _quarantineEntries.value = quarantine.active(System.currentTimeMillis())
+        if (quarantineJson != null) {
+            runCatching { quarantine.importJson(quarantineJson, System.currentTimeMillis()) }
+                .onFailure { log("quarantine restore failed (${it.javaClass.simpleName})") }
+        }
+        _quarantineEntries.value = runCatching { quarantine.active(System.currentTimeMillis()) }.getOrDefault(emptyList())
 
         val profilesJson = runCatching { settingsStore.networkProfilesJson.first() }.getOrNull()
-        if (profilesJson != null) networkProfiles.importJson(profilesJson)
-        _networkProfileRecords.value = networkProfiles.activeRecords()
+        if (profilesJson != null) {
+            runCatching { networkProfiles.importJson(profilesJson) }
+                .onFailure { log("network profiles restore failed (${it.javaClass.simpleName})") }
+        }
+        _networkProfileRecords.value = runCatching { networkProfiles.activeRecords() }.getOrDefault(emptyList())
         _lastSrsUpdate.value = runCatching { settingsStore.lastSrsUpdateEpochMs.first() }.getOrDefault(0L)
         _biometricLockEnabled.value = runCatching { settingsStore.biometricLockEnabled.first() }.getOrDefault(false)
     }
@@ -220,10 +254,10 @@ class RoadShieldRepository(
     }
 
     private fun injectSecrets(decoded: RoadShieldProfile): RoadShieldProfile {
-        val warpPrivateKey = secretStore.get(SecretKeys.WARP_PRIVATE_KEY).orEmpty()
-        val workerUuid = secretStore.get(SecretKeys.WORKER_UUID).orEmpty()
+        val warpPrivateKey = readSecretSafe(SecretKeys.WARP_PRIVATE_KEY).orEmpty()
+        val workerUuid = readSecretSafe(SecretKeys.WORKER_UUID).orEmpty()
         val hotspotPassword =
-            secretStore.get(SecretKeys.HOTSPOT_PASSWORD)
+            readSecretSafe(SecretKeys.HOTSPOT_PASSWORD)
                 ?: SecureRandomGenerator.randomPassword()
         return decoded.copy(
             warp =
@@ -237,7 +271,7 @@ class RoadShieldRepository(
             worker = decoded.worker.copy(uuid = workerUuid),
             hotspot = decoded.hotspot.copy(password = hotspotPassword),
             clashApiSecret =
-                secretStore.get(SecretKeys.CLASH_API_SECRET)
+                readSecretSafe(SecretKeys.CLASH_API_SECRET)
                     ?: decoded.clashApiSecret.ifBlank { SecureRandomGenerator.randomSecret() },
         )
     }
@@ -252,12 +286,25 @@ class RoadShieldRepository(
 
     private suspend fun persist() {
         val current = _profile.value
-        secretStore.put(SecretKeys.WARP_PRIVATE_KEY, current.warp.privateKey)
-        secretStore.put(SecretKeys.WORKER_UUID, current.worker.uuid)
-        secretStore.put(SecretKeys.HOTSPOT_PASSWORD, current.hotspot.password)
-        secretStore.put(SecretKeys.CLASH_API_SECRET, current.clashApiSecret)
+        var secretFailure: Throwable? = null
+        val writeSecret = { key: String, value: String ->
+            try {
+                secretStore.put(key, value)
+            } catch (err: Throwable) {
+                secretFailure = err
+                log("secret store persist failed (${err.javaClass.simpleName})")
+            }
+        }
+        writeSecret(SecretKeys.WARP_PRIVATE_KEY, current.warp.privateKey)
+        writeSecret(SecretKeys.WORKER_UUID, current.worker.uuid)
+        writeSecret(SecretKeys.HOTSPOT_PASSWORD, current.hotspot.password)
+        writeSecret(SecretKeys.CLASH_API_SECRET, current.clashApiSecret)
         runCatching { settingsStore.saveProfileJson(json.encodeToString(RoadShieldProfile.serializer(), sanitize(current))) }
+            .onFailure { log("profile persist failed (${it.javaClass.simpleName})") }
         _profile.value = current
+        if (secretFailure != null) {
+            _message.value = "Не удалось сохранить секреты в Android Keystore"
+        }
     }
 
     private fun updateProfile(
@@ -417,6 +464,11 @@ class RoadShieldRepository(
             _busy.value = true
             try {
                 refreshHealthInternal()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                log("health check failed (${err.javaClass.simpleName})")
+                _message.value = "Не удалось выполнить проверку сервисов"
             } finally {
                 _busy.value = false
             }
@@ -681,6 +733,10 @@ class RoadShieldRepository(
             _busy.value = true
             try {
                 registerWarpInternal(silent = false)
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                log("warp registration failed (${err.javaClass.simpleName})")
             } finally {
                 _busy.value = false
             }
@@ -698,7 +754,9 @@ class RoadShieldRepository(
                 it.copy(warp = warpConfig)
             }
             persist()
-        } catch (err: Exception) {
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
             val message = "Не удалось зарегистрировать WARP: ${err.message ?: err.javaClass.simpleName}"
             if (!silent) _message.value = message
             log(message)

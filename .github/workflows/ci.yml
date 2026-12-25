@@ -24,6 +24,8 @@ jobs:
           node-version: "24"
       - name: Project actions pinned to commit SHA
         run: node scripts/check-actions-pinned.mjs
+      - name: Android platform API compatibility (minSdk 29)
+        run: node scripts/check-android-platform-apis.mjs
       - name: Repository gates (no Python / stubs / secrets)
         run: node scripts/vpn-gates.mjs
       - name: vpn-toolkit self-test (sing-box + PAC validators)

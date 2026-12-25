@@ -16,6 +16,10 @@ class RoadShieldApplication : Application() {
             androidContext(this@RoadShieldApplication)
             modules(appModule)
         }
-        networkMonitor = NetworkMonitor(this).also { it.start() }
+        try {
+            networkMonitor = NetworkMonitor(this).also { it.start() }
+        } catch (_: Throwable) {
+            // Network monitoring is best-effort; never block app startup because of it.
+        }
     }
 }

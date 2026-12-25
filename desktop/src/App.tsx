@@ -336,7 +336,7 @@ export default function App() {
       <header className="flex items-center justify-between">
         <div>
           <h1 className="text-lg font-semibold text-white">RoadShield</h1>
-          <p className="text-[11px] text-slate-400">Windows companion • v1.2.3</p>
+          <p className="text-[11px] text-slate-400">Windows companion • v1.2.4</p>
         </div>
         <div className="flex gap-1">
           {(["home", "diag", "sync", "profile"] as const).map((key) => (

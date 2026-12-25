@@ -30,7 +30,7 @@ class NetworkMonitor(
     private val connectivityManager = appContext.getSystemService(ConnectivityManager::class.java)
     private val telephonyManager = appContext.getSystemService(TelephonyManager::class.java)
 
-    private val _snapshot = MutableStateFlow(readCurrent())
+    private val _snapshot = MutableStateFlow(safeReadCurrent())
     val snapshot: StateFlow<NetworkSnapshot> = _snapshot
 
     private val callback =
@@ -66,8 +66,15 @@ class NetworkMonitor(
     }
 
     fun refresh() {
-        _snapshot.value = readCurrent()
+        _snapshot.value = safeReadCurrent()
     }
+
+    private fun safeReadCurrent(): NetworkSnapshot =
+        try {
+            readCurrent()
+        } catch (_: Throwable) {
+            NetworkSnapshot(connected = false)
+        }
 
     private fun readCurrent(): NetworkSnapshot {
         val network = connectivityManager.activeNetwork ?: return NetworkSnapshot(connected = false)

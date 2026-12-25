@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import androidx.core.app.NotificationCompat
+import com.roadshield.app.BuildConfig
 import com.roadshield.app.MainActivity
 import com.roadshield.app.R
 import com.roadshield.app.data.RoadShieldRepository
@@ -141,8 +142,8 @@ class RoadShieldVpnService :
                 fixAndroidStack = true
                 logMaxLines = 500
                 debug = false
-                appVersion = "1.2.2"
-                appMarketingVersion = "1.2.2"
+                appVersion = BuildConfig.VERSION_NAME
+                appMarketingVersion = BuildConfig.VERSION_NAME
                 crashReportSource = "roadshield"
             }
         Libbox.setup(setup)
