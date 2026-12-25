@@ -311,3 +311,16 @@
 - **Внешний блокер Cloudflare (`error code: 1101`):** после деплоя публичный `https://roadshield-relay.roadshield-a14334134.workers.dev/` (`/` и `/updates/latest.json`, через прокси и напрямую на `103.31.4.1`) возвращает `HTTP 500 error code: 1101` на WAW/TXL/FRA/AMS. Диагностический откат на неизменённую прошлую версию `e6fd4025-8671-4350-bdee-dfcb147d893e` (которая в `22:16:05Z` отдавала `200 OK`) и её preview-URL также возвращают `1101`, `wrangler tail` событий исключений не получает. `cloudflarestatus.com` одновременно показывает `Workers: degraded_performance` / `Partially Degraded Service (minor)`. Версия `208462d0` (v1.2.8) возвращена как 100% активная.
 - **Следующий шаг:** проверить статус `roadshield-relay` в Cloudflare Dashboard и повторить Range `206` + E2E-тест после восстановления; для Варианта B перелогиниться в `wrangler` под `Wowsic333@gmail.com` и развернуть резервный `roadshield-relay-backup` (без правки `worker/wrangler.toml`).
 - **Грабли PowerShell 5.1:** при `$ErrorActionPreference = 'Stop'` предупреждения stderr (например `wrangler` proxy warning) превращаются в terminating `NativeCommandError` — использовать `'Continue'` вокруг нативных команд и проверять `$LASTEXITCODE`.
+
+
+## 2026-12-26 (дополнение 3) — Подтверждена edge-блокировка VLESS-воркеров на `workers.dev` (`error code: 1101`)
+
+- **Контролируемый тест на втором аккаунте `Wowsic333@gmail.com` (`7bf5a84420b27db16c8eba062fb1e80b`):**
+  - Stage A (`rs-hello-check`, чистый `Response("hello-ok")`, `--no-bundle`): **`HTTP 200 | hello-ok`**.
+  - Stage B (`rs-hello-check`, `import { connect } from "cloudflare:sockets"`, `--no-bundle`): **`HTTP 200 | hello-sockets:function`**.
+  - Stage C (`rs-edge-backup`, VLESS/WS Worker из `worker/src/index.ts`, версия `a74f1729-f20c-4307-8a8b-65452fbe6e1b`): **`HTTP 500 | error code: 1101`** (в `wrangler tail` нет исключений), хотя локальный `workerd` (`npx wrangler dev --local`) отвечает `200 Service status: OK`.
+  - Аналогично на `a14334134`: даже неизменённый откат `e6fd4025` возвращает `1101`.
+- **Вывод:** не баг кода v1.2.8 и не лимит входов пользователя — автоматическая edge-защита Cloudflare блокирует VLESS-over-WebSocket воркеры на `workers.dev` до выполнения JS (обфускация/обход не применяются).
+- **Очистка:** временные `rs-hello-check` и `rs-edge-backup` удалены из Cloudflare (`wrangler delete --force`), `%TEMP%\rs-backup-handoff.json` удалён, `%APPDATA%\RoadShield\profile.dpapi` и `worker/wrangler.toml` не изменялись.
+- **Грабли:** `wrangler deploy --no-bundle` с `main` внутри `$env:TEMP` подхватывает соседние файлы из `$env:TEMP` как дополнительные модули — для изолированных тестов всегда создавать пустой подкаталог.
+- **Рабочие варианты в v1.2.8:** WARP+AmneziaWG (в сетях с UDP 2408) и импорт собственных узлов (`vless://` Reality, `hysteria2://`, `trojan://`, `ss://`, `wireguard://`/AWG) на вкладке «Серверы» (Android + Desktop); для обновлений APK — GitHub Releases или отдельный «чистый» Worker только под `/updates/` (без VLESS-кода).
