@@ -41,5 +41,7 @@ hs_err_pid*.log
 *.p12
 *.pfx
 *.dpapi
+*.rshield
+*.rshield.part
 release-keystore.dpapi.json
 load-release-keystore.ps1
