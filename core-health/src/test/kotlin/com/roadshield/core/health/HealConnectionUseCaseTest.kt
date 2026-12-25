@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class HealConnectionUseCaseTest {
     private class FakeHealer(
@@ -28,10 +29,10 @@ class HealConnectionUseCaseTest {
         healthyCount: Int,
         calls: MutableList<String>,
     ): ServiceHealthChecker {
-        var index = 0
+        val index = AtomicInteger(0)
         return ServiceHealthChecker { url, _, _ ->
-            calls += url
-            val code = if (index++ < healthyCount) 200 else 403
+            synchronized(calls) { calls += url }
+            val code = if (index.getAndIncrement() < healthyCount) 200 else 403
             ProbeResult.Response(code, 100)
         }
     }
