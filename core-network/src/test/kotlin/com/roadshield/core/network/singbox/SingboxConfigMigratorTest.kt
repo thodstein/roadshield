@@ -149,24 +149,26 @@ class SingboxConfigMigratorTest {
         assertEquals("primary-auto-out", dnsProxy.str("detour"))
         assertFalse(dnsProxy.containsKey("server_port"))
 
+        assertTrue(dnsServers.none { it.str("detour") == "direct-out" })
+
         val dnsDirect = serversByTag.getValue("dns-direct")
         assertEquals("https", dnsDirect.str("type"))
         assertEquals("77.88.8.8", dnsDirect.str("server"))
         assertEquals("/dns-query", dnsDirect.str("path"))
         assertEquals("dns-bootstrap", dnsDirect.str("domain_resolver"))
-        assertEquals("direct-out", dnsDirect.str("detour"))
+        assertFalse(dnsDirect.containsKey("detour"))
 
         val smartAi = serversByTag.getValue("dns-smart-ai")
         assertEquals("https", smartAi.str("type"))
         assertEquals(profile.smartDns.dohHost, smartAi.str("server"))
         assertEquals("/dns-query", smartAi.str("path"))
         assertEquals("dns-bootstrap", smartAi.str("domain_resolver"))
-        assertEquals("direct-out", smartAi.str("detour"))
+        assertFalse(smartAi.containsKey("detour"))
 
         val bootstrap = serversByTag.getValue("dns-bootstrap")
         assertEquals("udp", bootstrap.str("type"))
         assertEquals("77.88.8.8", bootstrap.str("server"))
-        assertEquals("direct-out", bootstrap.str("detour"))
+        assertFalse(bootstrap.containsKey("detour"))
 
         // Legacy outbound:any rule is replaced by route.default_domain_resolver.
         val dnsRules = dns.arr("rules").map { it.jsonObject }
@@ -346,7 +348,7 @@ class SingboxConfigMigratorTest {
                           {"tag":"udp","address":"udp://8.8.8.8"},
                           {"tag":"h3","address":"h3://dns.google/dns-query"},
                           {"tag":"block","address":"rcode://success"},
-                          {"type":"https","tag":"new-format","server":"1.1.1.1","path":"/dns-query","domain_resolver":"boot"}
+                          {"type":"https","tag":"new-format","server":"1.1.1.1","path":"/dns-query","domain_resolver":"boot","detour":"direct-out"}
                         ],
                         "rules": [
                           {"outbound":"any","server":"boot"},
@@ -385,7 +387,7 @@ class SingboxConfigMigratorTest {
         assertEquals("/custom-dns", httpsPort.str("path"))
         assertEquals("boot", httpsPort.str("domain_resolver"))
         assertEquals("prefer_ipv6", httpsPort.str("domain_strategy"))
-        assertEquals("direct-out", httpsPort.str("detour"))
+        assertFalse(httpsPort.containsKey("detour"))
         assertFalse(httpsPort.containsKey("address_resolver"))
         assertFalse(httpsPort.containsKey("address_strategy"))
         assertFalse(httpsPort.containsKey("strategy"))
@@ -419,7 +421,7 @@ class SingboxConfigMigratorTest {
         val plain = byTag.getValue("plain")
         assertEquals("udp", plain.str("type"))
         assertEquals("77.88.8.8", plain.str("server"))
-        assertEquals("direct-out", plain.str("detour"))
+        assertFalse(plain.containsKey("detour"))
 
         val h3 = byTag.getValue("h3")
         assertEquals("h3", h3.str("type"))

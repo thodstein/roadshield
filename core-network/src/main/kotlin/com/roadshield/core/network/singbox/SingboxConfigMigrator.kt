@@ -35,6 +35,8 @@ object SingboxConfigMigrator {
             "peers",
         )
 
+    private const val DIRECT_OUTBOUND_TAG = "direct-out"
+
     private val defaultAllowedIps =
         JsonArray(
             listOf(
@@ -174,8 +176,12 @@ object SingboxConfigMigrator {
                 val converted = ArrayList<JsonElement>(servers.size)
                 for (element in servers) {
                     val server = element as? JsonObject
-                    if (server == null || server.containsKey("type")) {
+                    if (server == null) {
                         converted += element
+                        continue
+                    }
+                    if (server.containsKey("type")) {
+                        converted += stripDirectDetour(server)
                         continue
                     }
                     val address =
@@ -272,6 +278,14 @@ object SingboxConfigMigrator {
                         result["domain_resolver"] = value
                     }
                 }
+                "detour" -> {
+                    val detour = (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    // sing-box 1.15 rejects detour to an empty direct outbound ("direct-out is empty");
+                    // omitting detour keeps the default direct behavior. See stripDirectDetour.
+                    if (detour != DIRECT_OUTBOUND_TAG && value !is JsonNull) {
+                        result["detour"] = value
+                    }
+                }
                 "domain_strategy" -> {
                     if (!result.containsKey("domain_strategy") && value !is JsonNull) {
                         result["domain_strategy"] = value
@@ -281,6 +295,12 @@ object SingboxConfigMigrator {
             }
         }
         return JsonObject(result)
+    }
+
+    private fun stripDirectDetour(server: JsonObject): JsonObject {
+        val detour = (server["detour"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (detour != DIRECT_OUTBOUND_TAG) return server
+        return JsonObject(server.filterKeys { it != "detour" })
     }
 
     private fun ensureRouteAction(rule: JsonObject): JsonObject {

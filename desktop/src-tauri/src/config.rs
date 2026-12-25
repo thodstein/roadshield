@@ -443,12 +443,24 @@ fn parse_https_dns_address(
     Ok((host.to_string(), port, path.to_string()))
 }
 
+fn strip_direct_dns_detour(server_value: Value) -> Value {
+    let Some(object) = server_value.as_object() else {
+        return server_value;
+    };
+    if object.get("detour").and_then(Value::as_str) != Some("direct-out") {
+        return server_value;
+    }
+    let mut stripped = object.clone();
+    stripped.remove("detour");
+    Value::Object(stripped)
+}
+
 fn migrate_dns_server(
     server_value: Value,
     removed_servers: &mut std::collections::HashMap<String, String>,
 ) -> Result<Option<Value>, String> {
     if server_value.get("type").and_then(Value::as_str).is_some() {
-        return Ok(Some(server_value));
+        return Ok(Some(strip_direct_dns_detour(server_value)));
     }
     let server = server_value
         .as_object()
@@ -474,7 +486,7 @@ fn migrate_dns_server(
     let detour = server
         .get("detour")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty() && *value != "direct-out");
     let mut migrated = Map::new();
     if let Some(rest) = address.strip_prefix("https://") {
         let (host, port, path) = parse_https_dns_address(rest, address)?;
@@ -941,6 +953,7 @@ mod tests {
         assert!(servers.iter().all(|s| s.get("address_resolver").is_none()));
         assert!(servers.iter().all(|s| s.get("strategy").is_none()));
         assert!(servers.iter().all(|s| s["tag"] != "dns-block"));
+        assert!(servers.iter().all(|s| s.get("detour").and_then(Value::as_str) != Some("direct-out")));
         let proxy = server("dns-proxy");
         assert_eq!(proxy["type"], "https");
         assert_eq!(proxy["server"], "1.1.1.1");
@@ -955,7 +968,7 @@ mod tests {
         let bootstrap = server("dns-bootstrap");
         assert_eq!(bootstrap["type"], "udp");
         assert_eq!(bootstrap["server"], "77.88.8.8");
-        assert_eq!(bootstrap["detour"], "direct-out");
+        assert!(bootstrap.get("detour").is_none());
 
         assert!(cfg["dns"].get("independent_cache").is_none());
         assert_eq!(cfg["dns"]["final"], "dns-direct");
@@ -1046,7 +1059,7 @@ mod tests {
         assert_eq!(custom["server_port"], 8443);
         assert_eq!(custom["path"], "/custom-doh");
         assert_eq!(custom["domain_resolver"], "dns-bootstrap");
-        assert_eq!(custom["detour"], "direct-out");
+        assert!(custom.get("detour").is_none());
         assert!(!servers.iter().any(|s| s["tag"] == "dns-blocked"));
 
         let rules = migrated["dns"]["rules"].as_array().expect("rules");

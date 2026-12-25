@@ -837,6 +837,19 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                             ));
                         }
                     }
+                    if let Some(detour) = server.get("detour") {
+                        let detour = detour
+                            .as_str()
+                            .ok_or("dns.server.detour must be a string")?;
+                        if detour.is_empty()
+                            || detour == "direct-out"
+                            || !detour
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                        {
+                            return Err("dns.server.detour is not allowed".into());
+                        }
+                    }
                 } else {
                     for key in server.keys() {
                         if !matches!(
@@ -1329,7 +1342,7 @@ mod tests {
                         "domain_resolver": "dns-bootstrap",
                         "detour": "primary-auto-out"
                     },
-                    { "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8", "detour": "direct-out" }
+                    { "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8" }
                 ],
                 "rules": [
                     { "rule_set": ["rs-ads-block"], "action": "predefined", "rcode": "NOERROR" },
@@ -1502,6 +1515,10 @@ mod tests {
         let mut duplicate_tag = sample_runtime_config();
         duplicate_tag["dns"]["servers"][0]["tag"] = serde_json::json!("dns-bootstrap");
         assert!(validate_config_text(&duplicate_tag.to_string()).is_err());
+
+        let mut direct_detour = sample_runtime_config();
+        direct_detour["dns"]["servers"][1]["detour"] = serde_json::json!("direct-out");
+        assert!(validate_config_text(&direct_detour.to_string()).is_err());
     }
 
     #[tokio::test]
