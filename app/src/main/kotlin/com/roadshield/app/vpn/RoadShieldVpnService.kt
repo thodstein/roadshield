@@ -91,6 +91,9 @@ class RoadShieldVpnService :
     @Volatile
     private var excludedPackages: List<String> = emptyList()
 
+    @Volatile
+    private var lastConfigJson: String? = null
+
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
@@ -111,15 +114,16 @@ class RoadShieldVpnService :
 
     private fun handleConnect(intent: Intent) {
         startForegroundCompat(buildNotification("Подключение…", "Поиск маршрута"))
-        VpnRuntime.setState(ConnectionState.CONNECTING)
         val configPath = intent.getStringExtra(EXTRA_CONFIG_PATH)
         val profileJson = intent.getStringExtra(EXTRA_PROFILE_JSON)
         if (configPath == null || profileJson == null) {
+            VpnRuntime.setState(ConnectionState.CONNECTING)
             failAndStop("Не передана конфигурация sing-box")
             return
         }
         val profile = runCatching { json.decodeFromString(RoadShieldProfile.serializer(), profileJson) }.getOrNull()
         if (profile == null) {
+            VpnRuntime.setState(ConnectionState.CONNECTING)
             failAndStop("Некорректный профиль RoadShield")
             return
         }
@@ -129,8 +133,31 @@ class RoadShieldVpnService :
         // The generated config contains runtime secrets; keep it in memory only, never on disk.
         runCatching { configFile.delete() }
         if (configJson == null) {
+            if (commandServer != null) {
+                // A duplicate start intent can arrive after the first one consumed its config file.
+                VpnRuntime.appendLog("vpn: duplicate connect ignored (config already consumed)")
+                if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                    updateNotification("Подключено", "Активный канал: WARP + AmneziaWG")
+                }
+                return
+            }
+            VpnRuntime.setState(ConnectionState.CONNECTING)
             failAndStop("Файл конфигурации sing-box не найден")
             return
+        }
+        if (commandServer != null && configJson == lastConfigJson) {
+            VpnRuntime.appendLog("vpn: duplicate connect ignored (same config)")
+            if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                updateNotification("Подключено", "Активный канал: WARP + AmneziaWG")
+            }
+            return
+        }
+        VpnRuntime.setState(ConnectionState.CONNECTING)
+        val previousServer = commandServer
+        if (previousServer != null) {
+            commandServer = null
+            runCatching { previousServer.closeService() }
+            runCatching { previousServer.close() }
         }
         try {
             startLibbox(configJson)
@@ -139,6 +166,7 @@ class RoadShieldVpnService :
             failAndStop("Ошибка запуска sing-box: ${err.message ?: err.javaClass.simpleName}")
             return
         }
+        lastConfigJson = configJson
         VpnRuntime.setActiveChannel("WARP + AmneziaWG → Cloudflare Worker")
         VpnRuntime.setState(ConnectionState.CONNECTED)
         VpnRuntime.appendLog("vpn: libbox started")
@@ -235,6 +263,7 @@ class RoadShieldVpnService :
     private fun handleDisconnect() {
         statsJob?.cancel()
         statsJob = null
+        lastConfigJson = null
         val server = commandServer
         commandServer = null
         if (server != null) {
@@ -253,6 +282,7 @@ class RoadShieldVpnService :
     }
 
     private fun failAndStop(message: String) {
+        lastConfigJson = null
         VpnRuntime.appendLog("vpn: $message")
         VpnRuntime.setError(message)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -266,6 +296,7 @@ class RoadShieldVpnService :
 
     override fun onDestroy() {
         statsJob?.cancel()
+        lastConfigJson = null
         val server = commandServer
         commandServer = null
         if (server != null) {
@@ -558,7 +589,7 @@ class RoadShieldVpnService :
     }
 
     private fun resolveDefaultNetwork(cm: ConnectivityManager): Network? {
-        val active = cm.activeNetwork
+        val active = runCatching { cm.activeNetwork }.getOrNull()
         val activeCaps = active?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
         if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
             return active
@@ -580,31 +611,35 @@ class RoadShieldVpnService :
     }
 
     private fun publishDefaultInterface(cm: ConnectivityManager) {
-        val listener = interfaceListener ?: return
-        val network = resolveDefaultNetwork(cm)
-        if (network == null) {
-            runCatching { listener.updateDefaultInterface("", -1, false, false) }
-            return
+        try {
+            val listener = interfaceListener ?: return
+            val network = resolveDefaultNetwork(cm)
+            if (network == null) {
+                runCatching { listener.updateDefaultInterface("", -1, false, false) }
+                return
+            }
+            val properties = runCatching { cm.getLinkProperties(network) }.getOrNull()
+            val name = properties?.interfaceName.orEmpty()
+            val index =
+                if (name.isBlank()) {
+                    -1
+                } else {
+                    runCatching { JavaNetworkInterface.getByName(name)?.index }.getOrNull() ?: -1
+                }
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
+            val path =
+                when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
+                    else -> "other"
+                }
+            runCatching { listener.updateDefaultInterface(name, index, metered, false) }
+            runCatching { listener.updateNetworkPath(path) }
+        } catch (_: Throwable) {
+            // ConnectivityManager callbacks must never crash the VPN service on OEM quirks.
         }
-        val properties = runCatching { cm.getLinkProperties(network) }.getOrNull()
-        val name = properties?.interfaceName.orEmpty()
-        val index =
-            if (name.isBlank()) {
-                -1
-            } else {
-                runCatching { JavaNetworkInterface.getByName(name)?.index }.getOrNull() ?: -1
-            }
-        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-        val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
-        val path =
-            when {
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
-                else -> "other"
-            }
-        runCatching { listener.updateDefaultInterface(name, index, metered, false) }
-        runCatching { listener.updateNetworkPath(path) }
     }
 
     private fun classifyInterfaceType(name: String): Int {

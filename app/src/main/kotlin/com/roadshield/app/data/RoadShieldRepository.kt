@@ -409,9 +409,24 @@ class RoadShieldRepository(
             log("rules: bundled .srs rule sets are missing")
         }
         val configDir = File(context.filesDir, "singbox").apply { mkdirs() }
-        val configFile = File(configDir, "config.json")
-        // Persisted only for the immediate hand-off to VpnService, which deletes it right after reading.
-        configFile.writeText(configJson)
+        val staleCutoff = System.currentTimeMillis() - 60_000L
+        runCatching {
+            configDir
+                .listFiles()
+                ?.filter {
+                    it.name.startsWith("config") &&
+                        it.name.endsWith(".json") &&
+                        it.lastModified() < staleCutoff
+                }?.forEach { it.delete() }
+        }
+        // Unique file per connect: duplicate start intents consume their own copy and never race.
+        val configFile = File(configDir, "config-${System.currentTimeMillis()}-${System.nanoTime()}.json")
+        val written = runCatching { configFile.writeText(configJson) }.isSuccess
+        if (!written) {
+            log("sing-box config write failed")
+            _message.value = "Не удалось подготовить конфигурацию"
+            return
+        }
         runCatching {
             configFile.setReadable(false, false)
             configFile.setReadable(true, true)
