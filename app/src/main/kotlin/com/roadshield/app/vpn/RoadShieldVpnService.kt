@@ -47,6 +47,7 @@ import libbox.Libbox
 import libbox.LocalDNSTransport
 import libbox.NeighborUpdateListener
 import libbox.NetworkInterfaceIterator
+import libbox.OverrideOptions
 import libbox.PlatformInterface
 import libbox.PlatformUser
 import libbox.RoutePrefixIterator
