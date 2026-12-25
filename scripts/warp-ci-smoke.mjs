@@ -209,34 +209,39 @@ async function main() {
   console.log(
     `[warp-smoke] registration OK (reserved=${registration.reserved.length} bytes, peer key accepted)`,
   );
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "roadshield-warp-smoke-"));
-  const configPath = path.join(tempDir, "config.json");
-  const config = buildSingBoxConfig(registration);
-  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   const secretsToRedact = [
     registration.privateKeyBase64,
     registration.publicKeyBase64,
     registration.peerPublicKeyBase64,
     registration.clientId,
   ];
-  let logs = "";
-  const child = spawn(singBoxPath, ["run", "-c", configPath], {
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const appendLog = (chunk) => {
-    logs = (logs + chunk.toString("utf8")).slice(-20000);
-  };
-  child.stdout.on("data", appendLog);
-  child.stderr.on("data", appendLog);
-  let exitCode = null;
-  child.on("exit", (code) => {
-    exitCode = code;
-  });
-  let success = false;
+  let tempDir = null;
+  let child = null;
   try {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "roadshield-warp-smoke-"));
+    const configPath = path.join(tempDir, "config.json");
+    const config = buildSingBoxConfig(registration);
+    fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    let logs = "";
+    child = spawn(singBoxPath, ["run", "-c", configPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const appendLog = (chunk) => {
+      logs = (logs + chunk.toString("utf8")).slice(-20000);
+    };
+    child.stdout.on("data", appendLog);
+    child.stderr.on("data", appendLog);
+    let childExit = null;
+    child.once("exit", (code, signal) => {
+      childExit = code !== null ? `code ${code}` : `signal ${signal}`;
+    });
+    child.once("error", (error) => {
+      childExit = `spawn error: ${error.message}`;
+    });
+    let success = false;
     for (let attempt = 0; attempt < 20; attempt += 1) {
-      if (exitCode !== null) break;
+      if (childExit !== null) break;
       const probe = probeTrace();
       if (probe.ok) {
         console.log(`[warp-smoke] cloudflare trace warp=on via AmneziaWG (colo=${probe.colo || "unknown"})`);
@@ -248,7 +253,7 @@ async function main() {
     if (!success) {
       const lastProbe = probeTrace();
       console.error(
-        `[warp-smoke] FAILED: trace warp did not become on (last status=${lastProbe.warp || "n/a"}, error=${lastProbe.error || "n/a"}, sing-box exit=${exitCode ?? "running"})`,
+        `[warp-smoke] FAILED: trace warp did not become on (last status=${lastProbe.warp || "n/a"}, error=${lastProbe.error || "n/a"}, sing-box exit=${childExit ?? "running"})`,
       );
       if (logs.trim()) {
         console.error(redact(logs.trim().slice(-4000), secretsToRedact));
@@ -256,12 +261,16 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
-    if (exitCode === null) {
+    if (child && child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");
       await sleep(1500);
-      if (exitCode === null) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
     }
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   }
 }
 

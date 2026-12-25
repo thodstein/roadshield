@@ -88,7 +88,7 @@ jobs:
           ROADSHIELD_KEYSTORE_PASSWORD: ${{ secrets.ROADSHIELD_KEYSTORE_PASSWORD }}
           ROADSHIELD_KEY_ALIAS: ${{ secrets.ROADSHIELD_KEY_ALIAS }}
           ROADSHIELD_KEY_PASSWORD: ${{ secrets.ROADSHIELD_KEY_PASSWORD }}
-        run: ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --console=plain
+        run: ./gradlew testDebugUnitTest :core-network:test assembleDebug assembleRelease --no-daemon --console=plain
       - name: Upload debug APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

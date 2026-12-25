@@ -187,10 +187,13 @@ jobs:
     needs: [mirror]
     if: needs.mirror.outputs.published == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Download manifest and full APK from the public mirror
         env:
           MIRROR: https://roadshield-relay.roadshield-a14334134.workers.dev/updates
@@ -200,12 +203,18 @@ jobs:
           cd mirror-verify
           curl -fsSL --retry 10 --retry-all-errors --retry-delay 3 --max-time 120 \
             "$MIRROR/latest.json" -o latest.json
-          EXPECTED_SIZE=$(jq -r .sizeBytes latest.json)
+          EXPECTED_SIZE=$(jq -er '.sizeBytes | numbers' latest.json)
+          if [[ ! "$EXPECTED_SIZE" =~ ^[0-9]+$ ]] || [ "$EXPECTED_SIZE" -lt 1 ] || [ "$EXPECTED_SIZE" -gt 157286400 ]; then
+            echo "Invalid mirror sizeBytes: ${EXPECTED_SIZE}" >&2
+            exit 1
+          fi
           for attempt in $(seq 1 12); do
             if [ -f roadshield.apk ] && [ "$(stat -c%s roadshield.apk)" = "$EXPECTED_SIZE" ]; then
               break
             fi
-            curl -fsSL --max-time 900 -C - "$MIRROR/roadshield.apk" -o roadshield.apk || true
+            CURL_STATUS=0
+            curl -fsSL --max-time 300 -C - "$MIRROR/roadshield.apk" -o roadshield.apk || CURL_STATUS=$?
+            echo "Mirror download attempt ${attempt}: curl exit ${CURL_STATUS}, bytes $(stat -c%s roadshield.apk 2>/dev/null || echo 0)"
             sleep 5
           done
           test -f roadshield.apk
