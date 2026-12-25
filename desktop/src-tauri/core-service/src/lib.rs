@@ -3,6 +3,7 @@
 //! through `request_blocking`. Tunnel configs are validated and copied into a protected
 //! directory before `sing-box.exe` is started as LocalSystem.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -588,6 +589,77 @@ fn prepare_protected_dir(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all: {e}"))
 }
 
+/// Accepts an IPv4/IPv6 address with an optional CIDR prefix (`/0..=32` for IPv4,
+/// `/0..=128` for IPv6). IPv4-mapped IPv6 literals parse as `IpAddr::V6`.
+fn is_valid_ip_or_cidr(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 {
+        return false;
+    }
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
+    };
+    let parsed = match address.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => return false,
+    };
+    match prefix {
+        None => true,
+        Some(prefix) => {
+            if prefix.is_empty() || prefix.len() > 3 || !prefix.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            let Ok(prefix) = prefix.parse::<u32>() else {
+                return false;
+            };
+            match parsed {
+                std::net::IpAddr::V4(_) => prefix <= 32,
+                std::net::IpAddr::V6(_) => prefix <= 128,
+            }
+        }
+    }
+}
+
+/// WARP/WireGuard keys are 32-byte X25519 keys in standard base64 with `=` padding:
+/// exactly 44 ASCII characters, first 43 in `[A-Za-z0-9+/]`, last one `=`.
+/// Unpadded 43-character keys are rejected because WARP base64 is always padded.
+fn is_valid_wireguard_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 44
+        && bytes[43] == b'='
+        && bytes[..43]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+/// DNS server/host value: valid IPv4/IPv6 or a hostname in `[A-Za-z0-9.-]`, 1..=253 chars.
+fn is_valid_dns_host(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+}
+
+/// WireGuard peer endpoint: valid IP or hostname over `[A-Za-z0-9.:-]`, 1..=253 chars,
+/// no whitespace/control characters or `/`.
+fn is_valid_peer_host(value: &str) -> bool {
+    if value.is_empty() || value.len() > 253 {
+        return false;
+    }
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-'))
+}
+
 /// Validates a generated RoadShield sing-box config before it is handed to sing-box.exe
 /// running as LocalSystem. Only the documented RoadShield schema is accepted; file-writing
 /// features (`log.output`, arbitrary cache path, external web UI, non-local rule sets) are
@@ -672,6 +744,7 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
             }
         }
     }
+    let mut dns_tags: BTreeSet<String> = BTreeSet::new();
     if let Some(dns) = obj.get("dns") {
         let dns = dns.as_object().ok_or("dns must be an object")?;
         for key in dns.keys() {
@@ -686,6 +759,15 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
             let servers = servers.as_array().ok_or("dns.servers must be an array")?;
             if servers.is_empty() || servers.len() > 16 {
                 return Err("dns.servers count invalid".into());
+            }
+            for server in servers {
+                let server = server.as_object().ok_or("dns server must be an object")?;
+                if let Some(tag) = server.get("tag") {
+                    let tag = tag.as_str().ok_or("dns.server.tag must be a string")?;
+                    if !tag.is_empty() && !dns_tags.insert(tag.to_string()) {
+                        return Err(format!("duplicate dns.server.tag: {tag}"));
+                    }
+                }
             }
             for server in servers {
                 let server = server.as_object().ok_or("dns server must be an object")?;
@@ -705,19 +787,20 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                         }
                     }
                     let tag = server.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-                    if tag.is_empty() {
-                        return Err("dns.server.tag is required".into());
+                    if tag.is_empty()
+                        || tag.len() > 64
+                        || !tag
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    {
+                        return Err("dns.server.tag is invalid".into());
                     }
                     let kind = server.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     if !matches!(kind, "https" | "udp") {
                         return Err("dns.server.type is not allowed".into());
                     }
                     let host = server.get("server").and_then(|v| v.as_str()).unwrap_or("");
-                    if host.is_empty()
-                        || host
-                            .chars()
-                            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
-                    {
+                    if !is_valid_dns_host(host) {
                         return Err("dns.server.server is not allowed".into());
                     }
                     if let Some(port) = server.get("server_port") {
@@ -730,7 +813,14 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                     }
                     if let Some(path) = server.get("path") {
                         let path = path.as_str().ok_or("dns.server.path must be a string")?;
-                        if !path.starts_with('/') || path.contains('\n') || path.contains('\r') {
+                        if path.len() > 256
+                            || !path.starts_with('/')
+                            || path.contains("..")
+                            || !path.chars().all(|c| {
+                                c.is_ascii_alphanumeric()
+                                    || matches!(c, '.' | '_' | '~' | '%' | '/' | '-')
+                            })
+                        {
                             return Err("dns.server.path is not allowed".into());
                         }
                     }
@@ -740,6 +830,11 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                             .ok_or("dns.server.domain_resolver must be a string")?;
                         if resolver.is_empty() {
                             return Err("dns.server.domain_resolver is empty".into());
+                        }
+                        if !dns_tags.contains(resolver) {
+                            return Err(format!(
+                                "dns.server.domain_resolver references unknown tag: {resolver}"
+                            ));
                         }
                     }
                 } else {
@@ -906,9 +1001,11 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                 .ok_or("endpoint.address must be an array")?;
             if address.is_empty()
                 || address.len() > 8
-                || !address.iter().all(|v| v.as_str().is_some())
+                || !address
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(is_valid_ip_or_cidr))
             {
-                return Err("endpoint.address is invalid".into());
+                return Err("endpoint.address must contain valid IP/CIDR entries".into());
             }
             let private_key = endpoint
                 .get("private_key")
@@ -916,6 +1013,12 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                 .unwrap_or("");
             if private_key.is_empty() {
                 return Err("endpoint.private_key is required".into());
+            }
+            if !is_valid_wireguard_key(private_key) {
+                return Err(
+                    "endpoint.private_key must be a 44-character '='-padded base64 key (32 bytes); unpadded keys are rejected"
+                        .into(),
+                );
             }
             let peers = endpoint
                 .get("peers")
@@ -938,6 +1041,9 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                 if peer_address.is_empty() {
                     return Err("endpoint peer.address is required".into());
                 }
+                if !is_valid_peer_host(peer_address) {
+                    return Err("endpoint peer.address is invalid".into());
+                }
                 let port = peer
                     .get("port")
                     .and_then(|v| v.as_u64())
@@ -952,11 +1058,22 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                 if public_key.is_empty() {
                     return Err("endpoint peer.public_key is required".into());
                 }
+                if !is_valid_wireguard_key(public_key) {
+                    return Err(
+                        "endpoint peer.public_key must be a 44-character '='-padded base64 key (32 bytes); unpadded keys are rejected"
+                            .into(),
+                    );
+                }
                 if let Some(allowed_ips) = peer.get("allowed_ips") {
                     let allowed_ips = allowed_ips
                         .as_array()
                         .ok_or("endpoint peer.allowed_ips must be an array")?;
-                    if allowed_ips.is_empty() || !allowed_ips.iter().all(|v| v.as_str().is_some()) {
+                    if allowed_ips.is_empty()
+                        || allowed_ips.len() > 8
+                        || !allowed_ips
+                            .iter()
+                            .all(|v| v.as_str().is_some_and(is_valid_ip_or_cidr))
+                    {
                         return Err("endpoint peer.allowed_ips is invalid".into());
                     }
                 }
@@ -993,6 +1110,11 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
             .ok_or("route.default_domain_resolver must be a string")?;
         if resolver.is_empty() {
             return Err("route.default_domain_resolver is empty".into());
+        }
+        if !dns_tags.contains(resolver) {
+            return Err(format!(
+                "route.default_domain_resolver references unknown tag: {resolver}"
+            ));
         }
     }
     if let Some(rule_sets) = route.get("rule_set") {
@@ -1230,12 +1352,12 @@ mod tests {
                     "tag": "warp-amnezia-out",
                     "mtu": 1280,
                     "address": ["172.16.0.2/32", "2606:4700:110:8a36:df92:102a:9602:fa18/128"],
-                    "private_key": "test-private-key",
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                     "peers": [
                         {
                             "address": "162.159.192.1",
                             "port": 2408,
-                            "public_key": "test-peer-public-key",
+                            "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
                             "allowed_ips": ["0.0.0.0/0", "::/0"],
                             "reserved": [0, 0, 0]
                         }
@@ -1283,6 +1405,103 @@ mod tests {
         let mut bad_peer = sample_runtime_config();
         bad_peer["endpoints"][0]["peers"][0]["port"] = serde_json::json!(70000);
         assert!(validate_config_text(&bad_peer.to_string()).is_err());
+    }
+
+    #[test]
+    fn config_validator_rejects_invalid_dns_and_endpoint_values() {
+        let mut short_private_key = sample_runtime_config();
+        short_private_key["endpoints"][0]["private_key"] = serde_json::json!("test-private-key");
+        assert!(validate_config_text(&short_private_key.to_string()).is_err());
+
+        let mut unpadded_private_key = sample_runtime_config();
+        unpadded_private_key["endpoints"][0]["private_key"] =
+            serde_json::json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert!(validate_config_text(&unpadded_private_key.to_string()).is_err());
+
+        let mut bad_private_key_chars = sample_runtime_config();
+        bad_private_key_chars["endpoints"][0]["private_key"] =
+            serde_json::json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!=");
+        assert!(validate_config_text(&bad_private_key_chars.to_string()).is_err());
+
+        let mut short_public_key = sample_runtime_config();
+        short_public_key["endpoints"][0]["peers"][0]["public_key"] =
+            serde_json::json!("test-peer-public-key");
+        assert!(validate_config_text(&short_public_key.to_string()).is_err());
+
+        let mut bad_endpoint_address = sample_runtime_config();
+        bad_endpoint_address["endpoints"][0]["address"] = serde_json::json!(["evil"]);
+        assert!(validate_config_text(&bad_endpoint_address.to_string()).is_err());
+
+        let mut bad_v4_prefix = sample_runtime_config();
+        bad_v4_prefix["endpoints"][0]["address"] = serde_json::json!(["172.16.0.2/33"]);
+        assert!(validate_config_text(&bad_v4_prefix.to_string()).is_err());
+
+        let mut bad_v6_prefix = sample_runtime_config();
+        bad_v6_prefix["endpoints"][0]["address"] =
+            serde_json::json!(["2606:4700:110:8a36:df92:102a:9602:fa18/129"]);
+        assert!(validate_config_text(&bad_v6_prefix.to_string()).is_err());
+
+        let mut mapped_address = sample_runtime_config();
+        mapped_address["endpoints"][0]["address"] = serde_json::json!(["::ffff:172.16.0.2/128"]);
+        validate_config_text(&mapped_address.to_string()).expect("IPv4-mapped IPv6 CIDR");
+
+        let mut bad_allowed_ips = sample_runtime_config();
+        bad_allowed_ips["endpoints"][0]["peers"][0]["allowed_ips"] =
+            serde_json::json!(["0.0.0.0/0", "not-a-cidr"]);
+        assert!(validate_config_text(&bad_allowed_ips.to_string()).is_err());
+
+        let mut too_many_allowed_ips = sample_runtime_config();
+        too_many_allowed_ips["endpoints"][0]["peers"][0]["allowed_ips"] = serde_json::json!([
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.0/8",
+            "10.0.0.0/8",
+            "10.0.0.0/8",
+            "10.0.0.0/8",
+            "10.0.0.0/8",
+            "10.0.0.0/8",
+            "10.0.0.0/8"
+        ]);
+        assert!(validate_config_text(&too_many_allowed_ips.to_string()).is_err());
+
+        let mut bad_peer_address = sample_runtime_config();
+        bad_peer_address["endpoints"][0]["peers"][0]["address"] =
+            serde_json::json!("162.159.192.1 /evil");
+        assert!(validate_config_text(&bad_peer_address.to_string()).is_err());
+
+        let mut unknown_domain_resolver = sample_runtime_config();
+        unknown_domain_resolver["dns"]["servers"][0]["domain_resolver"] =
+            serde_json::json!("missing-dns");
+        assert!(validate_config_text(&unknown_domain_resolver.to_string()).is_err());
+
+        let mut unknown_default_resolver = sample_runtime_config();
+        unknown_default_resolver["route"]["default_domain_resolver"] =
+            serde_json::json!("missing-dns");
+        assert!(validate_config_text(&unknown_default_resolver.to_string()).is_err());
+
+        let mut traversal_path = sample_runtime_config();
+        traversal_path["dns"]["servers"][0]["path"] = serde_json::json!("/dns-query/../evil");
+        assert!(validate_config_text(&traversal_path.to_string()).is_err());
+
+        let mut space_path = sample_runtime_config();
+        space_path["dns"]["servers"][0]["path"] = serde_json::json!("/dns query");
+        assert!(validate_config_text(&space_path.to_string()).is_err());
+
+        let mut space_host = sample_runtime_config();
+        space_host["dns"]["servers"][0]["server"] = serde_json::json!("1.1.1.1 evil");
+        assert!(validate_config_text(&space_host.to_string()).is_err());
+
+        let mut slash_host = sample_runtime_config();
+        slash_host["dns"]["servers"][0]["server"] = serde_json::json!("1.1.1.1/evil");
+        assert!(validate_config_text(&slash_host.to_string()).is_err());
+
+        let mut bad_dns_tag = sample_runtime_config();
+        bad_dns_tag["dns"]["servers"][0]["tag"] = serde_json::json!("dns proxy!");
+        assert!(validate_config_text(&bad_dns_tag.to_string()).is_err());
+
+        let mut duplicate_tag = sample_runtime_config();
+        duplicate_tag["dns"]["servers"][0]["tag"] = serde_json::json!("dns-bootstrap");
+        assert!(validate_config_text(&duplicate_tag.to_string()).is_err());
     }
 
     #[tokio::test]
@@ -1345,7 +1564,7 @@ mod tests {
     #[test]
     fn parse_allowed_sid_accepts_split_combined_and_equals_forms() {
         use std::ffi::OsString;
-        let sid = "S-1-5-21-2575710071-3602302356-3770982080-1001";
+        let sid = "S-1-5-21-1-2-3-1001";
         assert_eq!(
             parse_allowed_sid(&[
                 OsString::from("RoadShieldCoreService"),

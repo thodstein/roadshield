@@ -1,0 +1,41 @@
+name: WARP Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warp-smoke
+  cancel-in-progress: false
+
+jobs:
+  warp-smoke:
+    name: Throwaway WARP registration + AmneziaWG tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      SING_BOX_LINUX_SHA256: 077833bdfcdfa90be8c7b0e34c07b42bb953939f62b0112184c8e3f79147dd5e
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Download sing-box ext-build for Linux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p warp-smoke-bin
+          gh release download latest --repo sing-box-ext-build/sing-box-ext-build \
+            --pattern sing-box-linux-amd64 --pattern SHA256SUMS --dir warp-smoke-bin --clobber
+          cd warp-smoke-bin
+          ACTUAL=$(sha256sum sing-box-linux-amd64 | awk '{print $1}')
+          test "$ACTUAL" = "$SING_BOX_LINUX_SHA256"
+          cd ..
+          chmod +x warp-smoke-bin/sing-box-linux-amd64
+      - name: Register throwaway WARP and verify AmneziaWG tunnel
+        run: node scripts/warp-ci-smoke.mjs warp-smoke-bin/sing-box-linux-amd64

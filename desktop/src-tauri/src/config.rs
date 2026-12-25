@@ -696,10 +696,14 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    fn test_warp_private_key() -> String {
+        format!("{}=", "A".repeat(43))
+    }
+
     fn test_profile() -> ProfileInput {
         ProfileInput {
             clash_secret: "test-clash-secret".into(),
-            warp_private_key: "test-warp-private-key".into(),
+            warp_private_key: test_warp_private_key(),
             warp_ipv6: "2606:4700:110:8a36:df92:102a:9602:fa18".into(),
             warp_server: "162.159.192.1".into(),
             warp_port: 2408,
@@ -881,7 +885,7 @@ mod tests {
                 "2606:4700:110:8a36:df92:102a:9602:fa18/128"
             ])
         );
-        assert_eq!(warp["private_key"], "test-warp-private-key");
+        assert_eq!(warp["private_key"], test_warp_private_key());
         assert_eq!(warp["jc"], 4);
         assert_eq!(warp["jmin"], 40);
         assert_eq!(warp["jmax"], 80);

@@ -9,7 +9,7 @@
 ```powershell
 cd worker
 npm install
-npm test            # unit-тесты протокола (worker/test/vless.test.mjs)
+npm test            # unit-тесты протокола и зеркала (worker/test/vless.test.mjs, worker/test/mirror.test.mjs)
 npm run typecheck   # tsc --noEmit, 0 ошибок
 
 # Проверка сборки без публикации (выходной каталог вне репозитория)
@@ -61,8 +61,11 @@ npm run deploy
 
 Worker также отдаёт зеркало обновлений из KV namespace `RELEASES` (`binding = "RELEASES"` в `wrangler.toml`):
 
-- `GET /updates/latest.json` — манифест (`versionCode`, `versionName`, `apkUrl`, `sha256`, `sizeBytes`, `notes`, `publishedAt`);
-- `GET /updates/roadshield.apk` — APK (SHA-256 проверяется приложением перед установкой).
+- `GET/HEAD /updates/latest.json` — манифест (`versionCode`, `versionName`, `apkUrl`, `sha256`, `sizeBytes`, `notes`, `publishedAt`), без изменений (`200`, `cache-control: no-store`);
+- `GET/HEAD /updates/roadshield.apk` — APK (SHA-256 проверяется приложением перед установкой), поддержан HTTP Range:
+  - без `Range` — как раньше: `GET` `200` потоком из KV (`type: "stream"`), `HEAD` `200` без тела (APK целиком не читается), оба ответа с `Accept-Ranges: bytes`;
+  - `GET` с `Range: bytes=start-`, `bytes=start-end` (один диапазон, `0 <= start <= end`, `end` ограничивается `size-1`; также поддерживается suffix `bytes=-N` — последние `N` байт) — APK читается из KV как `arrayBuffer`, ответ `206 Partial Content` с `Content-Range: bytes start-end/size`, `Content-Length`, `Accept-Ranges: bytes`, `Content-Type: application/vnd.android.package-archive`, `Cache-Control: public, max-age=300`; тело — срез диапазона;
+  - некорректный, множественный, слишком длинный (`> 128` символов), неудовлетворимый `Range` (`start >= size`, `end < start`, `bytes=-0`) или `Range` при пустом (0 байт) APK — `416` с `Content-Range: bytes */<size>` и `Accept-Ranges: bytes`; `HEAD` игнорирует `Range` (RFC 9110) и возвращает `200` без тела; `POST` → `405` `Allow: GET, HEAD`.
 
 Workflow `RoadShield Release` после публикации GitHub Release автоматически загружает APK и `latest.json` в KV. Кнопка «Автообновление» в Android-приложении обращается к этому зеркалу.
 

@@ -1,5 +1,18 @@
 import { connect } from "cloudflare:sockets";
 import {
+  MIRROR_ALLOWED_METHODS,
+  MIRROR_APK_KEY,
+  MIRROR_APK_PATH,
+  MIRROR_MANIFEST_KEY,
+  MIRROR_MANIFEST_PATH,
+  buildApkHeaders,
+  buildApkRangeHeaders,
+  buildManifestHeaders,
+  buildRangeNotSatisfiableHeaders,
+  parseRangeHeader,
+  sliceByteRange,
+} from "./mirror";
+import {
   base64UrlToUint8Array,
   isValidUuid,
   isWebSocketUpgradeHeader,
@@ -24,7 +37,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
       const url = new URL(request.url);
-      if (url.pathname === "/updates/latest.json" || url.pathname === "/updates/roadshield.apk") {
+      if (url.pathname === MIRROR_MANIFEST_PATH || url.pathname === MIRROR_APK_PATH) {
         return await handleUpdateMirror(request, url.pathname, env);
       }
 
@@ -61,30 +74,60 @@ async function handleUpdateMirror(
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed", {
       status: 405,
-      headers: { allow: "GET, HEAD" },
+      headers: { allow: MIRROR_ALLOWED_METHODS },
     });
   }
   if (!env.RELEASES) {
     return new Response("Updates mirror is not configured", { status: 503 });
   }
-  const isManifest = pathname === "/updates/latest.json";
-  const key = isManifest ? "updates/latest.json" : "updates/roadshield.apk";
+  const isManifest = pathname === MIRROR_MANIFEST_PATH;
+  const key = isManifest ? MIRROR_MANIFEST_KEY : MIRROR_APK_KEY;
+
+  if (isManifest) {
+    const value = await env.RELEASES.get(key, { type: "stream" });
+    if (!value) {
+      return new Response("Update artifact not found", { status: 404 });
+    }
+    return new Response(request.method === "HEAD" ? null : value, {
+      status: 200,
+      headers: buildManifestHeaders(),
+    });
+  }
+
+  const rangeHeader = request.headers.get("range");
+  if (request.method === "GET" && rangeHeader !== null) {
+    const buffer = await env.RELEASES.get(key, { type: "arrayBuffer" });
+    if (!buffer) {
+      return new Response("Update artifact not found", { status: 404 });
+    }
+    const size = buffer.byteLength;
+    const parsed = parseRangeHeader(rangeHeader, size);
+    if (parsed.kind === "invalid") {
+      return new Response("Range Not Satisfiable", {
+        status: 416,
+        headers: buildRangeNotSatisfiableHeaders(size),
+      });
+    }
+    if (parsed.kind === "range") {
+      const body = sliceByteRange(buffer, parsed.start, parsed.end);
+      return new Response(body, {
+        status: 206,
+        headers: buildApkRangeHeaders(parsed.start, parsed.end, size),
+      });
+    }
+    return new Response(buffer, {
+      status: 200,
+      headers: buildApkHeaders(),
+    });
+  }
+
   const value = await env.RELEASES.get(key, { type: "stream" });
   if (!value) {
     return new Response("Update artifact not found", { status: 404 });
   }
-  const headers = new Headers();
-  headers.set(
-    "content-type",
-    isManifest ? "application/json; charset=utf-8" : "application/vnd.android.package-archive"
-  );
-  headers.set("cache-control", isManifest ? "no-store" : "public, max-age=300");
-  if (!isManifest) {
-    headers.set("content-disposition", 'attachment; filename="roadshield.apk"');
-  }
   return new Response(request.method === "HEAD" ? null : value, {
     status: 200,
-    headers,
+    headers: buildApkHeaders(),
   });
 }
 

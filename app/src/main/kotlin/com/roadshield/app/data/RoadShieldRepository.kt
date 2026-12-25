@@ -334,8 +334,9 @@ class RoadShieldRepository(
         val configJson =
             runCatching {
                 SingboxConfigMigrator.migrateToCurrentSchema(generator.generate(current))
-            }.getOrElse { err ->
-                _message.value = "Ошибка генерации конфигурации: ${err.message}"
+            }.getOrElse { error ->
+                log("sing-box config generation failed (${error.javaClass.simpleName})")
+                _message.value = "Ошибка генерации конфигурации"
                 return
             }
         val rulesAvailable = RuleSetAssets.ensureBundledRules(context)

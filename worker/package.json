@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node --test test/vless.test.mjs",
+    "test": "node --test test/vless.test.mjs test/mirror.test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

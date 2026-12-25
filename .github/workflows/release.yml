@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v1.2.2)"
+        description: "Release tag (for example v1.2.3)"
         required: true
         type: string
-        default: "v1.2.2"
+        default: "v1.2.3"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false
@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag: ${TAG} (expected e.g. v1.2.2)" >&2
+            echo "Invalid release tag: ${TAG} (expected e.g. v1.2.3)" >&2
             exit 1
           fi
           if [ -f release-assets/roadshield-release.apk ]; then
@@ -124,6 +124,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      published: ${{ steps.publish_mirror.outputs.published }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -135,12 +137,14 @@ jobs:
           path: release-assets
           merge-multiple: true
       - name: Publish APK and latest.json to update mirror
+        id: publish_mirror
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          echo "published=false" >> "$GITHUB_OUTPUT"
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
             echo "Cloudflare mirror secrets are not configured; skipping update mirror publication"
             exit 0
@@ -176,3 +180,61 @@ jobs:
           npx wrangler kv key put "updates/roadshield.apk" --binding=RELEASES --path "../$APK" --remote
           npx wrangler kv key put "updates/latest.json" --binding=RELEASES --path "../release-assets/latest.json" --remote
           echo "Update mirror published: ${MIRROR}/latest.json (versionCode ${VERSION_CODE})"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+  verify-mirror:
+    name: Verify update mirror (full APK download)
+    needs: [mirror]
+    if: needs.mirror.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Download manifest and full APK from the public mirror
+        env:
+          MIRROR: https://roadshield-relay.roadshield-a14334134.workers.dev/updates
+        run: |
+          set -euo pipefail
+          mkdir -p mirror-verify
+          cd mirror-verify
+          curl -fsSL --retry 10 --retry-all-errors --retry-delay 3 --max-time 120 \
+            "$MIRROR/latest.json" -o latest.json
+          EXPECTED_SIZE=$(jq -r .sizeBytes latest.json)
+          for attempt in $(seq 1 12); do
+            if [ -f roadshield.apk ] && [ "$(stat -c%s roadshield.apk)" = "$EXPECTED_SIZE" ]; then
+              break
+            fi
+            curl -fsSL --max-time 900 -C - "$MIRROR/roadshield.apk" -o roadshield.apk || true
+            sleep 5
+          done
+          test -f roadshield.apk
+          echo "Downloaded APK bytes: $(stat -c%s roadshield.apk)"
+          test "$(stat -c%s roadshield.apk)" = "$EXPECTED_SIZE"
+      - name: Compare mirror manifest and APK with the GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIRROR: https://roadshield-relay.roadshield-a14334134.workers.dev/updates
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'roadshield-release.apk' \
+            --dir release-assets --clobber
+          EXPECTED_NAME="${TAG#v}"
+          EXPECTED_CODE=$(grep -E 'versionCode[[:space:]]*=' app/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
+          EXPECTED_SHA=$(sha256sum release-assets/roadshield-release.apk | awk '{print $1}')
+          EXPECTED_SIZE=$(stat -c%s release-assets/roadshield-release.apk)
+          test "$(jq -r .versionCode mirror-verify/latest.json)" = "$EXPECTED_CODE"
+          test "$(jq -r .versionName mirror-verify/latest.json)" = "$EXPECTED_NAME"
+          test "$(jq -r .apkUrl mirror-verify/latest.json)" = "$MIRROR/roadshield.apk"
+          test "$(jq -r .sha256 mirror-verify/latest.json)" = "$EXPECTED_SHA"
+          test "$(jq -r .sizeBytes mirror-verify/latest.json)" = "$EXPECTED_SIZE"
+          test "$(stat -c%s mirror-verify/roadshield.apk)" = "$EXPECTED_SIZE"
+          test "$(sha256sum mirror-verify/roadshield.apk | awk '{print $1}')" = "$EXPECTED_SHA"
+          head -c 16 mirror-verify/roadshield.apk > mirror-verify/range.bin
+          RANGE_STATUS=$(curl -sS --retry 5 --retry-all-errors --retry-delay 3 --max-time 60 \
+            -r 0-15 -o mirror-verify/range-check.bin -w '%{http_code}' "$MIRROR/roadshield.apk")
+          test "$RANGE_STATUS" = "206"
+          cmp mirror-verify/range.bin mirror-verify/range-check.bin
+          echo "Mirror verified: versionCode ${EXPECTED_CODE}, ${EXPECTED_SIZE} bytes, sha256 ${EXPECTED_SHA}"

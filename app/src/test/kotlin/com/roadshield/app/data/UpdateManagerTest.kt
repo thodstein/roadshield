@@ -4,6 +4,7 @@ import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -11,10 +12,13 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 class UpdateManagerTest {
@@ -89,6 +93,43 @@ class UpdateManagerTest {
         status: Int = 200,
         chunked: Boolean = false,
     ): TestHttpServer = TestHttpServer(body, status, chunked).also { servers += it }
+
+    private fun startServer(responder: (RecordedRequest, OutputStream) -> Unit): TestHttpServer =
+        TestHttpServer(responder = responder).also { servers += it }
+
+    private fun parseRangeStart(request: RecordedRequest): Int? {
+        val header = request.headers["range"] ?: return null
+        val match = Regex("^bytes=(\\d+)-$").matchEntire(header) ?: return null
+        return match.groupValues[1].toIntOrNull()
+    }
+
+    private fun OutputStream.writeLatin1(text: String) {
+        write(text.toByteArray(Charsets.ISO_8859_1))
+    }
+
+    private fun writeFullResponse(
+        output: OutputStream,
+        payload: ByteArray,
+    ) {
+        output.writeLatin1("HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n")
+        output.write(payload)
+        output.flush()
+    }
+
+    private fun writePartialResponse(
+        output: OutputStream,
+        payload: ByteArray,
+        start: Int,
+    ) {
+        output.writeLatin1(
+            "HTTP/1.1 206 Partial Content\r\n" +
+                "Content-Range: bytes $start-${payload.size - 1}/${payload.size}\r\n" +
+                "Content-Length: ${payload.size - start}\r\n" +
+                "Connection: close\r\n\r\n",
+        )
+        output.write(payload, start, payload.size - start)
+        output.flush()
+    }
 
     private fun assertInvalid(json: String) {
         assertThrows(UpdateValidationException::class.java) {
@@ -285,57 +326,389 @@ class UpdateManagerTest {
         assertFalse(File(directory, "roadshield-2.apk").exists())
     }
 
+    @Test
+    fun `download resumes partial file with Range and verifies whole file`() {
+        val payload = ByteArray(64_000) { ((it * 17 + 3) and 0xFF).toByte() }
+        val split = 20_000
+        val server =
+            startServer(
+                responder = { request, output ->
+                    val start = parseRangeStart(request)
+                    if (start == null) {
+                        writeFullResponse(output, payload)
+                    } else {
+                        writePartialResponse(output, payload, start)
+                    }
+                },
+            )
+        val directory = tempFolder.newFolder("updates-resume")
+        val partFile =
+            File(directory, "roadshield-2.apk.part").apply {
+                writeBytes(payload.copyOfRange(0, split))
+            }
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:${server.port}/roadshield.apk",
+                sha256 = sha256(payload),
+                sizeBytes = payload.size.toLong(),
+            )
+        val states = mutableListOf<UpdateState>()
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                retryDelayMs = 10,
+                sleepMs = { delays += it },
+                onState = { states += it },
+            )
+        val ready = result as UpdateState.Ready
+        assertEquals("1.2.2", ready.versionName)
+        val expectedFile = File(directory, "roadshield-2.apk")
+        assertEquals(expectedFile.absolutePath, ready.filePath)
+        assertTrue(expectedFile.readBytes().contentEquals(payload))
+        assertEquals(payload.size.toLong(), expectedFile.length())
+        assertFalse(partFile.exists())
+        assertEquals(1, server.requests.size)
+        assertEquals("bytes=$split-", server.requests.single().headers["range"])
+        assertTrue(delays.isEmpty())
+        assertTrue(states.isNotEmpty())
+        assertEquals(100, (states.last() as UpdateState.Downloading).percent)
+    }
+
+    @Test
+    fun `download overwrites part when server ignores Range and returns full 200`() {
+        val payload = ByteArray(40_000) { ((it * 7 + 11) and 0xFF).toByte() }
+        val server = startServer(responder = { _, output -> writeFullResponse(output, payload) })
+        val directory = tempFolder.newFolder("updates-ignore-range")
+        val partFile =
+            File(directory, "roadshield-2.apk.part").apply {
+                writeBytes(ByteArray(12_000) { 0x55 })
+            }
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:${server.port}/roadshield.apk",
+                sha256 = sha256(payload),
+                sizeBytes = payload.size.toLong(),
+            )
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                retryDelayMs = 10,
+                sleepMs = { delays += it },
+                onState = { },
+            )
+        assertTrue(result is UpdateState.Ready)
+        val expectedFile = File(directory, "roadshield-2.apk")
+        assertTrue(expectedFile.readBytes().contentEquals(payload))
+        assertEquals(payload.size.toLong(), expectedFile.length())
+        assertFalse(partFile.exists())
+        assertEquals(1, server.requests.size)
+        assertEquals("bytes=12000-", server.requests.single().headers["range"])
+        assertTrue(delays.isEmpty())
+    }
+
+    @Test
+    fun `download retries after connection drop and resumes with Range`() {
+        val payload = ByteArray(50_000) { ((it * 13 + 5) and 0xFF).toByte() }
+        val split = 20_000
+        val server =
+            startServer(
+                responder = { request, output ->
+                    val start = parseRangeStart(request)
+                    if (start == null) {
+                        output.writeLatin1(
+                            "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n",
+                        )
+                        output.write(payload, 0, split)
+                        output.flush()
+                    } else {
+                        writePartialResponse(output, payload, start)
+                    }
+                },
+            )
+        val directory = tempFolder.newFolder("updates-drop")
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:${server.port}/roadshield.apk",
+                sha256 = sha256(payload),
+                sizeBytes = payload.size.toLong(),
+            )
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                maxAttempts = 3,
+                retryDelayMs = 40,
+                sleepMs = { delays += it },
+                onState = { },
+            )
+        assertTrue(result is UpdateState.Ready)
+        val expectedFile = File(directory, "roadshield-2.apk")
+        assertTrue(expectedFile.readBytes().contentEquals(payload))
+        assertFalse(File(directory, "roadshield-2.apk.part").exists())
+        assertEquals(2, server.requests.size)
+        assertNull(server.requests[0].headers["range"])
+        assertEquals("bytes=$split-", server.requests[1].headers["range"])
+        assertEquals(listOf(40L), delays)
+    }
+
+    @Test
+    fun `download rejects wrong sha for complete part without network and removes part`() {
+        val partBytes = ByteArray(1024) { it.toByte() }
+        val directory = tempFolder.newFolder("updates-complete-part-bad-sha")
+        val partFile = File(directory, "roadshield-2.apk.part").apply { writeBytes(partBytes) }
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:9/roadshield.apk",
+                sha256 = "0".repeat(64),
+                sizeBytes = partBytes.size.toLong(),
+            )
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                maxAttempts = 3,
+                retryDelayMs = 10,
+                sleepMs = { delays += it },
+                onState = { },
+            )
+        assertTrue(result is UpdateState.Error)
+        assertTrue((result as UpdateState.Error).message.contains("SHA-256"))
+        assertFalse(partFile.exists())
+        assertFalse(File(directory, "roadshield-2.apk").exists())
+        assertTrue(delays.isEmpty())
+    }
+
+    @Test
+    fun `download exhausts retries on server errors and removes part`() {
+        val server =
+            startServer(
+                responder = { _, output ->
+                    output.writeLatin1(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    output.flush()
+                },
+            )
+        val directory = tempFolder.newFolder("updates-retry-exhausted")
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:${server.port}/roadshield.apk",
+                sha256 = "a".repeat(64),
+                sizeBytes = 1024,
+            )
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                maxAttempts = 3,
+                retryDelayMs = 15,
+                sleepMs = { delays += it },
+                onState = { },
+            )
+        assertTrue(result is UpdateState.Error)
+        assertTrue((result as UpdateState.Error).message.contains("503"))
+        assertEquals(3, server.requests.size)
+        assertEquals(listOf(15L, 30L), delays)
+        assertFalse(File(directory, "roadshield-2.apk.part").exists())
+        assertFalse(File(directory, "roadshield-2.apk").exists())
+    }
+
+    @Test
+    fun `download rejects invalid Content-Range without retrying and removes part`() {
+        val payload = ByteArray(20_000) { it.toByte() }
+        val split = 5_000
+        val badStart = split + 1
+        val server =
+            startServer(
+                responder = { _, output ->
+                    output.writeLatin1(
+                        "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Range: bytes $badStart-${payload.size - 1}/${payload.size}\r\n" +
+                            "Content-Length: ${payload.size - badStart}\r\n" +
+                            "Connection: close\r\n\r\n",
+                    )
+                    output.write(payload, badStart, payload.size - badStart)
+                    output.flush()
+                },
+            )
+        val directory = tempFolder.newFolder("updates-bad-range")
+        val partFile =
+            File(directory, "roadshield-2.apk.part").apply {
+                writeBytes(payload.copyOfRange(0, split))
+            }
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:${server.port}/roadshield.apk",
+                sha256 = sha256(payload),
+                sizeBytes = payload.size.toLong(),
+            )
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                maxAttempts = 3,
+                retryDelayMs = 10,
+                sleepMs = { delays += it },
+                onState = { },
+            )
+        assertTrue(result is UpdateState.Error)
+        assertTrue((result as UpdateState.Error).message.contains("некорректный"))
+        assertEquals(1, server.requests.size)
+        assertEquals("bytes=$split-", server.requests.single().headers["range"])
+        assertTrue(delays.isEmpty())
+        assertFalse(partFile.exists())
+        assertFalse(File(directory, "roadshield-2.apk").exists())
+    }
+
+    @Test
+    fun `download restarts from scratch when server rejects partial Range with 416`() {
+        val payload = ByteArray(30_000) { ((it * 5 + 1) and 0xFF).toByte() }
+        val server =
+            startServer(
+                responder = { request, output ->
+                    if (request.headers["range"] != null) {
+                        output.writeLatin1(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        output.flush()
+                    } else {
+                        writeFullResponse(output, payload)
+                    }
+                },
+            )
+        val directory = tempFolder.newFolder("updates-416")
+        val partFile =
+            File(directory, "roadshield-2.apk.part").apply {
+                writeBytes(ByteArray(10_000) { 0x2A })
+            }
+        val updateManifest =
+            manifest(
+                versionCode = 2,
+                apkUrl = "http://127.0.0.1:${server.port}/roadshield.apk",
+                sha256 = sha256(payload),
+                sizeBytes = payload.size.toLong(),
+            )
+        val delays = mutableListOf<Long>()
+        val result =
+            UpdateDownloader.downloadToDirectory(
+                httpClient = httpClient,
+                manifest = updateManifest,
+                directory = directory,
+                maxAttempts = 3,
+                retryDelayMs = 10,
+                sleepMs = { delays += it },
+                onState = { },
+            )
+        assertTrue(result is UpdateState.Ready)
+        assertTrue(File(directory, "roadshield-2.apk").readBytes().contentEquals(payload))
+        assertFalse(partFile.exists())
+        assertEquals(2, server.requests.size)
+        assertEquals("bytes=10000-", server.requests[0].headers["range"])
+        assertNull(server.requests[1].headers["range"])
+        assertEquals(listOf(10L), delays)
+    }
+
+    private data class RecordedRequest(
+        val requestLine: String,
+        val headers: Map<String, String>,
+    )
+
     private class TestHttpServer(
-        private val body: ByteArray,
-        private val status: Int,
-        private val chunked: Boolean,
+        private val body: ByteArray = ByteArray(0),
+        private val status: Int = 200,
+        private val chunked: Boolean = false,
+        private val responder: ((RecordedRequest, OutputStream) -> Unit)? = null,
     ) : AutoCloseable {
         private val serverSocket = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val port: Int = serverSocket.localPort
+        private val recordedRequests = CopyOnWriteArrayList<RecordedRequest>()
+        val requests: List<RecordedRequest>
+            get() = recordedRequests.toList()
+
         private val thread =
             Thread {
-                try {
-                    while (!serverSocket.isClosed) {
-                        serverSocket.accept().use { socket ->
-                            val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
-                            while (true) {
-                                val line = reader.readLine() ?: break
-                                if (line.isEmpty()) break
-                            }
-                            val output = socket.getOutputStream()
-                            if (status == 200 && chunked) {
-                                output.write(
-                                    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-                                        .toByteArray(Charsets.ISO_8859_1),
-                                )
-                                var offset = 0
-                                while (offset < body.size) {
-                                    val chunkSize = minOf(8192, body.size - offset)
-                                    output.write((chunkSize.toString(16) + "\r\n").toByteArray(Charsets.ISO_8859_1))
-                                    output.write(body, offset, chunkSize)
-                                    output.write("\r\n".toByteArray(Charsets.ISO_8859_1))
-                                    output.flush()
-                                    offset += chunkSize
-                                }
-                                output.write("0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-                            } else {
-                                val reason = if (status == 200) "OK" else "Error"
-                                output.write(
-                                    ("HTTP/1.1 $status $reason\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
-                                        .toByteArray(Charsets.ISO_8859_1),
-                                )
-                                output.write(body)
-                            }
-                            output.flush()
+                while (!serverSocket.isClosed) {
+                    val socket =
+                        try {
+                            serverSocket.accept()
+                        } catch (_: IOException) {
+                            break
+                        }
+                    socket.use {
+                        try {
+                            handleConnection(socket)
+                        } catch (_: IOException) {
+                            // Client closed the connection early.
                         }
                     }
-                } catch (_: IOException) {
-                    // Socket closed by close().
                 }
             }.apply {
                 isDaemon = true
                 start()
             }
+
+        private fun handleConnection(socket: Socket) {
+            val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            val requestLine = reader.readLine() ?: return
+            val headers = mutableMapOf<String, String>()
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                }
+            }
+            val request = RecordedRequest(requestLine, headers)
+            recordedRequests.add(request)
+            val output = socket.getOutputStream()
+            if (responder != null) {
+                responder.invoke(request, output)
+            } else if (status == 200 && chunked) {
+                output.write(
+                    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                        .toByteArray(Charsets.ISO_8859_1),
+                )
+                var offset = 0
+                while (offset < body.size) {
+                    val chunkSize = minOf(8192, body.size - offset)
+                    output.write((chunkSize.toString(16) + "\r\n").toByteArray(Charsets.ISO_8859_1))
+                    output.write(body, offset, chunkSize)
+                    output.write("\r\n".toByteArray(Charsets.ISO_8859_1))
+                    output.flush()
+                    offset += chunkSize
+                }
+                output.write("0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+            } else {
+                val reason = if (status == 200) "OK" else "Error"
+                output.write(
+                    ("HTTP/1.1 $status $reason\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+                        .toByteArray(Charsets.ISO_8859_1),
+                )
+                output.write(body)
+            }
+            output.flush()
+        }
 
         override fun close() {
             runCatching { serverSocket.close() }

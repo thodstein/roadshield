@@ -12,6 +12,8 @@ import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -163,15 +165,40 @@ object UpdateManifestCodec {
 internal object UpdateDownloader {
     private const val BUFFER_SIZE: Int = 8 * 1024
     private const val PROGRESS_STEP_BYTES: Long = 256L * 1024
+    private const val INVALID_SERVER_RESPONSE: String = "Сервер обновлений вернул некорректный ответ"
+
+    private sealed interface AttemptOutcome {
+        data object Completed : AttemptOutcome
+
+        data class Retry(
+            val message: String,
+        ) : AttemptOutcome
+
+        data class Fatal(
+            val message: String,
+        ) : AttemptOutcome
+    }
+
+    private data class ContentRange(
+        val start: Long,
+        val end: Long,
+        val total: Long,
+    )
 
     /**
      * Downloads the APK described by an already validated manifest into [directory].
-     * Emits `Downloading` progress and returns `Ready` or `Error`; partial files are removed.
+     * Emits `Downloading` progress and returns `Ready` or `Error`. Transient failures
+     * (network errors, HTTP 429/5xx) are retried up to [maxAttempts] with linear backoff
+     * (`retryDelayMs * attempt`), resuming from the existing `.part` file via HTTP Range.
+     * The `.part` file is removed on final failure.
      */
     fun downloadToDirectory(
         httpClient: OkHttpClient,
         manifest: UpdateManifest,
         directory: File,
+        maxAttempts: Int = 3,
+        retryDelayMs: Long = 300,
+        sleepMs: (Long) -> Unit = { delayMs -> Thread.sleep(delayMs) },
         onState: (UpdateState) -> Unit,
     ): UpdateState {
         val versionName = manifest.versionName
@@ -186,7 +213,7 @@ internal object UpdateDownloader {
         }
         val target = File(directory, "roadshield-${manifest.versionCode}.apk")
         val partFile = File(directory, "${target.name}.part")
-        val request =
+        val baseRequest =
             try {
                 Request
                     .Builder()
@@ -196,50 +223,42 @@ internal object UpdateDownloader {
             } catch (_: IllegalArgumentException) {
                 return UpdateState.Error("Некорректная ссылка на APK обновления")
             }
-        val digest = MessageDigest.getInstance("SHA-256")
-        var totalBytes = 0L
-        var lastProgressBytes = 0L
         try {
             if (!directory.isDirectory && !directory.mkdirs()) {
                 return UpdateState.Error("Не удалось создать каталог обновлений")
             }
-            runCatching { if (partFile.exists()) partFile.delete() }
-            httpClient.newCall(request).execute().use { response ->
-                if (response.code != 200) {
-                    return UpdateState.Error("Сервер обновлений вернул HTTP ${response.code}")
-                }
-                val body = response.body ?: return UpdateState.Error("Пустой ответ сервера обновлений")
-                val contentLength = body.contentLength()
-                if (contentLength > 0 && contentLength > manifest.sizeBytes) {
-                    return UpdateState.Error("Размер APK в ответе превышает размер из манифеста")
-                }
-                onState(UpdateState.Downloading(versionName, 0))
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        val buffer = ByteArray(BUFFER_SIZE)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            totalBytes += read
-                            if (totalBytes > manifest.sizeBytes || totalBytes > UpdateManifestCodec.MAX_APK_BYTES) {
-                                throw UpdateDownloadException("Размер скачанного APK превышает допустимый")
-                            }
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            if (totalBytes - lastProgressBytes >= PROGRESS_STEP_BYTES) {
-                                lastProgressBytes = totalBytes
-                                val percent = ((totalBytes * 100) / manifest.sizeBytes).toInt().coerceIn(0, 100)
-                                onState(UpdateState.Downloading(versionName, percent))
-                            }
+            val attempts = maxAttempts.coerceAtLeast(1)
+            val baseDelayMs = retryDelayMs.coerceAtLeast(0L)
+            var attempt = 1
+            while (attempt <= attempts) {
+                val existing = currentPartLength(partFile, manifest.sizeBytes)
+                if (existing == manifest.sizeBytes) break
+                val request =
+                    if (existing > 0) {
+                        baseRequest.newBuilder().header("Range", "bytes=$existing-").build()
+                    } else {
+                        baseRequest
+                    }
+                when (val outcome = performAttempt(httpClient, request, manifest, partFile, existing, versionName, onState)) {
+                    AttemptOutcome.Completed -> break
+                    is AttemptOutcome.Fatal -> {
+                        runCatching { partFile.delete() }
+                        return UpdateState.Error(outcome.message)
+                    }
+                    is AttemptOutcome.Retry -> {
+                        if (attempt >= attempts) {
+                            runCatching { partFile.delete() }
+                            return UpdateState.Error(outcome.message)
                         }
-                        output.flush()
+                        sleepMs(baseDelayMs * attempt)
+                        attempt += 1
                     }
                 }
             }
-            if (totalBytes != manifest.sizeBytes || partFile.length() != manifest.sizeBytes) {
+            if (!partFile.isFile || partFile.length() != manifest.sizeBytes) {
                 throw UpdateDownloadException("Размер скачанного APK не совпадает с манифестом")
             }
-            val actualSha = digest.digest().toHexLower()
+            val actualSha = sha256OfFile(partFile)
             if (!MessageDigest.isEqual(expectedSha.toByteArray(Charsets.UTF_8), actualSha.toByteArray(Charsets.UTF_8))) {
                 throw UpdateDownloadException("Контрольная сумма SHA-256 скачанного APK не совпадает")
             }
@@ -262,10 +281,206 @@ internal object UpdateDownloader {
         } catch (_: IOException) {
             runCatching { partFile.delete() }
             return UpdateState.Error("Ошибка сети при загрузке обновления")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            runCatching { partFile.delete() }
+            return UpdateState.Error("Не удалось загрузить обновление")
         } catch (_: Exception) {
             runCatching { partFile.delete() }
             return UpdateState.Error("Не удалось загрузить обновление")
         }
+    }
+
+    private fun currentPartLength(
+        partFile: File,
+        sizeBytes: Long,
+    ): Long {
+        if (!partFile.exists()) return 0L
+        if (!partFile.isFile) {
+            runCatching { partFile.deleteRecursively() }
+            return 0L
+        }
+        val length = partFile.length()
+        if (length > sizeBytes || length > UpdateManifestCodec.MAX_APK_BYTES) {
+            runCatching { partFile.delete() }
+            return 0L
+        }
+        return length
+    }
+
+    private fun performAttempt(
+        httpClient: OkHttpClient,
+        request: Request,
+        manifest: UpdateManifest,
+        partFile: File,
+        existing: Long,
+        versionName: String,
+        onState: (UpdateState) -> Unit,
+    ): AttemptOutcome =
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                when {
+                    response.code == 206 -> handlePartialResponse(response, manifest, partFile, existing, versionName, onState)
+                    response.code == 200 -> handleFullResponse(response, manifest, partFile, versionName, onState)
+                    response.code == 416 -> {
+                        if (partFile.isFile && partFile.length() == manifest.sizeBytes) {
+                            AttemptOutcome.Completed
+                        } else {
+                            runCatching { partFile.delete() }
+                            AttemptOutcome.Retry("Сервер обновлений вернул HTTP 416")
+                        }
+                    }
+                    response.code == 429 || response.code in 500..599 ->
+                        AttemptOutcome.Retry("Сервер обновлений вернул HTTP ${response.code}")
+                    else -> AttemptOutcome.Fatal("Сервер обновлений вернул HTTP ${response.code}")
+                }
+            }
+        } catch (error: UpdateDownloadException) {
+            AttemptOutcome.Fatal(error.message ?: "Ошибка загрузки обновления")
+        } catch (_: IOException) {
+            AttemptOutcome.Retry("Ошибка сети при загрузке обновления")
+        } catch (_: Exception) {
+            AttemptOutcome.Fatal("Не удалось загрузить обновление")
+        }
+
+    private fun handleFullResponse(
+        response: Response,
+        manifest: UpdateManifest,
+        partFile: File,
+        versionName: String,
+        onState: (UpdateState) -> Unit,
+    ): AttemptOutcome {
+        val body = response.body ?: return AttemptOutcome.Fatal("Пустой ответ сервера обновлений")
+        val contentLength = body.contentLength()
+        if (contentLength > 0 && contentLength > manifest.sizeBytes) {
+            return AttemptOutcome.Fatal("Размер APK в ответе превышает размер из манифеста")
+        }
+        onState(UpdateState.Downloading(versionName, 0))
+        streamBody(
+            body = body,
+            partFile = partFile,
+            append = false,
+            startOffset = 0L,
+            manifest = manifest,
+            versionName = versionName,
+            maxTotalBytes = manifest.sizeBytes,
+            onState = onState,
+        )
+        return AttemptOutcome.Completed
+    }
+
+    private fun handlePartialResponse(
+        response: Response,
+        manifest: UpdateManifest,
+        partFile: File,
+        existing: Long,
+        versionName: String,
+        onState: (UpdateState) -> Unit,
+    ): AttemptOutcome {
+        if (existing <= 0L) {
+            return AttemptOutcome.Fatal(INVALID_SERVER_RESPONSE)
+        }
+        if (!partFile.isFile || partFile.length() != existing) {
+            return AttemptOutcome.Fatal(INVALID_SERVER_RESPONSE)
+        }
+        val range =
+            parseContentRange(response.header("Content-Range"))
+                ?: return AttemptOutcome.Fatal(INVALID_SERVER_RESPONSE)
+        if (range.start != existing || range.total != manifest.sizeBytes) {
+            return AttemptOutcome.Fatal(INVALID_SERVER_RESPONSE)
+        }
+        val body = response.body ?: return AttemptOutcome.Fatal("Пустой ответ сервера обновлений")
+        val expectedBytes = range.end - range.start + 1L
+        val contentLength = body.contentLength()
+        if (contentLength >= 0L && contentLength != expectedBytes) {
+            return AttemptOutcome.Fatal(INVALID_SERVER_RESPONSE)
+        }
+        val initialPercent = ((existing * 100) / manifest.sizeBytes).toInt().coerceIn(0, 100)
+        onState(UpdateState.Downloading(versionName, initialPercent))
+        streamBody(
+            body = body,
+            partFile = partFile,
+            append = true,
+            startOffset = existing,
+            manifest = manifest,
+            versionName = versionName,
+            maxTotalBytes = range.end + 1L,
+            onState = onState,
+        )
+        return AttemptOutcome.Completed
+    }
+
+    private fun streamBody(
+        body: ResponseBody,
+        partFile: File,
+        append: Boolean,
+        startOffset: Long,
+        manifest: UpdateManifest,
+        versionName: String,
+        maxTotalBytes: Long,
+        onState: (UpdateState) -> Unit,
+    ) {
+        var totalBytes = startOffset
+        var lastProgressBytes = startOffset
+        body.byteStream().use { input ->
+            FileOutputStream(partFile, append).use { output ->
+                val buffer = ByteArray(BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    totalBytes += read
+                    if (totalBytes > manifest.sizeBytes || totalBytes > UpdateManifestCodec.MAX_APK_BYTES) {
+                        throw UpdateDownloadException("Размер скачанного APK превышает допустимый")
+                    }
+                    if (totalBytes > maxTotalBytes) {
+                        throw UpdateDownloadException(INVALID_SERVER_RESPONSE)
+                    }
+                    output.write(buffer, 0, read)
+                    if (totalBytes - lastProgressBytes >= PROGRESS_STEP_BYTES) {
+                        lastProgressBytes = totalBytes
+                        val percent = ((totalBytes * 100) / manifest.sizeBytes).toInt().coerceIn(0, 100)
+                        onState(UpdateState.Downloading(versionName, percent))
+                    }
+                }
+                output.flush()
+            }
+        }
+    }
+
+    private fun parseContentRange(header: String?): ContentRange? {
+        if (header == null) return null
+        val trimmed = header.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return null
+        val spec = trimmed.substring(6).trim()
+        val slash = spec.indexOf('/')
+        if (slash <= 0 || slash != spec.lastIndexOf('/')) return null
+        val rangePart = spec.substring(0, slash)
+        val totalPart = spec.substring(slash + 1)
+        val dash = rangePart.indexOf('-')
+        if (dash <= 0 || dash != rangePart.lastIndexOf('-')) return null
+        val start = rangePart.substring(0, dash).parseNonNegativeLong() ?: return null
+        val end = rangePart.substring(dash + 1).parseNonNegativeLong() ?: return null
+        val total = totalPart.parseNonNegativeLong() ?: return null
+        if (end < start || total <= 0L || end >= total) return null
+        return ContentRange(start, end, total)
+    }
+
+    private fun String.parseNonNegativeLong(): Long? {
+        if (isEmpty() || length > 19 || any { it !in '0'..'9' }) return null
+        return toLongOrNull()
+    }
+
+    private fun sha256OfFile(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().toHexLower()
     }
 
     private fun ByteArray.toHexLower(): String = joinToString("") { byte -> (byte.toInt() and 0xFF).toString(16).padStart(2, '0') }
@@ -384,7 +599,7 @@ class UpdateManager(
             currentVersionCode = currentVersionCode,
             fetchManifest = { fetchUpdateManifest(httpClient, manifestUrl) },
             download = { manifest, emit ->
-                UpdateDownloader.downloadToDirectory(httpClient, manifest, directory, emit)
+                UpdateDownloader.downloadToDirectory(httpClient, manifest, directory, onState = emit)
             },
             onState = onState,
         )
