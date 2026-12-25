@@ -63,10 +63,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.net.ConnectException
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -345,12 +347,28 @@ class RoadShieldRepository(
             val result =
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        val client =
+                        val builder =
                             OkHttpClient
                                 .Builder()
                                 .connectTimeout(5, TimeUnit.SECONDS)
                                 .readTimeout(5, TimeUnit.SECONDS)
-                                .build()
+                        val serverHost = worker.server.trim()
+                        if (serverHost.isNotEmpty() && !serverHost.equals(worker.domain, ignoreCase = true)) {
+                            val resolved = runCatching { InetAddress.getByName(serverHost) }.getOrNull()
+                            if (resolved != null) {
+                                val pinnedDns =
+                                    object : Dns {
+                                        override fun lookup(hostname: String): List<InetAddress> =
+                                            if (hostname.equals(worker.domain, ignoreCase = true)) {
+                                                listOf(resolved)
+                                            } else {
+                                                Dns.SYSTEM.lookup(hostname)
+                                            }
+                                    }
+                                builder.dns(pinnedDns)
+                            }
+                        }
+                        val client = builder.build()
                         val request = Request.Builder().url("https://${worker.domain}/").build()
                         client.newCall(request).execute().use { response -> response.code to response.body?.string().orEmpty() }
                     }.getOrNull()
@@ -663,16 +681,19 @@ class RoadShieldRepository(
         hostInput: String,
         uuidInput: String,
         proxyIpInput: String,
+        serverInput: String = "",
     ) {
-        val host =
-            hostInput
+        fun normalizeHost(raw: String): String =
+            raw
                 .trim()
                 .removePrefix("https://")
                 .removePrefix("http://")
                 .trimEnd('/')
+        val host = normalizeHost(hostInput)
+        val server = normalizeHost(serverInput).ifBlank { host }
         val uuid = uuidInput.trim()
         val proxyIp = proxyIpInput.trim()
-        val worker = WorkerConfig(server = host, uuid = uuid, domain = host, proxyIp = proxyIp)
+        val worker = WorkerConfig(server = server, uuid = uuid, domain = host, proxyIp = proxyIp)
         val problems = worker.validate()
         if (problems.isNotEmpty()) {
             _message.value = "Worker: ${problems.first()}"

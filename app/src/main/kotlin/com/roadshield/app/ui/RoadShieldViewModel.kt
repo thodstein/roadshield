@@ -102,7 +102,8 @@ class RoadShieldViewModel(
         host: String,
         uuid: String,
         proxyIp: String,
-    ) = repository.updateWorkerConfig(host, uuid, proxyIp)
+        server: String = "",
+    ) = repository.updateWorkerConfig(host, uuid, proxyIp, server)
 
     fun updateSmartDns(host: String) = repository.updateSmartDns(host)
 

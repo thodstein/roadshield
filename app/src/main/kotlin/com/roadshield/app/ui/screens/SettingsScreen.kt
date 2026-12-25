@@ -79,7 +79,8 @@ fun SettingsScreen(
         return
     }
 
-    var host by remember(profile.worker.server) { mutableStateOf(profile.worker.server) }
+    var host by remember(profile.worker.domain) { mutableStateOf(profile.worker.domain) }
+    var workerServer by remember(profile.worker.server) { mutableStateOf(profile.worker.server) }
     var uuid by remember(profile.worker.uuid) { mutableStateOf(profile.worker.uuid) }
     var proxyIp by remember(profile.worker.proxyIp) { mutableStateOf(profile.worker.proxyIp) }
     var smartDnsHost by remember(profile.smartDns.dohHost) { mutableStateOf(profile.smartDns.dohHost) }
@@ -162,6 +163,13 @@ fun SettingsScreen(
                     singleLine = true,
                 )
                 OutlinedTextField(
+                    value = workerServer,
+                    onValueChange = { workerServer = it },
+                    label = { Text("IP / edge сервер (необязательно, если DNS не работает)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
                     value = uuid,
                     onValueChange = { uuid = it },
                     label = { Text("UUID (хранится в Android Keystore)") },
@@ -176,7 +184,7 @@ fun SettingsScreen(
                     singleLine = true,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { vm.updateWorkerConfig(host, uuid, proxyIp) }) { Text("Сохранить") }
+                    Button(onClick = { vm.updateWorkerConfig(host, uuid, proxyIp, workerServer) }) { Text("Сохранить") }
                     OutlinedButton(onClick = { vm.testWorker() }, enabled = !busy) { Text("Проверить связь") }
                 }
                 Text(

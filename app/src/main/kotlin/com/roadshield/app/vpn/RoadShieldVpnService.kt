@@ -75,6 +75,12 @@ class RoadShieldVpnService :
     private var commandServer: CommandServer? = null
 
     @Volatile
+    private var interfaceListener: InterfaceUpdateListener? = null
+
+    @Volatile
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
     private var excludedPackages: List<String> = emptyList()
 
     override fun onCreate() {
@@ -364,7 +370,15 @@ class RoadShieldVpnService :
 
     override fun clearDNSCache() {}
 
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+        interfaceListener = null
+        val callback = defaultNetworkCallback
+        defaultNetworkCallback = null
+        if (callback != null) {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) runCatching { cm.unregisterNetworkCallback(callback) }
+        }
+    }
 
     override fun closeNeighborMonitor(listener: NeighborUpdateListener?) {}
 
@@ -383,7 +397,90 @@ class RoadShieldVpnService :
         destinationPort: Int,
     ): ConnectionOwner? = null
 
-    override fun getInterfaces(): NetworkInterfaceIterator? = null
+    override fun getInterfaces(): NetworkInterfaceIterator? {
+        val result = mutableListOf<LibboxNetworkInterface>()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val activeNetwork = cm?.let { resolveDefaultNetwork(it) }
+            val activeProperties =
+                if (cm != null && activeNetwork != null) {
+                    runCatching { cm.getLinkProperties(activeNetwork) }.getOrNull()
+                } else {
+                    null
+                }
+            val interfaces = JavaNetworkInterface.getNetworkInterfaces()
+            if (interfaces != null) {
+                while (interfaces.hasMoreElements()) {
+                    val nif = interfaces.nextElement()
+                    val up = runCatching { nif.isUp }.getOrDefault(false)
+                    if (!up) continue
+                    val addresses = mutableListOf<String>()
+                    runCatching {
+                        nif.interfaceAddresses.forEach { ifaceAddress ->
+                            val host = ifaceAddress.address?.hostAddress?.substringBefore('%') ?: return@forEach
+                            addresses += "$host/${ifaceAddress.networkPrefixLength}"
+                        }
+                    }
+                    if (addresses.isEmpty()) {
+                        runCatching {
+                            val iterator = nif.inetAddresses
+                            while (iterator.hasMoreElements()) {
+                                val address = iterator.nextElement()
+                                val host = address.hostAddress?.substringBefore('%') ?: continue
+                                val prefix = if (address is Inet4Address) 32 else 128
+                                addresses += "$host/$prefix"
+                            }
+                        }
+                    }
+                    if (addresses.isEmpty()) continue
+                    val name = nif.name.orEmpty()
+                    val isActive = activeProperties?.interfaceName == name
+                    val entry = LibboxNetworkInterface()
+                    entry.setIndex(runCatching { nif.index }.getOrDefault(0))
+                    entry.setMTU(runCatching { nif.mtu }.getOrDefault(1500))
+                    entry.setName(name)
+                    entry.setAddresses(StringListIterator(addresses))
+                    var flags = 0
+                    if (up) flags = flags or 1
+                    if (runCatching { nif.isLoopback }.getOrDefault(false)) flags = flags or 4
+                    if (runCatching { nif.isPointToPoint }.getOrDefault(false)) flags = flags or 8
+                    if (runCatching { nif.supportsMulticast() }.getOrDefault(false)) flags = flags or 16
+                    entry.setFlags(flags)
+                    entry.setType(classifyInterfaceType(name))
+                    val dnsServers =
+                        if (isActive) {
+                            activeProperties?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') }.orEmpty()
+                        } else {
+                            emptyList()
+                        }
+                    entry.setDNSServer(StringListIterator(dnsServers))
+                    entry.setDNSSearchDomain(StringListIterator(emptyList()))
+                    val gateways =
+                        if (isActive) {
+                            activeProperties
+                                ?.routes
+                                ?.filter { it.isDefaultRoute }
+                                ?.mapNotNull { it.gateway?.hostAddress?.substringBefore('%') }
+                                .orEmpty()
+                        } else {
+                            emptyList()
+                        }
+                    entry.setGateway(StringListIterator(gateways))
+                    val metered =
+                        if (isActive && cm != null && activeNetwork != null) {
+                            runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
+                        } else {
+                            false
+                        }
+                    entry.setMetered(metered)
+                    result += entry
+                }
+            }
+        } catch (_: Throwable) {
+            // Interface enumeration is best-effort; core falls back to direct dialing.
+        }
+        return LibboxNetworkInterfaceIterator(result)
+    }
 
     override fun includeAllNetworks(): Boolean = false
 
@@ -410,7 +507,139 @@ class RoadShieldVpnService :
 
     override fun sendNotification(notification: libbox.Notification?) {}
 
-    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {}
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+        interfaceListener = listener
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (cm == null) {
+            runCatching { listener?.updateDefaultInterface("", -1, false, false) }
+            return
+        }
+        defaultNetworkCallback?.let { previous -> runCatching { cm.unregisterNetworkCallback(previous) } }
+        val callback =
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    publishDefaultInterface(cm)
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    networkCapabilities: NetworkCapabilities,
+                ) {
+                    publishDefaultInterface(cm)
+                }
+
+                override fun onLinkPropertiesChanged(
+                    network: Network,
+                    linkProperties: LinkProperties,
+                ) {
+                    publishDefaultInterface(cm)
+                }
+
+                override fun onLost(network: Network) {
+                    publishDefaultInterface(cm)
+                }
+            }
+        defaultNetworkCallback = callback
+        val request =
+            NetworkRequest
+                .Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+        runCatching { cm.registerNetworkCallback(request, callback) }
+        publishDefaultInterface(cm)
+    }
+
+    private fun resolveDefaultNetwork(cm: ConnectivityManager): Network? {
+        val active = cm.activeNetwork
+        val activeCaps = active?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
+            return active
+        }
+        val candidates = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+        var fallback: Network? = null
+        for (network in candidates) {
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            val lp = runCatching { cm.getLinkProperties(network) }.getOrNull()
+            val iface = lp?.interfaceName.orEmpty()
+            if (iface.isNotBlank() && iface != "RoadShield-TUN" && !iface.startsWith("tun")) {
+                return network
+            }
+            if (fallback == null) fallback = network
+        }
+        return fallback ?: active
+    }
+
+    private fun publishDefaultInterface(cm: ConnectivityManager) {
+        val listener = interfaceListener ?: return
+        val network = resolveDefaultNetwork(cm)
+        if (network == null) {
+            runCatching { listener.updateDefaultInterface("", -1, false, false) }
+            return
+        }
+        val properties = runCatching { cm.getLinkProperties(network) }.getOrNull()
+        val name = properties?.interfaceName.orEmpty()
+        val index =
+            if (name.isBlank()) {
+                -1
+            } else {
+                runCatching { JavaNetworkInterface.getByName(name)?.index }.getOrNull() ?: -1
+            }
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+        val metered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false
+        val path =
+            when {
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
+                else -> "other"
+            }
+        runCatching { listener.updateDefaultInterface(name, index, metered, false) }
+        runCatching { listener.updateNetworkPath(path) }
+    }
+
+    private fun classifyInterfaceType(name: String): Int {
+        val lower = name.lowercase()
+        return when {
+            lower.startsWith("wlan") || lower.startsWith("swlan") || lower.contains("wifi") -> Libbox.InterfaceTypeWIFI
+            lower.startsWith("rmnet") || lower.startsWith("ccmni") || lower.contains("cellular") -> Libbox.InterfaceTypeCellular
+            lower.startsWith("eth") || lower.startsWith("en") -> Libbox.InterfaceTypeEthernet
+            else -> Libbox.InterfaceTypeOther
+        }
+    }
+
+    private class StringListIterator(
+        private val values: List<String>,
+    ) : StringIterator {
+        private var index = 0
+
+        override fun hasNext(): Boolean = index < values.size
+
+        override fun len(): Int = values.size
+
+        override fun next(): String =
+            if (index < values.size) {
+                values[index++]
+            } else {
+                ""
+            }
+    }
+
+    private class LibboxNetworkInterfaceIterator(
+        private val values: List<LibboxNetworkInterface>,
+    ) : NetworkInterfaceIterator {
+        private var index = 0
+
+        override fun hasNext(): Boolean = index < values.size
+
+        override fun next(): LibboxNetworkInterface =
+            if (index < values.size) {
+                values[index++]
+            } else {
+                LibboxNetworkInterface()
+            }
+    }
 
     override fun startNeighborMonitor(listener: NeighborUpdateListener?) {}
 
