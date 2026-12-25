@@ -5,6 +5,7 @@ import {
   base64UrlToUint8Array,
   bytesToUuid,
   constantTimeEqual,
+  extractProxyIpFromRequestUrl,
   isValidUuid,
   isWebSocketUpgradeHeader,
   normalizeUuid,
@@ -346,6 +347,28 @@ test("parseProxyTarget: rejects malformed targets", () => {
   assert.equal(parseProxyTarget("host.example", 0), null);
   assert.equal(parseProxyTarget("host.example", 65536), null);
   assert.equal(parseProxyTarget("host.example", 443.5), null);
+});
+
+test("extractProxyIpFromRequestUrl: query and sing-box encoded-path forms", () => {
+  assert.equal(
+    extractProxyIpFromRequestUrl("https://worker.example/?ed=2048&proxyip=proxy.example:443"),
+    "proxy.example:443",
+  );
+  assert.equal(
+    extractProxyIpFromRequestUrl(
+      "https://worker.example/%3Fed=2048&proxyip=proxyip.cmliussss.net:443",
+    ),
+    "proxyip.cmliussss.net:443",
+  );
+  assert.equal(
+    extractProxyIpFromRequestUrl("https://worker.example/?proxyip=proxy.example"),
+    "proxy.example",
+  );
+  assert.equal(extractProxyIpFromRequestUrl("https://worker.example/"), null);
+  assert.equal(extractProxyIpFromRequestUrl("https://worker.example/%3Fed=2048"), null);
+  assert.equal(extractProxyIpFromRequestUrl("https://worker.example/%E0%A4%A"), null);
+  assert.equal(extractProxyIpFromRequestUrl("not a url"), null);
+  assert.equal(extractProxyIpFromRequestUrl(null), null);
 });
 
 test("resolveFallbackProxyIp: query overrides env only when valid", () => {

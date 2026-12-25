@@ -229,6 +229,36 @@ export function parseProxyTarget(proxyStr: string, defaultPort: number): ProxyTa
   return { host, port };
 }
 
+/**
+ * Extracts the `proxyip` hint from a Worker request URL.
+ *
+ * sing-box v1.15 percent-encodes the `?` of `transport.path` (for example
+ * `/?ed=2048&proxyip=proxyip.example:443` arrives as `/%3Fed=2048&proxyip=...`),
+ * so the query string may live inside the encoded pathname instead of `searchParams`.
+ * Both normal query strings and the encoded path form are supported.
+ */
+export function extractProxyIpFromRequestUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > 4096) return null;
+  try {
+    const url = new URL(rawUrl);
+    const queryValue = url.searchParams.get("proxyip");
+    if (queryValue !== null && queryValue.trim().length > 0) return queryValue;
+    let decodedPath = url.pathname;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      return null;
+    }
+    const queryIndex = decodedPath.indexOf("?");
+    if (queryIndex < 0) return null;
+    const pathQuery = new URLSearchParams(decodedPath.slice(queryIndex + 1));
+    const pathValue = pathQuery.get("proxyip");
+    return pathValue && pathValue.trim().length > 0 ? pathValue : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveFallbackProxyIp(
   queryProxyIp: string | null | undefined,
   envProxyIp: string | null | undefined

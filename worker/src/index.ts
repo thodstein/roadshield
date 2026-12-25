@@ -14,6 +14,7 @@ import {
 } from "./mirror";
 import {
   base64UrlToUint8Array,
+  extractProxyIpFromRequestUrl,
   isValidUuid,
   isWebSocketUpgradeHeader,
   normalizeUuid,
@@ -55,7 +56,10 @@ export default {
         return new Response("Misconfigured server", { status: 500 });
       }
 
-      const fallbackProxyIp = resolveFallbackProxyIp(url.searchParams.get("proxyip"), env.PROXY_IP);
+      const fallbackProxyIp = resolveFallbackProxyIp(
+        extractProxyIpFromRequestUrl(request.url),
+        env.PROXY_IP
+      );
 
       return await handleVlessOverWebSocket(request, configuredUuid, fallbackProxyIp);
     } catch {
