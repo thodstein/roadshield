@@ -7,7 +7,7 @@ on:
         description: "Release tag (for example v1.2.7)"
         required: true
         type: string
-        default: "v1.2.7"
+        default: "v1.4.2"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false
@@ -166,7 +166,7 @@ jobs:
           VERSION_CODE=$(grep -E 'versionCode[[:space:]]*=' app/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
           SHA256=$(sha256sum "$APK" | awk '{print $1}')
           SIZE=$(stat -c%s "$APK")
-          MIRROR="https://roadshield-relay.roadshield-a14334134.workers.dev/updates"
+          MIRROR="https://roadshield-updates.roadshield-worker.workers.dev/updates"
           cat > release-assets/latest.json <<EOF
           {
             "versionCode": ${VERSION_CODE},
@@ -199,7 +199,7 @@ jobs:
           persist-credentials: false
       - name: Download manifest and full APK from the public mirror
         env:
-          MIRROR: https://roadshield-relay.roadshield-a14334134.workers.dev/updates
+          MIRROR: https://roadshield-updates.roadshield-worker.workers.dev/updates
         run: |
           set -euo pipefail
           mkdir -p mirror-verify
@@ -226,7 +226,7 @@ jobs:
       - name: Compare mirror manifest and APK with the GitHub Release asset
         env:
           GH_TOKEN: ${{ github.token }}
-          MIRROR: https://roadshield-relay.roadshield-a14334134.workers.dev/updates
+          MIRROR: https://roadshield-updates.roadshield-worker.workers.dev/updates
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail

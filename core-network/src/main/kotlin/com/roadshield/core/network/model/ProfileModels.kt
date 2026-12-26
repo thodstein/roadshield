@@ -164,12 +164,19 @@ data class SmartDnsConfig(
     val dohHost: String = "",
 ) {
     val dohUrl: String
-        get() = "https://$dohHost/dns-query"
+        get() =
+            if (dohHost.contains('/')) {
+                "https://$dohHost"
+            } else {
+                "https://$dohHost/dns-query"
+            }
 
     fun validate(): List<String> {
         val problems = mutableListOf<String>()
         if (dohHost.isBlank()) problems += "Smart DNS host is empty"
-        if (dohHost.any { it.isWhitespace() || it in "/?#&" }) problems += "Smart DNS host must be a hostname without path/query"
+        if (dohHost.any { it.isWhitespace() || it in "?#&" } || dohHost.startsWith('/')) {
+            problems += "Smart DNS host must be a hostname (optional /path) without query"
+        }
         return problems
     }
 }

@@ -321,12 +321,13 @@ where
     }
 }
 
-pub fn fetch_srs_through_tunnel(
+pub fn fetch_srs_through_tunnel_on_port(
+    proxy_port: u16,
     proxy_user: Option<&str>,
     proxy_pass: Option<&str>,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let agent = build_http_agent(10808, proxy_user, proxy_pass)?;
+    let agent = build_http_agent(proxy_port, proxy_user, proxy_pass)?;
     let response = agent.get(url).call().map_err(|e| format!("HTTP error: {e}"))?;
     let mut bytes = Vec::new();
     response
@@ -334,6 +335,14 @@ pub fn fetch_srs_through_tunnel(
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     Ok(bytes)
+}
+
+pub fn fetch_srs_through_tunnel(
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    fetch_srs_through_tunnel_on_port(10808, proxy_user, proxy_pass, url)
 }
 
 /// Claude Safety Indicator: fail-closed on 403/451/Cloudflare Challenge for claude.ai and api.anthropic.com.

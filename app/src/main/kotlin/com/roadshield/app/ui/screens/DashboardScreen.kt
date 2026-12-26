@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -344,22 +345,101 @@ fun DashboardScreen(
             }
         }
 
-        // Quick server selector card
-        RsCard(modifier = Modifier.fillMaxWidth().clickable { onOpenServers() }) {
-            Row(
+        // Quick server & non-Cloudflare DNS selector cards
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Активный маршрут", fontSize = 11.sp, color = RoadShieldMuted)
-                    Text(selectedServerTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    Modifier.fillMaxWidth().clickable { onOpenServers() },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Выбор сервера", fontSize = 11.sp, color = RoadShieldMuted)
+                        Text(selectedServerTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Чистых релеев: ${profile.extraWorkerRelays.size} • Узлов: ${profile.customServers.count { it.enabled }}/${profile.customServers.size}",
+                            fontSize = 11.sp,
+                            color = RoadShieldMuted,
+                        )
+                    }
+                    Text("Все →", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = profile.preferredServerTag.isBlank() || profile.preferredServerTag == "auto",
+                        onClick = { vm.selectPreferredServer("auto") },
+                        label = { Text("Авто", fontSize = 11.sp) },
+                    )
+                    profile.customServers
+                        .filter { it.enabled }
+                        .take(6)
+                        .forEach { node ->
+                            val label =
+                                buildString {
+                                    if (node.region.isNotBlank()) append("${node.region} ")
+                                    append(node.name.take(14))
+                                    if (node.lastLatencyMs > 0) append(" ${node.lastLatencyMs}мс")
+                                }
+                            FilterChip(
+                                selected = profile.preferredServerTag == node.outboundTag,
+                                onClick = { vm.selectPreferredServer(node.outboundTag) },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                            )
+                        }
+                    if (profile.hasValidWarp()) {
+                        FilterChip(
+                            selected = profile.preferredServerTag == OutboundChannel.WARP.outboundTag,
+                            onClick = { vm.selectPreferredServer(OutboundChannel.WARP.outboundTag) },
+                            label = { Text("WARP", fontSize = 11.sp) },
+                        )
+                    }
+                    if (profile.hasValidWorker()) {
+                        FilterChip(
+                            selected = profile.preferredServerTag == OutboundChannel.WORKER.outboundTag,
+                            onClick = { vm.selectPreferredServer(OutboundChannel.WORKER.outboundTag) },
+                            label = { Text("Worker", fontSize = 11.sp) },
+                        )
+                    }
+                }
+            }
+        }
+
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val activePreset =
+                    CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.firstOrNull {
+                        it.host.equals(profile.smartDns.dohHost, ignoreCase = true)
+                    }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("DNS (без Cloudflare)", fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     Text(
-                        "Чистых релеев: ${profile.extraWorkerRelays.size} • Польз. серверов: ${profile.customServers.size}",
-                        fontSize = 11.sp,
+                        activePreset?.title ?: profile.smartDns.dohHost.ifBlank { "не задан" },
+                        fontSize = 10.sp,
                         color = RoadShieldMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text("Сменить →", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.forEach { preset ->
+                        FilterChip(
+                            selected = profile.smartDns.dohHost.equals(preset.host, ignoreCase = true),
+                            onClick = { vm.updateSmartDns(preset.host) },
+                            label = { Text(preset.title.substringBefore(" "), fontSize = 10.sp) },
+                        )
+                    }
+                }
             }
         }
 

@@ -45,6 +45,10 @@ object VpnRuntime {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs
 
+    fun setChannel(channel: String) {
+        _activeChannel.value = channel
+    }
+
     fun setState(newState: ConnectionState) {
         _state.value = newState
         if (newState == ConnectionState.CONNECTED) {

@@ -79,8 +79,10 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.ConnectException
 import java.net.InetAddress
@@ -268,7 +270,7 @@ class RoadShieldRepository(
         return RoadShieldProfile(
             warp = WarpConfig(privateKey = "", ipv6Address = ""),
             worker = WorkerConfig(),
-            smartDns = SmartDnsConfig(dohHost = "dns.google"),
+            smartDns = SmartDnsConfig(dohHost = "dns.comss.one"),
             hotspot =
                 HotspotConfig(
                     phoneIp = "192.168.43.1",
@@ -1043,11 +1045,94 @@ class RoadShieldRepository(
     }
 
     fun selectPreferredServer(tag: String) {
-        updateProfile(if (tag.isBlank()) "Маршрут: Авто (лучший сервер)" else "Выбран маршрут: $tag") {
-            it.copy(preferredServerTag = tag)
+        val normalized = if (tag.isBlank() || tag.equals("auto", ignoreCase = true)) "auto" else tag.trim()
+        val current = _profile.value
+        val display =
+            when (normalized) {
+                "auto" -> "Авто (лучший сервер)"
+                OutboundChannel.WARP.outboundTag -> "WARP + AmneziaWG"
+                OutboundChannel.WORKER.outboundTag -> "Cloudflare Worker"
+                else ->
+                    CleanServerCatalog.WORKER_RELAYS.firstOrNull { it.outboundTag == normalized }?.let { "Worker • ${it.name}" }
+                        ?: current.customServers.firstOrNull { it.outboundTag == normalized }?.let { "${it.name} (${it.protocol.badge})" }
+                        ?: normalized
+            }
+        updateProfile(null) { it.copy(preferredServerTag = normalized) }
+        if (VpnRuntime.state.value != ConnectionState.CONNECTED) {
+            _message.value = "Выбран маршрут: $display"
+            return
         }
-        if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-            connect()
+        scope.launch {
+            val switchedLive =
+                withContext(Dispatchers.IO) {
+                    val secret = current.clashApiSecret
+                    if (secret.isBlank()) return@withContext false
+                    val client =
+                        OkHttpClient
+                            .Builder()
+                            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+                            .readTimeout(2000, TimeUnit.MILLISECONDS)
+                            .build()
+                    val isWorker = normalized.startsWith("cf-worker-")
+                    val groups =
+                        if (normalized == "auto") {
+                            listOf(
+                                "telegram-out" to "primary-auto-out",
+                                "claude-out" to "primary-auto-out",
+                                "ai-general-out" to "primary-auto-out",
+                                "huggingface-out" to "non-worker-auto-out",
+                                "dev-cloud-out" to "non-worker-auto-out",
+                                "youtube-out" to "non-worker-auto-out",
+                                "media-travel-out" to "non-worker-auto-out",
+                            )
+                        } else {
+                            buildList {
+                                add("telegram-out" to normalized)
+                                add("claude-out" to normalized)
+                                add("ai-general-out" to normalized)
+                                add("huggingface-out" to normalized)
+                                add("dev-cloud-out" to normalized)
+                                if (!isWorker) {
+                                    add("youtube-out" to normalized)
+                                    add("media-travel-out" to normalized)
+                                }
+                            }
+                        }
+                    var coreOk = 0
+                    val mediaType = "application/json".toMediaType()
+                    for ((group, dest) in groups) {
+                        val body = """{"name":${json.encodeToString(dest)}}""".toRequestBody(mediaType)
+                        val req =
+                            Request
+                                .Builder()
+                                .url("http://127.0.0.1:9090/proxies/$group")
+                                .header("Authorization", "Bearer $secret")
+                                .put(body)
+                                .build()
+                        val ok = runCatching { client.newCall(req).execute().use { it.isSuccessful } }.getOrDefault(false)
+                        if (ok && group in setOf("telegram-out", "claude-out", "ai-general-out")) {
+                            coreOk++
+                        } else if (!ok && normalized == "auto" && dest == "non-worker-auto-out") {
+                            val fb = """{"name":"primary-auto-out"}""".toRequestBody(mediaType)
+                            val fbReq =
+                                Request
+                                    .Builder()
+                                    .url("http://127.0.0.1:9090/proxies/$group")
+                                    .header("Authorization", "Bearer $secret")
+                                    .put(fb)
+                                    .build()
+                            runCatching { client.newCall(fbReq).execute().use { it.isSuccessful } }
+                        }
+                    }
+                    coreOk >= 2
+                }
+            if (switchedLive) {
+                VpnRuntime.setChannel(display)
+                _message.value = "Переключено без обрыва: $display"
+            } else {
+                _message.value = "Переподключение на: $display"
+                connect()
+            }
         }
     }
 
@@ -1245,7 +1330,7 @@ class RoadShieldRepository(
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/1.4.1")
+                                .header("User-Agent", "RoadShield/1.4.2")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use
@@ -1303,12 +1388,17 @@ class RoadShieldRepository(
                     val limit = maxKeep.coerceIn(1, 20)
                     val selected = mutableListOf<Pair<CustomServerNode, ServerProbeStatus>>()
                     val bucketCounts = mutableMapOf<String, Int>()
+                    val subnetCounts = mutableMapOf<String, Int>()
                     val overflow = mutableListOf<Pair<CustomServerNode, ServerProbeStatus>>()
+                    val ipv4Regex = Regex("""^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$""")
                     for (pair in alive) {
                         val key = "${pair.first.sourceFeed}:${pair.first.protocol.badge}"
                         val cnt = bucketCounts.getOrDefault(key, 0)
-                        if (cnt < 2 && selected.size < limit) {
+                        val subnet = ipv4Regex.matchEntire(pair.first.server)?.groupValues?.get(1)
+                        val sCnt = subnet?.let { subnetCounts.getOrDefault(it, 0) } ?: 0
+                        if (cnt < 2 && sCnt < 2 && selected.size < limit) {
                             bucketCounts[key] = cnt + 1
+                            if (subnet != null) subnetCounts[subnet] = sCnt + 1
                             selected += pair
                         } else {
                             overflow += pair
@@ -1555,11 +1645,23 @@ class RoadShieldRepository(
                 .removePrefix("https://")
                 .removePrefix("http://")
                 .trimEnd('/')
-        if (host.isBlank()) {
-            _message.value = "Укажите DoH-хост Smart DNS"
+        val smart = SmartDnsConfig(dohHost = host)
+        val problems = smart.validate()
+        if (problems.isNotEmpty()) {
+            _message.value = "Smart DNS: ${problems.first()}"
             return
         }
-        updateProfile("Smart DNS: $host") { it.copy(smartDns = SmartDnsConfig(dohHost = host)) }
+        val title =
+            CleanServerCatalog.CLEAN_SMART_DNS_PRESETS
+                .firstOrNull { it.host.equals(host, ignoreCase = true) }
+                ?.title ?: host
+        val connected = VpnRuntime.state.value == ConnectionState.CONNECTED
+        updateProfile(if (connected) "DNS переключён на $title — перезапуск туннеля" else "Smart DNS: $title") {
+            it.copy(smartDns = smart)
+        }
+        if (connected) {
+            connect()
+        }
     }
 
     fun setExcludedPackage(

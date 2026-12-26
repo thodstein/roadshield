@@ -314,4 +314,46 @@ class ServerUriParserTest {
         assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.any { it.id == "igareck-white-cidr" })
         assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.any { it.host == "dns.comss.one" })
     }
+
+    @Test
+    fun `v142 decodes html-encoded amp, wires chosen DoH to dns-proxy, adds compact feeds and RU direct services`() {
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val ampUri =
+            "vless://$id@198.51.100.77:443?security=reality&amp;type=tcp&amp;sni=www.microsoft.com&amp;pbk=KEYAMP&amp;flow=xtls-rprx-vision#LT%20Amp"
+        val parsed = ServerUriParser.parse(ampUri).getOrThrow()
+        assertEquals(ServerProtocol.VLESS_REALITY, parsed.protocol)
+        assertEquals("KEYAMP", parsed.publicKey)
+        assertEquals("www.microsoft.com", parsed.sni)
+
+        val compactNode = parsed.copy(sourceFeed = "slxkware-white")
+        val noisyNode = parsed.copy(port = 80, sourceFeed = "kort0881-vless")
+        assertTrue(ServerQualityScorer.score(compactNode, 100) > ServerQualityScorer.score(noisyNode, 100))
+
+        assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.any { it.id == "slxkware-white" })
+        assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.any { it.id == "zieng-vless" })
+        assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.any { it.host == "freedns.controld.com" })
+        assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.any { it.host == "anycast.uncensoreddns.org" })
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker = WorkerConfig(),
+                smartDns = SmartDnsConfig(dohHost = "dns.comss.one"),
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(compactNode),
+            )
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        val dnsProxy = dnsServers.first { it["tag"]!!.jsonPrimitive.content == "dns-proxy" }
+        assertEquals("dns.comss.one", dnsProxy["server"]!!.jsonPrimitive.content)
+
+        val rules = root["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(
+            rules.any {
+                it["outbound"]?.jsonPrimitive?.content == "direct-out" &&
+                    it["domain_suffix"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "yandex.net" } == true
+            },
+        )
+    }
 }

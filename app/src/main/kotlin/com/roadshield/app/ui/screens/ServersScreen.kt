@@ -1,6 +1,7 @@
 package com.roadshield.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -215,7 +216,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                     Surface(
                         color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f) else MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().clickable { vm.selectPreferredServer(node.outboundTag) },
                     ) {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -279,13 +280,29 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 if (node.verifiedClaude) MiniBadge("Claude")
                                 if (node.verifiedTelegram) MiniBadge("TG")
                                 if (node.verifiedYoutube) MiniBadge("YT")
-                                IconButton(onClick = { vm.selectPreferredServer(node.outboundTag) }, modifier = Modifier.size(28.dp)) {
-                                    Icon(
-                                        Icons.Default.Check,
-                                        contentDescription = "Выбрать",
-                                        tint = if (isSelected) RoadShieldGreen else RoadShieldMuted,
-                                        modifier = Modifier.size(16.dp),
-                                    )
+                                if (isSelected) {
+                                    Surface(
+                                        color = RoadShieldGreen.copy(alpha = 0.22f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.padding(end = 4.dp),
+                                    ) {
+                                        Text(
+                                            "Активен",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = RoadShieldGreen,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                } else {
+                                    IconButton(onClick = { vm.selectPreferredServer(node.outboundTag) }, modifier = Modifier.size(28.dp)) {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = "Выбрать",
+                                            tint = RoadShieldMuted,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
                                 }
                                 Switch(checked = node.enabled, onCheckedChange = { vm.toggleCustomServer(node.id, it) })
                                 IconButton(onClick = { vm.removeCustomServer(node.id) }, modifier = Modifier.size(28.dp)) {

@@ -292,7 +292,7 @@ export default function App() {
   const [edgePings, setEdgePings] = useState<ServerPing[]>([]);
   const [pings, setPings] = useState<Record<string, ServerPing>>({});
   const [catalog, setCatalog] = useState<CleanCatalog>({ relays: [], edge_ips: [], smart_dns: [], subscriptions: [] });
-  const [selectedFeeds, setSelectedFeeds] = useState<string[]>(["igareck-white-cidr", "igareck-black", "igareck-mobile", "zieng-lite", "barry-far-trojan"]);
+  const [selectedFeeds, setSelectedFeeds] = useState<string[]>(["slxkware-white", "zieng-vless", "igareck-mobile", "igareck-black", "zieng-lite", "barry-far-trojan"]);
   const [customSubUrl, setCustomSubUrl] = useState("");
   const [dpiOnly, setDpiOnly] = useState(true);
   const [showWorkerDrawer, setShowWorkerDrawer] = useState(false);
@@ -326,6 +326,7 @@ export default function App() {
   const [showProcesses, setShowProcesses] = useState(false);
   const [runningProcesses, setRunningProcesses] = useState<string[]>([]);
   const [procFilter, setProcFilter] = useState("");
+  const [smartDnsPings, setSmartDnsPings] = useState<Record<string, ServerPing>>({});
   const [showSyncQr, setShowSyncQr] = useState(false);
 
   const parseLoadedProfile = useCallback((raw: string, prev: ProfileForm): ProfileForm => {
@@ -665,9 +666,33 @@ export default function App() {
 
   const selectPreferred = (tag: string) =>
     run("Выбор узла", async () => {
-      const next = { ...profile, preferred_server_tag: tag };
-      if (profileSaved) await persistProfile(next, tag ? `Выбран узел: ${tag}` : "Выбран авто-режим");
-      else setProfile(next);
+      const normalized = !tag || tag === "auto" ? "auto" : tag;
+      const msg = await invoke<string>("select_active_server", { tag: normalized });
+      setProfile((prev) => ({ ...prev, preferred_server_tag: normalized }));
+      setMessage(msg);
+      await refresh();
+      if (status.running) {
+        const px = await invoke<{ primary_now?: string; non_worker_now?: string; huggingface_now?: string; claude_now?: string }>("get_clash_proxies");
+        setClashProxies(px);
+      }
+    });
+
+  const selectSmartDns = (host: string) =>
+    run("Smart DNS", async () => {
+      const msg = await invoke<string>("select_smart_dns", { host });
+      setProfile((prev) => ({ ...prev, smart_dns_host: host }));
+      setMessage(msg);
+      await refresh();
+    });
+
+  const runDnsProbe = () =>
+    run("Пинг DNS", async () => {
+      const list = await invoke<ServerPing[]>("probe_smart_dns_presets");
+      const map: Record<string, ServerPing> = {};
+      for (const item of list) map[item.tag] = item;
+      setSmartDnsPings(map);
+      const best = list.find((item) => item.reachable);
+      setMessage(best ? `Быстрейший DNS: ${best.tag} (${best.latency_ms} мс)` : "DNS-серверы не ответили");
     });
 
   const refreshLogs = () =>
@@ -729,7 +754,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-slate-500"}`} />
             </div>
             <p className="text-[10px] text-slate-400">
-              v1.4.1 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v1.4.2 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -881,6 +906,117 @@ export default function App() {
               <button type="button" onClick={() => void runAudit()} disabled={busy} className="rs-btn flex-1">
                 IP &amp; DNS
               </button>
+            </div>
+          </section>
+
+          <section className="rs-card flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">Выбор сервера</h2>
+              <button type="button" onClick={() => setTab("servers")} className="text-[10px] text-rs-accent">
+                Все ({profile.custom_servers.filter((n) => n.enabled).length}) →
+              </button>
+            </div>
+            <select
+              value={profile.preferred_server_tag || "auto"}
+              onChange={(e) => void selectPreferred(e.target.value)}
+              disabled={busy}
+              className="rs-input text-[11px]"
+            >
+              <option value="auto">Авто (urltest — лучший узел)</option>
+              {profile.custom_servers
+                .filter((n) => n.enabled)
+                .map((node) => {
+                  const tag = customTag(node.id);
+                  const lat = pings[tag]?.reachable ? pings[tag].latency_ms : (node.last_latency_ms ?? -1);
+                  const tier = tierForScore(node.quality_score ?? 0);
+                  const badges = [
+                    node.verified_hf ? "HF" : "",
+                    node.verified_claude ? "AI" : "",
+                    node.verified_telegram ? "TG" : "",
+                  ].filter(Boolean).join("/");
+                  return (
+                    <option key={node.id} value={tag}>
+                      [{tier}] {node.region ? `${node.region} • ` : ""}{node.name} ({node.grpc_service_name ? "REALITY gRPC" : node.http_upgrade ? "HTTPUPGRADE" : protocolBadge(node.protocol)}{lat >= 0 ? ` • ${lat}мс` : ""}{badges ? ` • ${badges}` : ""})
+                    </option>
+                  );
+                })}
+              <option value="warp-amnezia-out">WARP + AmneziaWG (UDP)</option>
+              <option value="cf-worker-vless-out">Cloudflare Worker (резерв)</option>
+              {catalog.relays
+                .filter((r) => profile.extra_worker_relays.includes(r.id))
+                .map((relay) => (
+                  <option key={relay.id} value={relay.outbound_tag}>
+                    Worker • {relay.region} {relay.name}
+                  </option>
+                ))}
+            </select>
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void selectPreferred("auto")}
+                className={`rounded-md px-2 py-0.5 text-[10px] transition ${
+                  !profile.preferred_server_tag || profile.preferred_server_tag === "auto"
+                    ? "bg-rs-accent font-semibold text-slate-950"
+                    : "border border-rs-border bg-rs-elevated text-slate-300"
+                }`}
+              >
+                Авто
+              </button>
+              {profile.custom_servers
+                .filter((n) => n.enabled)
+                .slice(0, 4)
+                .map((node) => {
+                  const tag = customTag(node.id);
+                  const active = profile.preferred_server_tag === tag || clashProxies.primary_now === tag;
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void selectPreferred(tag)}
+                      className={`max-w-[130px] truncate rounded-md px-2 py-0.5 text-[10px] transition ${
+                        active
+                          ? "bg-rs-green font-semibold text-slate-950"
+                          : "border border-rs-border bg-rs-elevated text-slate-300 hover:border-rs-accent/50"
+                      }`}
+                    >
+                      {node.region ? `${node.region} ` : ""}{node.name}
+                    </button>
+                  );
+                })}
+            </div>
+          </section>
+
+          <section className="rs-card flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">DNS (без Cloudflare)</h2>
+              <button type="button" onClick={() => setTab("settings")} className="text-[10px] text-rs-accent">
+                Все ({catalog.smart_dns.length}) →
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {(catalog.smart_dns.length > 0 ? catalog.smart_dns.slice(0, 8) : []).map((dns) => {
+                const active = profile.smart_dns_host.toLowerCase() === dns.host.toLowerCase();
+                const ping = smartDnsPings[dns.host];
+                return (
+                  <button
+                    key={dns.host}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void selectSmartDns(dns.host)}
+                    title={dns.description}
+                    className={`rounded-md border px-2 py-0.5 text-[9px] font-medium transition ${
+                      active
+                        ? "border-rs-accent bg-rs-accent text-slate-950 font-semibold"
+                        : "border-rs-border bg-rs-elevated text-slate-300 hover:border-rs-accent/50"
+                    }`}
+                  >
+                    {dns.title.split(" ")[0]}
+                    {ping?.reachable ? ` ${ping.latency_ms}мс` : ""}
+                  </button>
+                );
+              })}
             </div>
           </section>
 
@@ -1121,7 +1257,18 @@ export default function App() {
                       >
                         URI
                       </button>
-                      <button type="button" onClick={() => void selectPreferred(tag)} className="text-[11px] text-rs-green" title="Выбрать">✓</button>
+                      <button
+                        type="button"
+                        onClick={() => void selectPreferred(tag)}
+                        disabled={busy}
+                        className={`rounded px-2 py-0.5 text-[9px] font-semibold transition ${
+                          selected || clashProxies.primary_now === tag
+                            ? "bg-rs-green text-slate-950"
+                            : "bg-rs-accent/20 text-sky-200 hover:bg-rs-accent/35"
+                        }`}
+                      >
+                        {selected || clashProxies.primary_now === tag ? "Активен" : "Выбрать"}
+                      </button>
                       <button type="button" onClick={() => void removeServer(node.id)} className="text-[11px] text-rs-red" title="Удалить">✕</button>
                     </div>
                   </div>
@@ -1404,20 +1551,45 @@ export default function App() {
           </section>
 
           <section className="rs-card space-y-1.5">
-            <h2 className="text-xs font-semibold text-white">Smart DNS и прокси</h2>
-            <div className="flex flex-wrap gap-1">
-              {catalog.smart_dns.map((dns) => (
-                <button
-                  key={dns.host}
-                  type="button"
-                  onClick={() => setField("smart_dns_host", dns.host)}
-                  className={`rounded px-1.5 py-0.5 text-[9px] ${profile.smart_dns_host === dns.host ? "bg-rs-accent text-slate-950 font-semibold" : "bg-rs-elevated text-slate-300"}`}
-                >
-                  {dns.title}
-                </button>
-              ))}
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">Smart DNS (альтернативы Cloudflare)</h2>
+              <button type="button" onClick={() => void runDnsProbe()} disabled={busy} className="rs-btn py-0.5 text-[10px]">
+                Пинг DNS
+              </button>
             </div>
-            <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="DoH host" className="rs-input" />
+            <div className="flex flex-wrap gap-1">
+              {catalog.smart_dns.map((dns) => {
+                const active = profile.smart_dns_host.toLowerCase() === dns.host.toLowerCase();
+                const ping = smartDnsPings[dns.host];
+                return (
+                  <button
+                    key={dns.host}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void selectSmartDns(dns.host)}
+                    title={dns.description}
+                    className={`rounded border px-2 py-0.5 text-[9px] transition ${
+                      active
+                        ? "border-rs-accent bg-rs-accent text-slate-950 font-semibold"
+                        : "border-rs-border bg-rs-elevated text-slate-300 hover:border-rs-accent/50"
+                    }`}
+                  >
+                    {dns.title}
+                    {ping ? (ping.reachable ? ` • ${ping.latency_ms}мс` : " • ×") : ""}
+                  </button>
+                );
+              })}
+            </div>
+            {(() => {
+              const currentDns = catalog.smart_dns.find((d) => d.host.toLowerCase() === profile.smart_dns_host.toLowerCase());
+              return currentDns ? <p className="text-[9px] text-slate-400">{currentDns.description}</p> : null;
+            })()}
+            <div className="flex gap-1">
+              <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="Свой DoH host (например dns.comss.one)" className="rs-input flex-1" />
+              <button type="button" onClick={() => void selectSmartDns(profile.smart_dns_host)} disabled={busy} className="rs-btn-primary">
+                Применить
+              </button>
+            </div>
             <input type={showSecrets ? "text" : "password"} value={profile.clash_secret} onChange={(e) => setField("clash_secret", e.target.value)} placeholder="Clash API secret" className="rs-input font-mono" />
             <div className="flex gap-1">
               <input value={profile.hotspot_user} onChange={(e) => setField("hotspot_user", e.target.value)} placeholder="Proxy user" className="rs-input" />

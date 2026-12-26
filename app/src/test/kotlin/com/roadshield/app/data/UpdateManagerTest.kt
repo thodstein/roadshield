@@ -650,6 +650,23 @@ class UpdateManagerTest {
         assertEquals(listOf(10L), delays)
     }
 
+    @Test
+    fun `manifest codec accepts sizeBytes and publishedAt and rejects legacy size or updatedAt`() {
+        val validSha = "b".repeat(64)
+        val validJson =
+            """{"versionCode":14,"versionName":"1.4.2","apkUrl":"https://example.com/rs.apk","sha256":"$validSha","sizeBytes":1024,"notes":"ok","publishedAt":"2026-12-26T00:00:00Z"}"""
+        val parsed = UpdateManifestCodec.parse(validJson.toByteArray())
+        assertEquals(14, parsed.versionCode)
+        assertEquals(1024L, parsed.sizeBytes)
+        assertEquals("2026-12-26T00:00:00Z", parsed.publishedAt)
+
+        val invalidJson =
+            """{"versionCode":14,"versionName":"1.4.2","apkUrl":"https://example.com/rs.apk","sha256":"$validSha","size":1024,"notes":"bad","updatedAt":"2026-12-26T00:00:00Z"}"""
+        val thrown =
+            runCatching { UpdateManifestCodec.parse(invalidJson.toByteArray()) }.exceptionOrNull()
+        assertTrue(thrown is UpdateValidationException)
+    }
+
     private data class RecordedRequest(
         val requestLine: String,
         val headers: Map<String, String>,

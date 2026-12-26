@@ -435,7 +435,7 @@ object ServerUriParser {
     private fun parseQuery(rawQuery: String?): Map<String, String> {
         if (rawQuery.isNullOrBlank()) return emptyMap()
         val map = linkedMapOf<String, String>()
-        rawQuery.split('&').forEach { pair ->
+        rawQuery.replace("&amp;", "&").split('&').forEach { pair ->
             if (pair.isBlank()) return@forEach
             val sep = pair.indexOf('=')
             val key = if (sep >= 0) decode(pair.substring(0, sep)) else decode(pair)

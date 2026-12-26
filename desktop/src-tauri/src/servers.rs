@@ -346,42 +346,88 @@ pub const CLEAN_CLOUDFLARE_EDGE_IPS: &[&str] = &[
 pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
     SmartDnsPreset {
         host: "dns.comss.one",
-        title: "Comss Smart DNS (AI Unblock)",
+        title: "Comss AI Unblock",
         description: "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare",
     },
     SmartDnsPreset {
+        host: "freedns.controld.com",
+        title: "Control D (Чистый)",
+        description: "Независимый канадский DoH без логов (HTTP/2 200)",
+    },
+    SmartDnsPreset {
+        host: "dns.quad9.net",
+        title: "Quad9 (Швейцария)",
+        description: "Швейцарский некоммерческий DNS с защитой от угроз",
+    },
+    SmartDnsPreset {
+        host: "anycast.uncensoreddns.org",
+        title: "UncensoredDNS",
+        description: "Независимый датский DoH без цензуры и логов",
+    },
+    SmartDnsPreset {
+        host: "dns.switch.ch",
+        title: "SWITCH (Швейцария)",
+        description: "Швейцарский академический DoH без логов",
+    },
+    SmartDnsPreset {
+        host: "dnsforge.de",
+        title: "DNSForge (Германия)",
+        description: "Немецкий независимый DoH с блокировкой рекламы",
+    },
+    SmartDnsPreset {
+        host: "dns.mullvad.net",
+        title: "Mullvad DNS",
+        description: "Шведский zero-log DoH (через туннель)",
+    },
+    SmartDnsPreset {
         host: "unfiltered.adguard-dns.com",
-        title: "AdGuard Unfiltered DoH",
-        description: "Чистый независимый резолвер без фильтрации",
+        title: "AdGuard Чистый",
+        description: "Независимый DoH без фильтрации (через туннель)",
+    },
+    SmartDnsPreset {
+        host: "dns.adguard-dns.com",
+        title: "AdGuard AdBlock",
+        description: "Блокировка рекламы и трекеров (через туннель)",
+    },
+    SmartDnsPreset {
+        host: "doh.dns.sb",
+        title: "DNS.SB (Европа)",
+        description: "Независимый европейский zero-log DoH (через туннель)",
     },
     SmartDnsPreset {
         host: "dns.google",
         title: "Google DoH",
-        description: "Стабильный глобальный DoH",
+        description: "Стабильный глобальный резерв",
+    },
+    SmartDnsPreset {
+        host: "dns.nextdns.io",
+        title: "NextDNS",
+        description: "Облачный DoH с низкой задержкой",
     },
     SmartDnsPreset {
         host: "1.1.1.1",
-        title: "Cloudflare DoH",
-        description: "Быстрый anycast DNS",
-    },
-    SmartDnsPreset {
-        host: "dns.quad9.net",
-        title: "Quad9 DoH",
-        description: "Фильтрация вредоносных доменов",
-    },
-    SmartDnsPreset {
-        host: "dns.adguard-dns.com",
-        title: "AdGuard DoH",
-        description: "Блокировка рекламы и трекеров",
-    },
-    SmartDnsPreset {
-        host: "freedns.controld.com",
-        title: "ControlD DoH",
-        description: "Чистый резервный резолвер",
+        title: "Cloudflare (резерв)",
+        description: "Резервный anycast DNS",
     },
 ];
 
 pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
+    SubscriptionSourcePreset {
+        id: "slxkware-white",
+        name: "White Reality RU (компактный)",
+        region: "RU-WL",
+        url: "https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt",
+        description: "Компактный не перегруженный список VLESS Reality для белых списков",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "zieng-vless",
+        name: "Curated Reality (топ)",
+        region: "EU/WL",
+        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
+        description: "Минимальный отборный пул Reality без наплыва",
+        protocols: "REALITY",
+    },
     SubscriptionSourcePreset {
         id: "igareck-white-cidr",
         name: "Белые списки RU (Поезда/Моб.)",
@@ -445,6 +491,14 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         url: "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
         description: "Большой пул Trojan TLS напрямую без Workers",
         protocols: "TROJAN TLS",
+    },
+    SubscriptionSourcePreset {
+        id: "kort0881-vless",
+        name: "RU Daily Reality Pool",
+        region: "RU/GLOBAL",
+        url: "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/output/vless.txt",
+        description: "Ежедневная проверка из РФ (опциональный большой пул)",
+        protocols: "REALITY",
     },
 ];
 
@@ -516,6 +570,15 @@ pub fn score_node(node: &CustomServerNode, rtt_ms: i64) -> u8 {
     }
     if node.verified_youtube {
         points += 2;
+    }
+    if matches!(
+        node.source_feed.as_str(),
+        "custom" | "manual" | "slxkware-white" | "zieng-vless" | "igareck-mobile" | "igareck-white-cidr"
+    ) {
+        points += 5;
+    }
+    if matches!(node.port, 80 | 8080 | 2052 | 2082 | 2086 | 2095) {
+        points -= 8;
     }
     points.clamp(0, 100) as u8
 }
@@ -892,7 +955,8 @@ fn split_uri_parts(after_scheme: &str) -> (&str, &str, &str) {
 
 fn parse_query(query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for pair in query.split('&') {
+    let normalized = query.replace("&amp;", "&");
+    for pair in normalized.split('&') {
         if pair.is_empty() {
             continue;
         }
@@ -1571,7 +1635,7 @@ pub fn fetch_subscription_nodes(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
-        .user_agent("RoadShield-Desktop/1.4.1")
+        .user_agent("RoadShield-Desktop/1.4.2")
         .build();
     let resp = agent
         .get(url)
@@ -1671,12 +1735,26 @@ pub fn discover_and_vet_candidates(
     let limit = max_keep.clamp(1, 20);
     let mut selected: Vec<CustomServerNode> = Vec::new();
     let mut bucket_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut subnet_counts: HashMap<String, usize> = HashMap::new();
     let mut overflow: Vec<CustomServerNode> = Vec::new();
+    let subnet_key = |host: &str| -> Option<String> {
+        let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
+        let o = ip.octets();
+        Some(format!("{}.{}.{}", o[0], o[1], o[2]))
+    };
     for node in alive {
         let bucket = (node.source_feed.clone(), node.protocol.badge().to_string());
-        let count = bucket_counts.entry(bucket).or_insert(0);
-        if *count < 2 && selected.len() < limit {
-            *count += 1;
+        let b_cnt = *bucket_counts.get(&bucket).unwrap_or(&0);
+        let sub_key = subnet_key(&node.server);
+        let s_cnt = sub_key
+            .as_ref()
+            .map(|k| *subnet_counts.get(k).unwrap_or(&0))
+            .unwrap_or(0);
+        if b_cnt < 2 && s_cnt < 2 && selected.len() < limit {
+            bucket_counts.insert(bucket, b_cnt + 1);
+            if let Some(k) = sub_key {
+                subnet_counts.insert(k, s_cnt + 1);
+            }
             selected.push(node);
         } else {
             overflow.push(node);

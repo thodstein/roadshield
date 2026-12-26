@@ -1733,6 +1733,256 @@ async fn switch_clash_proxy(
     .map_err(|e| format!("switch failed: {e}"))?
 }
 
+fn is_tunnel_running_now(state: &SidecarState) -> bool {
+    let local_running = state
+        .child
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            let alive = g.as_mut().and_then(|c| c.try_wait().ok().map(|s| s.is_none())).unwrap_or(false);
+            if !alive {
+                *g = None;
+            }
+            Some(alive)
+        })
+        .unwrap_or(false);
+    if local_running {
+        return true;
+    }
+    service_reply("TUNNEL_STATUS")
+        .and_then(Result::ok)
+        .and_then(|v| v.get("running").and_then(|r| r.as_bool()))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn select_smart_dns(state: State<'_, SidecarState>, host: String) -> Result<String, String> {
+    let clean = host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    if clean.is_empty()
+        || clean.len() > 160
+        || clean.starts_with('/')
+        || clean.chars().any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '&'))
+    {
+        return Err(format!("Некорректный DoH-хост: {host}"));
+    }
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    profile.smart_dns_host = clean.clone();
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+
+    let was_running = is_tunnel_running_now(state.inner());
+    let title = servers::CLEAN_SMART_DNS_PRESETS
+        .iter()
+        .find(|p| p.host.eq_ignore_ascii_case(&clean))
+        .map(|p| p.title)
+        .unwrap_or(clean.as_str());
+    if was_running {
+        if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+            if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let _ = service_reply("TUNNEL_STOP");
+            }
+        }
+        if let Ok(mut guard) = state.child.lock() {
+            let _ = stop_locked(&mut guard, state.inner());
+        }
+        let _ = do_toggle(state.inner())?;
+        Ok(format!("DNS переключён на {title} ({clean})"))
+    } else {
+        Ok(format!("Выбран DNS: {title} ({clean})"))
+    }
+}
+
+#[tauri::command]
+async fn probe_smart_dns_presets(state: State<'_, SidecarState>) -> Result<Vec<servers::ServerPing>, String> {
+    let tunnel_running = is_tunnel_running_now(state.inner());
+    let proxy_port = state.mixed_port.load(Ordering::Relaxed);
+    let (user, pass) = if tunnel_running {
+        resolve_proxy_credentials(None, None)
+    } else {
+        (None, None)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut results: Vec<servers::ServerPing> = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = servers::CLEAN_SMART_DNS_PRESETS
+                .iter()
+                .map(|preset| {
+                    let host = preset.host;
+                    let u = user.clone();
+                    let p = pass.clone();
+                    scope.spawn(move || {
+                        let domain = host.split('/').next().unwrap_or(host);
+                        if tunnel_running {
+                            let url = if host.contains('/') {
+                                format!("https://{host}")
+                            } else {
+                                format!("https://{host}/dns-query")
+                            };
+                            let started = Instant::now();
+                            let ok = diagnostics::fetch_srs_through_tunnel_on_port(
+                                proxy_port,
+                                u.as_deref(),
+                                p.as_deref(),
+                                &url,
+                            );
+                            let rtt = started.elapsed().as_millis() as i64;
+                            match ok {
+                                Ok(_) => servers::ServerPing {
+                                    tag: host.to_string(),
+                                    reachable: true,
+                                    latency_ms: rtt,
+                                    detail: format!("{rtt} мс"),
+                                },
+                                Err(err) if err.contains("400") || err.contains("405") || err.contains("415") || err.contains("505") => {
+                                    servers::ServerPing {
+                                        tag: host.to_string(),
+                                        reachable: true,
+                                        latency_ms: rtt,
+                                        detail: format!("{rtt} мс (DoH OK)"),
+                                    }
+                                }
+                                Err(_) => {
+                                    let mut tcp = servers::probe_tcp(domain, 443, 2500);
+                                    tcp.tag = host.to_string();
+                                    tcp
+                                }
+                            }
+                        } else {
+                            let mut tcp = servers::probe_tcp(domain, 443, 2500);
+                            tcp.tag = host.to_string();
+                            tcp
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Ok(item) = h.join() {
+                    results.push(item);
+                }
+            }
+        });
+        results.sort_by(|a, b| {
+            b.reachable
+                .cmp(&a.reachable)
+                .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+        });
+        results
+    })
+    .await
+    .map_err(|e| format!("dns probe failed: {e}"))
+}
+
+#[tauri::command]
+async fn select_active_server(state: State<'_, SidecarState>, tag: String) -> Result<String, String> {
+    let normalized = if tag.trim().is_empty() || tag.trim().eq_ignore_ascii_case("auto") {
+        "auto".to_string()
+    } else {
+        tag.trim().to_string()
+    };
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    profile.preferred_server_tag = normalized.clone();
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+
+    let display = if normalized == "auto" {
+        "Авто (urltest)".to_string()
+    } else if normalized == "warp-amnezia-out" {
+        "WARP + AmneziaWG".to_string()
+    } else if normalized == "cf-worker-vless-out" {
+        "Cloudflare Worker".to_string()
+    } else if let Some(relay) = servers::CLEAN_RELAYS.iter().find(|r| r.outbound_tag == normalized) {
+        format!("Worker • {}", relay.name)
+    } else if let Some(node) = profile.custom_servers.iter().find(|n| n.outbound_tag() == normalized) {
+        format!("{} ({})", node.name, node.protocol.badge())
+    } else {
+        normalized.clone()
+    };
+
+    if !is_tunnel_running_now(state.inner()) {
+        return Ok(format!("Выбран сервер: {display}"));
+    }
+
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = profile.clash_secret.clone();
+    let target = normalized.clone();
+    let switched_live = tauri::async_runtime::spawn_blocking(move || -> bool {
+        if secret.is_empty() {
+            return false;
+        }
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+        let is_worker = target.starts_with("cf-worker-");
+        let groups: Vec<(&str, &str)> = if target == "auto" {
+            vec![
+                ("telegram-out", "primary-auto-out"),
+                ("claude-out", "primary-auto-out"),
+                ("ai-general-out", "primary-auto-out"),
+                ("huggingface-out", "non-worker-auto-out"),
+                ("dev-cloud-out", "non-worker-auto-out"),
+                ("youtube-out", "non-worker-auto-out"),
+                ("media-travel-out", "non-worker-auto-out"),
+            ]
+        } else {
+            let mut g = vec![
+                ("telegram-out", target.as_str()),
+                ("claude-out", target.as_str()),
+                ("ai-general-out", target.as_str()),
+                ("huggingface-out", target.as_str()),
+                ("dev-cloud-out", target.as_str()),
+            ];
+            if !is_worker {
+                g.push(("youtube-out", target.as_str()));
+                g.push(("media-travel-out", target.as_str()));
+            }
+            g
+        };
+        let mut core_ok = 0usize;
+        for (group, dest) in groups {
+            let url = format!("http://127.0.0.1:{clash_port}/proxies/{group}");
+            let res = agent
+                .put(&url)
+                .set("Authorization", &format!("Bearer {secret}"))
+                .send_json(serde_json::json!({ "name": dest }));
+            if res.is_ok() {
+                if matches!(group, "telegram-out" | "claude-out" | "ai-general-out") {
+                    core_ok += 1;
+                }
+            } else if target == "auto" && dest == "non-worker-auto-out" {
+                let _ = agent
+                    .put(&url)
+                    .set("Authorization", &format!("Bearer {secret}"))
+                    .send_json(serde_json::json!({ "name": "primary-auto-out" }));
+            }
+        }
+        core_ok >= 2
+    })
+    .await
+    .unwrap_or(false);
+
+    if switched_live {
+        if let Ok(mut ch) = state.active_channel.lock() {
+            *ch = display.clone();
+        }
+        update_tray_visual(state.inner(), "connected", &format!("RoadShield — {display}"));
+        Ok(format!("Переключено без обрыва: {display}"))
+    } else {
+        if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+            if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let _ = service_reply("TUNNEL_STOP");
+            }
+        }
+        if let Ok(mut guard) = state.child.lock() {
+            let _ = stop_locked(&mut guard, state.inner());
+        }
+        let _ = do_toggle(state.inner())?;
+        Ok(format!("Переподключено на: {display}"))
+    }
+}
+
 #[tauri::command]
 async fn retest_clash_urltest(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
     let clash_port = state.clash_port.load(Ordering::Relaxed);
@@ -2003,6 +2253,7 @@ fn get_core_logs(state: State<'_, SidecarState>) -> Vec<String> {
 
 #[tauri::command]
 async fn update_srs(
+    state: State<'_, SidecarState>,
     proxy_user: Option<String>,
     proxy_pass: Option<String>,
     target_dir: String,
@@ -2016,6 +2267,32 @@ async fn update_srs(
     {
         return Err("target_dir must be the relative 'rules' directory".into());
     }
+    let tunnel_running = {
+        let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
+        let local_running = match guard.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = None;
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            },
+            None => false,
+        };
+        if local_running {
+            true
+        } else {
+            service_reply("TUNNEL_STATUS")
+                .and_then(Result::ok)
+                .and_then(|v| v.get("running").and_then(|r| r.as_bool()))
+                .unwrap_or(false)
+        }
+    };
+    if !tunnel_running {
+        return Err("Обновление баз .srs доступно только при подключённом VPN".into());
+    }
+    let proxy_port = state.mixed_port.load(Ordering::Relaxed);
     let rules_dir = find_sidecar()
         .and_then(|sidecar| sidecar.parent().map(|parent| parent.join("rules")))
         .filter(|candidate| candidate.is_dir())
@@ -2033,7 +2310,7 @@ async fn update_srs(
         diagnostics::update_srs(
             &rules_dir,
             &manifest.artifacts,
-            |url| diagnostics::fetch_srs_through_tunnel(user.as_deref(), pass.as_deref(), url),
+            |url| diagnostics::fetch_srs_through_tunnel_on_port(proxy_port, user.as_deref(), pass.as_deref(), url),
             now,
         )
     })
@@ -2539,6 +2816,9 @@ pub fn run() {
             get_clash_proxies,
             switch_clash_proxy,
             retest_clash_urltest,
+            select_smart_dns,
+            probe_smart_dns_presets,
+            select_active_server,
             get_autostart_enabled,
             set_autostart_enabled,
             install_or_update_core_service

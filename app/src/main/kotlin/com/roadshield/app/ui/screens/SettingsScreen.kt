@@ -248,6 +248,11 @@ fun SettingsScreen(
                         )
                     }
                 }
+                CleanServerCatalog.CLEAN_SMART_DNS_PRESETS
+                    .firstOrNull { it.host.equals(smartDnsHost, ignoreCase = true) }
+                    ?.let { preset ->
+                        Text(preset.description, fontSize = 11.sp, color = RoadShieldMuted)
+                    }
                 OutlinedTextField(
                     value = smartDnsHost,
                     onValueChange = { smartDnsHost = it },

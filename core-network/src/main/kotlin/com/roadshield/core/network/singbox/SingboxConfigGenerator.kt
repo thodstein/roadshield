@@ -58,7 +58,7 @@ class SingboxConfigGenerator(
         require(problems.isEmpty()) { "Invalid RoadShield runtime profile: ${problems.joinToString("; ")}" }
         val effectiveProfile =
             if (profile.smartDns.dohHost.isBlank()) {
-                profile.copy(smartDns = SmartDnsConfig(dohHost = "dns.google"))
+                profile.copy(smartDns = SmartDnsConfig(dohHost = "dns.comss.one"))
             } else {
                 profile
             }
@@ -93,11 +93,17 @@ class SingboxConfigGenerator(
 
     private fun buildRuntimeDns(profile: RoadShieldProfile): JsonObject =
         buildJsonObject {
+            val proxyDnsUrl =
+                if (profile.smartDns.dohHost.isBlank()) {
+                    "https://freedns.controld.com/dns-query"
+                } else {
+                    profile.smartDns.dohUrl
+                }
             putJsonArray("servers") {
                 add(
                     buildJsonObject {
                         put("tag", "dns-proxy")
-                        put("address", "https://1.1.1.1/dns-query")
+                        put("address", proxyDnsUrl)
                         put("address_resolver", "dns-bootstrap")
                         put("strategy", "prefer_ipv4")
                         put("detour", "primary-auto-out")
@@ -115,7 +121,7 @@ class SingboxConfigGenerator(
                 add(
                     buildJsonObject {
                         put("tag", "dns-smart-ai")
-                        put("address", profile.smartDns.dohUrl)
+                        put("address", proxyDnsUrl)
                         put("address_resolver", "dns-bootstrap")
                         put("strategy", "prefer_ipv4")
                         put("detour", "direct-out")
@@ -153,7 +159,9 @@ class SingboxConfigGenerator(
                 }
                 add(
                     buildJsonObject {
-                        putJsonArray("domain_suffix") { ServiceDomains.DIRECT_TLDS.forEach { add(it) } }
+                        putJsonArray("domain_suffix") {
+                            (ServiceDomains.DIRECT_TLDS + ServiceDomains.DIRECT_RU_SERVICES).forEach { add(it) }
+                        }
                         put("server", "dns-direct")
                     },
                 )
@@ -214,7 +222,9 @@ class SingboxConfigGenerator(
                 }
                 add(
                     buildJsonObject {
-                        putJsonArray("domain_suffix") { ServiceDomains.DIRECT_TLDS.forEach { add(it) } }
+                        putJsonArray("domain_suffix") {
+                            (ServiceDomains.DIRECT_TLDS + ServiceDomains.DIRECT_RU_SERVICES).forEach { add(it) }
+                        }
                         put("outbound", "direct-out")
                     },
                 )

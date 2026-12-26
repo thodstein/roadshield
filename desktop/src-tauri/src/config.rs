@@ -154,6 +154,38 @@ pub const AI_EXTENDED_DOMAINS: &[&str] = &[
     "fal.run",
     "kaggle.com",
     "wandb.ai",
+    "lmarena.ai",
+    "lmsys.org",
+    "v0.app",
+    "zed.dev",
+    "cline.bot",
+    "manus.im",
+    "genspark.ai",
+    "you.com",
+    "phind.com",
+    "kagi.com",
+    "qwen.ai",
+    "kimi.ai",
+    "moonshot.ai",
+    "minimax.io",
+    "gamma.app",
+    "heygen.com",
+    "klingai.com",
+    "recraft.ai",
+    "leonardo.ai",
+    "freepik.com",
+    "blackforestlabs.ai",
+    "elevenlabs.com",
+    "cartesia.ai",
+    "modal.com",
+    "runpod.io",
+    "vast.ai",
+    "deepinfra.com",
+    "novita.ai",
+    "chutes.ai",
+    "glama.ai",
+    "smithery.ai",
+    "mcp.so",
 ];
 pub const DEV_CLOUD_DOMAINS: &[&str] = &[
     "jetbrains.com",
@@ -203,6 +235,41 @@ pub const DEV_CLOUD_DOMAINS: &[&str] = &[
     "stackoverflow.com",
     "medium.com",
     "dev.to",
+    "npmjs.org",
+    "npmjs.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "crates.io",
+    "pkg.go.dev",
+    "proxy.golang.org",
+    "ghcr.io",
+    "gcr.io",
+    "quay.io",
+    "k8s.io",
+    "gradle.org",
+    "maven.org",
+    "flutter.dev",
+    "pub.dev",
+    "dart.dev",
+    "rust-lang.org",
+    "rustup.rs",
+    "nodejs.org",
+    "brew.sh",
+    "nixos.org",
+    "ngrok.com",
+    "ngrok.io",
+    "tailscale.com",
+    "zerotier.com",
+    "esm.sh",
+    "unpkg.com",
+    "jsdelivr.net",
+    "cdnjs.cloudflare.com",
+    "codepen.io",
+    "codesandbox.io",
+    "console.cloud.google.com",
+    "cloud.google.com",
+    "console.firebase.google.com",
+    "developer.android.com",
 ];
 pub const PRODUCTIVITY_DOMAINS: &[&str] = &[
     "notion.so",
@@ -234,6 +301,31 @@ pub const PRODUCTIVITY_DOMAINS: &[&str] = &[
     "overleaf.com",
     "adobe.com",
     "autodesk.com",
+    "wikipedia.org",
+    "wikimedia.org",
+    "archive.org",
+    "archive.ph",
+    "arxiv.org",
+    "coursera.org",
+    "udemy.com",
+    "duolingo.com",
+    "raycast.com",
+    "arc.net",
+    "brave.com",
+    "mozilla.org",
+    "bitwarden.com",
+    "zoom.us",
+    "zoom.com",
+    "meet.jit.si",
+    "webex.com",
+    "todoist.com",
+    "ticktick.com",
+    "evernote.com",
+    "craft.do",
+    "readwise.io",
+    "raindrop.io",
+    "feedly.com",
+    "inoreader.com",
 ];
 pub const SOCIAL_COMM_DOMAINS: &[&str] = &[
     "discord.com",
@@ -266,6 +358,23 @@ pub const SOCIAL_COMM_DOMAINS: &[&str] = &[
     "redditmedia.com",
     "patreon.com",
     "substack.com",
+    "threads.com",
+    "bsky.app",
+    "bsky.social",
+    "mastodon.social",
+    "matrix.org",
+    "element.io",
+    "pinterest.com",
+    "pinimg.com",
+    "tumblr.com",
+    "quora.com",
+    "tiktok.com",
+    "tiktokcdn.com",
+    "snapchat.com",
+    "kick.com",
+    "goodreads.com",
+    "letterboxd.com",
+    "imdb.com",
 ];
 pub const MEDIA_TRAVEL_DOMAINS: &[&str] = &[
     "spotify.com",
@@ -304,6 +413,58 @@ pub const MEDIA_TRAVEL_DOMAINS: &[&str] = &[
     "rome2rio.com",
     "omio.com",
     "trainline.com",
+    "deezer.com",
+    "audible.com",
+    "disneyplus.com",
+    "hulu.com",
+    "max.com",
+    "primevideo.com",
+    "paramountplus.com",
+    "gog.com",
+    "itch.io",
+    "ea.com",
+    "ubisoft.com",
+    "battle.net",
+    "riotgames.com",
+    "playstation.com",
+    "xbox.com",
+    "nintendo.com",
+    "nexusmods.com",
+    "curseforge.com",
+    "modrinth.com",
+    "flightaware.com",
+    "kayak.com",
+    "momondo.com",
+    "kiwi.com",
+    "hotels.com",
+    "hostelworld.com",
+    "getyourguide.com",
+    "klook.com",
+    "viator.com",
+    "raileurope.com",
+    "eurail.com",
+    "seat61.com",
+    "organicmaps.app",
+    "komoot.com",
+    "strava.com",
+    "airalo.com",
+    "holafly.com",
+    "ubigi.com",
+];
+pub const DIRECT_RU_SERVICES: &[&str] = &[
+    "yandex.net",
+    "yandex.com",
+    "yastatic.net",
+    "vk.com",
+    "vk.me",
+    "userapi.com",
+    "vkuservideo.net",
+    "ozonusercontent.com",
+    "wbstatic.net",
+    "sberbank.com",
+    "2gis.com",
+    "avito.st",
+    "rutube.ru",
 ];
 pub const DIRECT_TLDS: &[&str] = &[".ru", ".xn--p1ai", ".su", ".by"];
 
@@ -1331,10 +1492,23 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
 /// Generates the sing-box config and migrates it to the current sing-box 1.15 schema used at runtime.
 /// Supports partial profiles (at least one valid channel), curated regional ProxyIP relays, and
 /// custom servers (VLESS Reality/WS, Hysteria2, Trojan, Shadowsocks, WireGuard/AWG).
+fn format_doh_url(host: &str) -> String {
+    let clean = host
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    if clean.contains('/') {
+        format!("https://{clean}")
+    } else {
+        format!("https://{clean}/dns-query")
+    }
+}
+
 pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     let mut effective = p.clone();
     if effective.smart_dns_host.trim().is_empty() || effective.smart_dns_host.contains('<') {
-        effective.smart_dns_host = "dns.google".into();
+        effective.smart_dns_host = "freedns.controld.com".into();
     }
     let warp_ok = effective.has_valid_warp();
     let worker_ok = effective.has_valid_worker();
@@ -1628,6 +1802,22 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     outbounds.push(json!({ "type": "block", "tag": block_tag }));
     value["outbounds"] = Value::Array(outbounds);
 
+    // Apply user-selected DoH resolver to both dns-proxy (tunneled) and dns-smart-ai (direct)
+    // so switching DNS actually changes runtime resolution instead of sticking to 1.1.1.1.
+    let selected_doh_url = format_doh_url(&effective.smart_dns_host);
+    if let Some(servers) = value
+        .get_mut("dns")
+        .and_then(|d| d.get_mut("servers"))
+        .and_then(Value::as_array_mut)
+    {
+        for server in servers.iter_mut() {
+            let tag = server.get("tag").and_then(Value::as_str).unwrap_or("");
+            if tag == "dns-proxy" || tag == "dns-smart-ai" {
+                server["address"] = json!(selected_doh_url);
+            }
+        }
+    }
+
     // Add Hugging Face and enabled extended bypass packs to runtime DNS proxy rule and route rules
     // (keeping legacy generate_config untouched).
     let mut extra_dns_domains: Vec<&str> = Vec::new();
@@ -1648,6 +1838,15 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         extra_dns_domains.extend_from_slice(MEDIA_TRAVEL_DOMAINS);
     }
     if let Some(rules) = value.get_mut("dns").and_then(|d| d.get_mut("rules")).and_then(Value::as_array_mut) {
+        if let Some(direct_rule) = rules.iter_mut().find(|r| r.get("server").and_then(Value::as_str) == Some("dns-direct")) {
+            if let Some(list) = direct_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
+                for domain in DIRECT_RU_SERVICES {
+                    if !list.iter().any(|v| v.as_str() == Some(domain)) {
+                        list.push(json!(domain));
+                    }
+                }
+            }
+        }
         if let Some(proxy_rule) = rules.iter_mut().find(|r| r.get("server").and_then(Value::as_str) == Some("dns-proxy")) {
             if let Some(list) = proxy_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
                 for domain in extra_dns_domains {
@@ -1659,6 +1858,18 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         }
     }
     if let Some(rules) = value.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(Value::as_array_mut) {
+        if let Some(direct_rule) = rules.iter_mut().find(|r| {
+            r.get("outbound").and_then(Value::as_str) == Some("direct-out")
+                && r.get("domain_suffix").is_some()
+        }) {
+            if let Some(list) = direct_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
+                for domain in DIRECT_RU_SERVICES {
+                    if !list.iter().any(|v| v.as_str() == Some(domain)) {
+                        list.push(json!(domain));
+                    }
+                }
+            }
+        }
         let insert_at = rules
             .iter()
             .position(|r| r.get("outbound").and_then(Value::as_str) == Some("youtube-out"))
@@ -1996,11 +2207,22 @@ mod tests {
         assert_eq!(cfg["route"]["rule_set"], legacy["route"]["rule_set"]);
         let runtime_rules = cfg["route"]["rules"].as_array().expect("runtime rules");
         assert!(runtime_rules.iter().any(|r| r["outbound"] == "huggingface-out"));
-        let without_hf: Vec<&Value> = runtime_rules
+        let without_hf: Vec<Value> = runtime_rules
             .iter()
             .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
+            .map(|r| {
+                if r.get("outbound").and_then(Value::as_str) == Some("direct-out")
+                    && r.get("domain_suffix").is_some()
+                {
+                    let mut c = r.clone();
+                    c["domain_suffix"] = json!(DIRECT_TLDS);
+                    c
+                } else {
+                    r.clone()
+                }
+            })
             .collect();
-        let legacy_rules: Vec<&Value> = legacy["route"]["rules"].as_array().expect("legacy rules").iter().collect();
+        let legacy_rules: Vec<Value> = legacy["route"]["rules"].as_array().expect("legacy rules").to_vec();
         assert_eq!(without_hf, legacy_rules);
         assert_eq!(cfg["experimental"], legacy["experimental"]);
         assert_eq!(cfg["log"], legacy["log"]);
@@ -2020,7 +2242,7 @@ mod tests {
         assert!(servers.iter().all(|s| s.get("detour").and_then(Value::as_str) != Some("direct-out")));
         let proxy = server("dns-proxy");
         assert_eq!(proxy["type"], "https");
-        assert_eq!(proxy["server"], "1.1.1.1");
+        assert_eq!(proxy["server"], "dns.example.com");
         assert_eq!(proxy["path"], "/dns-query");
         assert_eq!(proxy["domain_resolver"], "dns-bootstrap");
         assert_eq!(proxy["detour"], "primary-auto-out");
@@ -2320,5 +2542,41 @@ mod tests {
                 && r["outbound"] == "ai-general-out"
         }));
         crate::service::validate_config_text(&text).expect("service validator must accept v1.4.0");
+    }
+
+    #[test]
+    fn runtime_config_v142_uses_selected_doh_and_direct_ru_services() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let amp = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.77:443?security=reality&amp;type=tcp&amp;sni=www.microsoft.com&amp;pbk=KEYAMP&amp;flow=xtls-rprx-vision#LT%20Amp"
+        ))
+        .expect("amp uri");
+        assert_eq!(amp.public_key, "KEYAMP");
+        assert_eq!(amp.sni, "www.microsoft.com");
+
+        let mut compact = amp.clone();
+        compact.source_feed = "slxkware-white".into();
+        let mut noisy = amp.clone();
+        noisy.port = 80;
+        noisy.source_feed = "kort0881-vless".into();
+        assert!(servers::score_node(&compact, 100) > servers::score_node(&noisy, 100));
+
+        let mut p = test_profile();
+        p.smart_dns_host = "dns.comss.one".into();
+        p.custom_servers = vec![compact];
+        let text = generate_runtime_config(&p).expect("runtime v1.4.2");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let dns_servers = cfg["dns"]["servers"].as_array().expect("dns servers");
+        let dns_proxy = dns_servers.iter().find(|s| s["tag"] == "dns-proxy").expect("dns-proxy");
+        assert_eq!(dns_proxy["server"], "dns.comss.one");
+        let rules = cfg["route"]["rules"].as_array().expect("rules");
+        assert!(rules.iter().any(|r| {
+            r["outbound"] == "direct-out"
+                && r["domain_suffix"]
+                    .as_array()
+                    .map(|a| a.iter().any(|d| d == "yandex.net"))
+                    .unwrap_or(false)
+        }));
+        crate::service::validate_config_text(&text).expect("service validator must accept v1.4.2");
     }
 }

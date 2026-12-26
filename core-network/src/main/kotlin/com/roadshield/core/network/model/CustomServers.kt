@@ -238,8 +238,14 @@ object ServerQualityScorer {
         if (node.verifiedClaude) points += 6
         if (node.verifiedTelegram) points += 3
         if (node.verifiedYoutube) points += 2
+        if (node.sourceFeed in COMPACT_FEED_IDS) points += 5
+        if (node.port in WEAK_NON_TLS_PORTS) points -= 8
         return points.coerceIn(0, 100)
     }
+
+    private val COMPACT_FEED_IDS =
+        setOf("custom", "manual", "slxkware-white", "zieng-vless", "igareck-mobile", "igareck-white-cidr")
+    private val WEAK_NON_TLS_PORTS = setOf(80, 8080, 2052, 2082, 2086, 2095)
 
     fun tier(score: Int): String =
         when {
@@ -281,18 +287,40 @@ object CleanServerCatalog {
 
     val CLEAN_SMART_DNS_PRESETS: List<SmartDnsPreset> =
         listOf(
-            SmartDnsPreset("dns.comss.one", "Comss Smart DNS (AI Unblock)", "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare"),
-            SmartDnsPreset("unfiltered.adguard-dns.com", "AdGuard Unfiltered DoH", "Чистый независимый резолвер без фильтрации"),
-            SmartDnsPreset("dns.google", "Google DoH", "Стабильный глобальный DoH"),
-            SmartDnsPreset("1.1.1.1", "Cloudflare DoH", "Быстрый anycast DNS"),
-            SmartDnsPreset("dns.quad9.net", "Quad9 DoH", "Фильтрация вредоносных доменов"),
-            SmartDnsPreset("dns.adguard-dns.com", "AdGuard DoH", "Блокировка рекламы и трекеров"),
-            SmartDnsPreset("freedns.controld.com", "ControlD DoH", "Чистый резервный резолвер"),
+            SmartDnsPreset("dns.comss.one", "Comss AI Unblock", "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare"),
+            SmartDnsPreset("freedns.controld.com", "Control D (Чистый)", "Независимый канадский DoH без логов (HTTP/2 200)"),
+            SmartDnsPreset("dns.quad9.net", "Quad9 (Швейцария)", "Швейцарский некоммерческий DNS с защитой от угроз"),
+            SmartDnsPreset("anycast.uncensoreddns.org", "UncensoredDNS", "Независимый датский DoH без цензуры и логов"),
+            SmartDnsPreset("dns.switch.ch", "SWITCH (Швейцария)", "Швейцарский академический DoH без логов"),
+            SmartDnsPreset("dnsforge.de", "DNSForge (Германия)", "Немецкий независимый DoH с блокировкой рекламы"),
+            SmartDnsPreset("dns.mullvad.net", "Mullvad DNS", "Шведский zero-log DoH (через туннель)"),
+            SmartDnsPreset("unfiltered.adguard-dns.com", "AdGuard Чистый", "Независимый DoH без фильтрации (через туннель)"),
+            SmartDnsPreset("dns.adguard-dns.com", "AdGuard AdBlock", "Блокировка рекламы и трекеров (через туннель)"),
+            SmartDnsPreset("doh.dns.sb", "DNS.SB (Европа)", "Независимый европейский zero-log DoH (через туннель)"),
+            SmartDnsPreset("dns.google", "Google DoH", "Стабильный глобальный резерв"),
+            SmartDnsPreset("dns.nextdns.io", "NextDNS", "Облачный DoH с низкой задержкой"),
+            SmartDnsPreset("1.1.1.1", "Cloudflare (резерв)", "Резервный anycast DNS"),
         )
 
     /** Curated anti-DPI subscription feeds (public HTTPS URLs only, zero hardcoded secrets). */
     val SUBSCRIPTION_SOURCES: List<SubscriptionSourcePreset> =
         listOf(
+            SubscriptionSourcePreset(
+                id = "slxkware-white",
+                name = "White Reality RU (компактный)",
+                region = "RU-WL",
+                url = "https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt",
+                description = "Компактный не перегруженный список VLESS Reality для белых списков",
+                protocols = "REALITY",
+            ),
+            SubscriptionSourcePreset(
+                id = "zieng-vless",
+                name = "Curated Reality (топ)",
+                region = "EU/WL",
+                url = "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
+                description = "Минимальный отборный пул Reality без наплыва",
+                protocols = "REALITY",
+            ),
             SubscriptionSourcePreset(
                 id = "igareck-white-cidr",
                 name = "Белые списки RU (Поезда/Моб.)",
@@ -356,6 +384,14 @@ object CleanServerCatalog {
                 url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
                 description = "Большой пул Trojan TLS напрямую без Workers",
                 protocols = "TROJAN TLS",
+            ),
+            SubscriptionSourcePreset(
+                id = "kort0881-vless",
+                name = "RU Daily Reality Pool",
+                region = "RU/GLOBAL",
+                url = "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/output/vless.txt",
+                description = "Ежедневная проверка из РФ (опциональный большой пул)",
+                protocols = "REALITY",
             ),
         )
 
