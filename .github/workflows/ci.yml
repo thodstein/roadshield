@@ -22,10 +22,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
+      - name: Build Rust guards
+        run: cargo build --release --quiet --manifest-path tools/rs-guard/Cargo.toml
       - name: Project actions pinned to commit SHA
-        run: node scripts/check-actions-pinned.mjs
+        run: tools/rs-guard/target/release/rs-guard check-actions-pinned
       - name: Android platform API compatibility (minSdk 29)
-        run: node scripts/check-android-platform-apis.mjs
+        run: tools/rs-guard/target/release/rs-guard check-android-platform-apis
       - name: Repository gates (no Python / stubs / secrets)
         run: node scripts/vpn-gates.mjs
       - name: vpn-toolkit self-test (sing-box + PAC validators)

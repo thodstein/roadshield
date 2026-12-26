@@ -30,10 +30,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
+      - name: Build Rust guards
+        run: cargo build --release --quiet --manifest-path tools/rs-guard/Cargo.toml
       - name: Gates, action pinning and vpn-toolkit self-test
         run: |
-          node scripts/check-actions-pinned.mjs
-          node scripts/check-android-platform-apis.mjs
+          tools/rs-guard/target/release/rs-guard check-actions-pinned
+          tools/rs-guard/target/release/rs-guard check-android-platform-apis
           node scripts/vpn-gates.mjs
           node scripts/test-vpn-toolkit.mjs
       - name: Cloudflare Worker typecheck
