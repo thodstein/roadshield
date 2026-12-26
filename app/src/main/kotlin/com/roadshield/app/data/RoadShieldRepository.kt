@@ -147,6 +147,20 @@ class RoadShieldRepository(
     private val _sniffer = MutableStateFlow<List<SniffedDomain>>(emptyList())
     val snifferDomains: StateFlow<List<SniffedDomain>> = _sniffer
 
+    data class LiveConnection(
+        val id: String,
+        val host: String,
+        val network: String,
+        val dstPort: String,
+        val chains: List<String>,
+        val rule: String,
+        val uploadBytes: Long,
+        val downloadBytes: Long,
+    )
+
+    private val _liveConnections = MutableStateFlow<List<LiveConnection>>(emptyList())
+    val liveConnections: StateFlow<List<LiveConnection>> = _liveConnections
+
     private val _quarantineEntries = MutableStateFlow<List<QuarantineEntry>>(emptyList())
     val quarantineEntries: StateFlow<List<QuarantineEntry>> = _quarantineEntries
 
@@ -1049,6 +1063,198 @@ class RoadShieldRepository(
         }
     }
 
+    fun setGeoipRuDirect(enabled: Boolean) {
+        updateProfile(if (enabled) "GeoIP RU напрямую включён" else "GeoIP RU напрямую выключен") {
+            it.copy(geoipRuDirect = enabled)
+        }
+    }
+
+    fun setAccentColor(accent: String) {
+        val valid = accent.lowercase().takeIf { it in setOf("sky", "emerald", "violet", "amber") } ?: "sky"
+        updateProfile("Тема акцента обновлена") {
+            it.copy(accentColor = valid)
+        }
+    }
+
+    fun setServiceNodeBinding(
+        serviceKey: String,
+        outboundTag: String,
+    ) {
+        if (serviceKey !in setOf("telegram", "claude", "ai_general", "huggingface", "youtube")) return
+        if (serviceKey == "youtube" && outboundTag.startsWith("cf-worker-")) {
+            _message.value = "YouTube не может использовать Cloudflare Worker"
+            return
+        }
+        val cleanTag = outboundTag.trim()
+        updateProfile(if (cleanTag.isBlank() || cleanTag == "auto") "Привязка $serviceKey сброшена на авто" else "Узел для $serviceKey: $cleanTag") {
+            val next = it.serviceNodeBindings.toMutableMap()
+            if (cleanTag.isBlank() || cleanTag == "auto") {
+                next.remove(serviceKey)
+            } else {
+                next[serviceKey] = cleanTag
+            }
+            it.copy(serviceNodeBindings = next)
+        }
+    }
+
+    fun applyScenario(scenario: String) {
+        when (scenario) {
+            "train" ->
+                updateProfile("Сценарий «Поезд»: 45с urltest, TLS Fragment, Data Saver, GeoIP RU напрямую") {
+                    it.copy(
+                        routingMode = RoutingMode.SMART,
+                        transitMode = true,
+                        tlsFragmentEnabled = true,
+                        dataSaverEnabled = true,
+                        watchdogEnabled = true,
+                        geoipRuDirect = true,
+                        bypassAiExtended = true,
+                        bypassSocialComm = true,
+                        bypassMediaTravel = true,
+                        activeScenario = "train",
+                    )
+                }
+            "ai_pro" ->
+                updateProfile("Сценарий «AI Pro»: Comss DNS, AI Guard, Dev & AI пакеты") {
+                    it.copy(
+                        routingMode = RoutingMode.SMART,
+                        aiGuardOpenAi = true,
+                        aiGuardGemini = true,
+                        bypassAiExtended = true,
+                        bypassDevCloud = true,
+                        bypassProductivity = true,
+                        watchdogEnabled = true,
+                        geoipRuDirect = true,
+                        smartDns = com.roadshield.core.network.model.SmartDnsConfig(dohHost = "dns.comss.one"),
+                        activeScenario = "ai_pro",
+                    )
+                }
+            "hotel" ->
+                updateProfile("Сценарий «Отель / Wi-Fi»: Весь трафик через туннель, TLS Fragment, AI Guard") {
+                    it.copy(
+                        routingMode = RoutingMode.FULL_TUNNEL,
+                        transitMode = false,
+                        tlsFragmentEnabled = true,
+                        aiGuardOpenAi = true,
+                        aiGuardGemini = true,
+                        watchdogEnabled = true,
+                        activeScenario = "hotel",
+                    )
+                }
+            "home" ->
+                updateProfile("Сценарий «Дом»: Умный режим, 3м urltest, GeoIP RU напрямую") {
+                    it.copy(
+                        routingMode = RoutingMode.SMART,
+                        transitMode = false,
+                        dataSaverEnabled = false,
+                        tlsFragmentEnabled = false,
+                        geoipRuDirect = true,
+                        watchdogEnabled = true,
+                        activeScenario = "home",
+                    )
+                }
+        }
+    }
+
+    fun refreshLiveConnections() {
+        val secret = _profile.value.clashApiSecret
+        if (secret.isBlank() || VpnRuntime.state.value != ConnectionState.CONNECTED) {
+            _liveConnections.value = emptyList()
+            return
+        }
+        scope.launch {
+            val list =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val client =
+                            OkHttpClient
+                                .Builder()
+                                .connectTimeout(1500, TimeUnit.MILLISECONDS)
+                                .readTimeout(2000, TimeUnit.MILLISECONDS)
+                                .build()
+                        val req =
+                            Request
+                                .Builder()
+                                .url("http://127.0.0.1:9090/connections")
+                                .header("Authorization", "Bearer $secret")
+                                .build()
+                        client.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use emptyList()
+                            val body = resp.body?.string().orEmpty()
+                            val root = json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject ?: return@use emptyList()
+                            val conns = root["connections"] as? kotlinx.serialization.json.JsonArray ?: return@use emptyList()
+                            conns
+                                .mapNotNull { el ->
+                                    val obj = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+                                    val meta = obj["metadata"] as? kotlinx.serialization.json.JsonObject
+                                    val host =
+                                        (meta?.get("host") as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+                                            ?: (meta?.get("destinationIP") as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                                    if (host.isBlank()) return@mapNotNull null
+                                    val chains =
+                                        (obj["chains"] as? kotlinx.serialization.json.JsonArray)
+                                            ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                                            .orEmpty()
+                                    LiveConnection(
+                                        id = (obj["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty(),
+                                        host = host,
+                                        network = (meta?.get("network") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "tcp",
+                                        dstPort = (meta?.get("destinationPort") as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty(),
+                                        chains = chains,
+                                        rule = (obj["rule"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty(),
+                                        uploadBytes = (obj["upload"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L,
+                                        downloadBytes = (obj["download"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L,
+                                    )
+                                }.sortedByDescending { it.uploadBytes + it.downloadBytes }
+                                .take(80)
+                        }
+                    }.getOrDefault(emptyList())
+                }
+            _liveConnections.value = list
+        }
+    }
+
+    fun closeLiveConnection(id: String) {
+        val secret = _profile.value.clashApiSecret
+        if (secret.isBlank() || id.isBlank() || id.contains('/') || id.contains("..")) return
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val req =
+                        Request
+                            .Builder()
+                            .url("http://127.0.0.1:9090/connections/$id")
+                            .delete()
+                            .header("Authorization", "Bearer $secret")
+                            .build()
+                    OkHttpClient().newCall(req).execute().close()
+                }
+            }
+            refreshLiveConnections()
+        }
+    }
+
+    fun closeAllLiveConnections() {
+        val secret = _profile.value.clashApiSecret
+        if (secret.isBlank()) return
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val req =
+                        Request
+                            .Builder()
+                            .url("http://127.0.0.1:9090/connections")
+                            .delete()
+                            .header("Authorization", "Bearer $secret")
+                            .build()
+                    OkHttpClient().newCall(req).execute().close()
+                }
+            }
+            _liveConnections.value = emptyList()
+            _message.value = "Все активные соединения сброшены"
+        }
+    }
+
     fun applyRecommendedExclusions(packages: List<String>) {
         if (packages.isEmpty()) {
             _message.value = "Рекомендуемые приложения не найдены"
@@ -1373,7 +1579,7 @@ class RoadShieldRepository(
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/1.5.0")
+                                .header("User-Agent", "RoadShield/1.6.0")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use

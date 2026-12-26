@@ -56,6 +56,15 @@
       ],
       "sha256": "2e4cb012fde154b548ec755396c8eb84f345664201ffb986f123216b3ac91969",
       "size": 8252
+    },
+    {
+      "tag": "rs-geoip-ru",
+      "fileName": "rs-geoip-ru.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs"
+      ],
+      "sha256": "77bc1d9328af24e5e79cac3e0c6e6964695a7049c4d65e4beea858f0845595eb",
+      "size": 51341
     }
   ]
 }

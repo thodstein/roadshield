@@ -58,7 +58,16 @@ import com.roadshield.app.ui.theme.RoadShieldYellow
 import com.roadshield.app.ui.theme.RsCard
 import com.roadshield.core.network.model.CleanServerCatalog
 import com.roadshield.core.network.model.OutboundChannel
+import com.roadshield.core.network.model.ServerProtocol
 import com.roadshield.core.network.model.ServerQualityScorer
+
+private fun regionFlag(code: String): String {
+    val clean = code.trim().uppercase()
+    if (clean.length != 2 || clean.any { it !in 'A'..'Z' }) return "🌐"
+    val first = Character.toChars(127397 + clean[0].code)
+    val second = Character.toChars(127397 + clean[1].code)
+    return String(first) + String(second)
+}
 
 @Composable
 fun ServersScreen(vm: RoadShieldViewModel) {
@@ -74,6 +83,9 @@ fun ServersScreen(vm: RoadShieldViewModel) {
         mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
     }
     var showWorkerRelays by remember { mutableStateOf(false) }
+    var serverSearch by remember { mutableStateOf("") }
+    var protoFilter by remember { mutableStateOf("all") }
+    var sortMode by remember { mutableStateOf("pinned") }
 
     Column(
         modifier =
@@ -189,18 +201,69 @@ fun ServersScreen(vm: RoadShieldViewModel) {
         // Custom verified servers list
         RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val filteredNodes =
+                    profile.customServers
+                        .filter { node ->
+                            val q = serverSearch.trim()
+                            val matchesText =
+                                q.isEmpty() ||
+                                    node.name.contains(q, true) ||
+                                    node.server.contains(q, true) ||
+                                    node.region.contains(q, true)
+                            val matchesProto =
+                                when (protoFilter) {
+                                    "reality" -> node.protocol == ServerProtocol.VLESS_REALITY
+                                    "hy2" -> node.protocol == ServerProtocol.HYSTERIA2 || node.protocol == ServerProtocol.TUIC
+                                    "ws" -> node.protocol == ServerProtocol.VLESS_WS
+                                    "trojan" -> node.protocol == ServerProtocol.TROJAN
+                                    else -> true
+                                }
+                            matchesText && matchesProto
+                        }.let { list ->
+                            when (sortMode) {
+                                "ping" ->
+                                    list.sortedBy { n ->
+                                        val p = pings[n.outboundTag]?.takeIf { it.reachable }?.latencyMs ?: n.lastLatencyMs
+                                        if (p > 0) p else Long.MAX_VALUE
+                                    }
+                                "score" -> list.sortedByDescending { it.qualityScore }
+                                else -> list.sortedWith(compareByDescending<com.roadshield.core.network.model.CustomServerNode> { it.pinned }.thenByDescending { it.qualityScore })
+                            }
+                        }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Проверенные и свои серверы", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    Text("${profile.customServers.count { it.enabled }}/${profile.customServers.size}", fontSize = 11.sp, color = RoadShieldMuted)
+                    Text("${filteredNodes.size}/${profile.customServers.size}", fontSize = 11.sp, color = RoadShieldMuted)
                 }
-                if (profile.customServers.isEmpty()) {
+                OutlinedTextField(
+                    value = serverSearch,
+                    onValueChange = { serverSearch = it },
+                    label = { Text("Поиск (имя, IP, DE/NL/FI)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf("all" to "Все", "reality" to "REALITY", "hy2" to "HY2/TUIC", "ws" to "WS+TLS", "trojan" to "Trojan").forEach { (id, lbl) ->
+                        FilterChip(selected = protoFilter == id, onClick = { protoFilter = id }, label = { Text(lbl, fontSize = 10.sp) })
+                    }
+                    listOf("pinned" to "★", "score" to "Рейтинг", "ping" to "Пинг").forEach { (id, lbl) ->
+                        FilterChip(selected = sortMode == id, onClick = { sortMode = id }, label = { Text(lbl, fontSize = 10.sp) })
+                    }
+                }
+                if (filteredNodes.isEmpty()) {
                     Text(
-                        "Нажмите «Найти лучшие» выше или вставьте свой vless:// / hysteria2:// / trojan:// / wireguard:// ниже.",
+                        if (profile.customServers.isEmpty()) {
+                            "Нажмите «Найти лучшие» выше или вставьте свой vless:// / hysteria2:// / trojan:// / wireguard:// ниже."
+                        } else {
+                            "По текущему фильтру серверы не найдены."
+                        },
                         fontSize = 12.sp,
                         color = RoadShieldMuted,
                     )
                 }
-                profile.customServers.sortedByDescending { it.pinned }.forEach { node ->
+                filteredNodes.forEach { node ->
                     val ping = pings[node.outboundTag]
                     val latency = ping?.takeIf { it.reachable }?.latencyMs ?: node.lastLatencyMs
                     val score = if (node.qualityScore > 0) node.qualityScore else ServerQualityScorer.score(node, latency)
@@ -245,7 +308,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 }
                                 if (node.region.isNotBlank()) {
                                     Spacer(Modifier.width(4.dp))
-                                    Text(node.region, fontSize = 10.sp, color = RoadShieldMuted, fontWeight = FontWeight.SemiBold)
+                                    Text("${regionFlag(node.region)} ${node.region}", fontSize = 10.sp, color = RoadShieldMuted, fontWeight = FontWeight.SemiBold)
                                 }
                                 Spacer(Modifier.width(6.dp))
                                 Text(

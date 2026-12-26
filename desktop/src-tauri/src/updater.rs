@@ -129,7 +129,7 @@ pub fn parse_github_release_manifest(raw: &str) -> Result<DesktopUpdateManifest,
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("RoadShield-Desktop/1.5.0")
+        .user_agent("RoadShield-Desktop/1.6.0")
         .build()
 }
 

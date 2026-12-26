@@ -1895,6 +1895,188 @@ async fn get_clash_stats(state: State<'_, SidecarState>) -> Result<serde_json::V
 }
 
 #[tauri::command]
+async fn get_live_connections(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return Ok(serde_json::json!([]));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1500))
+            .build();
+        let resp = agent
+            .get(&format!("http://127.0.0.1:{clash_port}/connections"))
+            .set("Authorization", &format!("Bearer {secret}"))
+            .call()
+            .map_err(|e| format!("Clash API недоступен: {e}"))?;
+        let root: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+        let mut items: Vec<serde_json::Value> = root
+            .get("connections")
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .map(|c| {
+                        let meta = c.get("metadata").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let host = meta
+                            .get("host")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| meta.get("destinationIP").and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        let chains: Vec<String> = c
+                            .get("chains")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        serde_json::json!({
+                            "id": c.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                            "host": host,
+                            "network": meta.get("network").and_then(|v| v.as_str()).unwrap_or("tcp"),
+                            "dst_port": meta.get("destinationPort").and_then(|v| v.as_str()).unwrap_or(""),
+                            "chains": chains,
+                            "rule": c.get("rule").and_then(|v| v.as_str()).unwrap_or(""),
+                            "upload": c.get("upload").and_then(|v| v.as_u64()).unwrap_or(0),
+                            "download": c.get("download").and_then(|v| v.as_u64()).unwrap_or(0),
+                            "start": c.get("start").and_then(|v| v.as_str()).unwrap_or(""),
+                        })
+                    })
+                    .filter(|item| !item["host"].as_str().unwrap_or("").is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.sort_by(|a, b| {
+            let ta = a["upload"].as_u64().unwrap_or(0) + a["download"].as_u64().unwrap_or(0);
+            let tb = b["upload"].as_u64().unwrap_or(0) + b["download"].as_u64().unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        items.truncate(100);
+        Ok(serde_json::Value::Array(items))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_clash_connection(state: State<'_, SidecarState>, id: String) -> Result<String, String> {
+    if id.trim().is_empty() || id.contains('/') || id.contains("..") {
+        return Err("Некорректный ID соединения".into());
+    }
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return Err("Clash API secret не задан".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .delete(&format!("http://127.0.0.1:{clash_port}/connections/{id}"))
+            .set("Authorization", &format!("Bearer {secret}"))
+            .call()
+            .map_err(|e| format!("Не удалось закрыть соединение: {e}"))?;
+        Ok("Соединение закрыто".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn close_all_clash_connections(state: State<'_, SidecarState>) -> Result<String, String> {
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return Err("Clash API secret не задан".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(1500))
+            .build()
+            .delete(&format!("http://127.0.0.1:{clash_port}/connections"))
+            .set("Authorization", &format!("Bearer {secret}"))
+            .call()
+            .map_err(|e| format!("Не удалось закрыть соединения: {e}"))?;
+        Ok("Все активные соединения сброшены".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn apply_scenario(state: State<'_, SidecarState>, scenario: String) -> Result<String, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let label = match scenario.as_str() {
+        "train" => {
+            profile.full_tunnel_mode = false;
+            profile.transit_mode = true;
+            profile.tls_fragment_enabled = true;
+            profile.data_saver_enabled = true;
+            profile.watchdog_enabled = true;
+            profile.geoip_ru_direct = true;
+            profile.bypass_ai_extended = true;
+            profile.bypass_social_comm = true;
+            profile.bypass_media_travel = true;
+            profile.active_scenario = "train".into();
+            "Сценарий «Поезд»: 45с urltest, TLS Fragment, Data Saver, GeoIP RU напрямую"
+        }
+        "ai_pro" => {
+            profile.full_tunnel_mode = false;
+            profile.ai_guard_openai = true;
+            profile.ai_guard_gemini = true;
+            profile.bypass_ai_extended = true;
+            profile.bypass_dev_cloud = true;
+            profile.bypass_productivity = true;
+            profile.watchdog_enabled = true;
+            profile.geoip_ru_direct = true;
+            profile.smart_dns_host = "dns.comss.one".into();
+            profile.active_scenario = "ai_pro".into();
+            "Сценарий «AI Pro»: Comss DNS, AI Guard (Claude/OpenAI/Gemini), Dev & AI пакеты"
+        }
+        "hotel" => {
+            profile.full_tunnel_mode = true;
+            profile.transit_mode = false;
+            profile.tls_fragment_enabled = true;
+            profile.ai_guard_openai = true;
+            profile.ai_guard_gemini = true;
+            profile.watchdog_enabled = true;
+            profile.active_scenario = "hotel".into();
+            "Сценарий «Отель / Wi-Fi»: Весь трафик через туннель, TLS Fragment, AI Guard"
+        }
+        "home" => {
+            profile.full_tunnel_mode = false;
+            profile.transit_mode = false;
+            profile.data_saver_enabled = false;
+            profile.tls_fragment_enabled = false;
+            profile.geoip_ru_direct = true;
+            profile.watchdog_enabled = true;
+            profile.active_scenario = "home".into();
+            "Сценарий «Дом»: Умный режим, 3м urltest, без лимита рекламы/экономии, GeoIP RU напрямую"
+        }
+        _ => return Err("Неизвестный сценарий".into()),
+    };
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+    if is_tunnel_running_now(state.inner()) {
+        let _ = do_fix(state.inner());
+    }
+    Ok(label.into())
+}
+
+#[tauri::command]
 async fn get_clash_proxies(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
     let clash_port = state.clash_port.load(Ordering::Relaxed);
     let secret = load_profile_raw()
@@ -3084,6 +3266,10 @@ pub fn run() {
             toggle_pin_server,
             check_desktop_update,
             install_desktop_update,
+            get_live_connections,
+            close_clash_connection,
+            close_all_clash_connections,
+            apply_scenario,
             get_autostart_enabled,
             set_autostart_enabled,
             install_or_update_core_service

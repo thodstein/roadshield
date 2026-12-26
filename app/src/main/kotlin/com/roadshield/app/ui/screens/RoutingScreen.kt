@@ -58,13 +58,14 @@ fun RoutingScreen(vm: RoadShieldViewModel) {
     val profile by vm.profile.collectAsState()
     val apps by vm.apps.collectAsState()
     val sniffer by vm.snifferDomains.collectAsState()
+    val liveConnections by vm.liveConnections.collectAsState()
     val message by vm.message.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
     var appCategory by remember { mutableStateOf(AppCategory.ALL) }
     var newDomain by remember { mutableStateOf("") }
     var newDomainProxy by remember { mutableStateOf(true) }
-    val tabs = listOf("Приложения", "Домены", "Сниффер")
+    val tabs = listOf("Приложения", "Домены", "Соединения")
 
     Column(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -124,7 +125,7 @@ fun RoutingScreen(vm: RoadShieldViewModel) {
                     newDomainProxy = newDomainProxy,
                     onRouteChange = { newDomainProxy = it },
                 )
-            else -> SnifferTab(vm = vm, sniffer = sniffer)
+            else -> SnifferTab(vm = vm, sniffer = sniffer, liveConnections = liveConnections)
         }
     }
 }
@@ -261,10 +262,42 @@ private fun DomainsTab(
                             )
                         }
                     }
+                    val bindingKey =
+                        when (group) {
+                            ServiceGroup.TELEGRAM -> "telegram"
+                            ServiceGroup.CLAUDE -> "claude"
+                            ServiceGroup.AI_GENERAL -> "ai_general"
+                            ServiceGroup.HUGGINGFACE -> "huggingface"
+                            ServiceGroup.YOUTUBE -> "youtube"
+                        }
+                    val boundTag = profile.serviceNodeBindings[bindingKey].orEmpty()
+                    if (profile.customServers.any { it.enabled }) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        ) {
+                            FilterChip(
+                                selected = boundTag.isBlank(),
+                                onClick = { vm.setServiceNodeBinding(bindingKey, "auto") },
+                                label = { Text("Узел: авто", fontSize = 9.sp) },
+                            )
+                            profile.customServers.filter { it.enabled }.take(6).forEach { node ->
+                                FilterChip(
+                                    selected = boundTag == node.outboundTag,
+                                    onClick = { vm.setServiceNodeBinding(bindingKey, node.outboundTag) },
+                                    label = { Text(node.name.take(12), fontSize = 9.sp) },
+                                )
+                            }
+                        }
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("YouTube через WARP (никогда Worker)", modifier = Modifier.weight(1f), fontSize = 13.sp)
                     Switch(checked = profile.youtubeEnabled, onCheckedChange = { vm.setYoutubeEnabled(it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("GeoIP RU напрямую (rs-geoip-ru.srs)", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    Switch(checked = profile.geoipRuDirect, onCheckedChange = { vm.setGeoipRuDirect(it) })
                 }
             }
         }
@@ -407,32 +440,66 @@ private fun PresetGroup(
 private fun SnifferTab(
     vm: RoadShieldViewModel,
     sniffer: List<com.roadshield.core.health.SniffedDomain>,
+    liveConnections: List<com.roadshield.app.data.RoadShieldRepository.LiveConnection>,
 ) {
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Что не открылось? (Clash API)", modifier = Modifier.weight(1f), fontSize = 12.sp, color = RoadShieldMuted)
-            OutlinedButton(onClick = { vm.refreshSniffer() }) { Text("Обновить", fontSize = 12.sp) }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Активные соединения (${liveConnections.size})", modifier = Modifier.weight(1f), fontSize = 12.sp, color = RoadShieldMuted)
+            OutlinedButton(onClick = {
+                vm.refreshSniffer()
+                vm.refreshLiveConnections()
+            }) { Text("Обновить", fontSize = 11.sp) }
+            if (liveConnections.isNotEmpty()) {
+                TextButton(onClick = { vm.closeAllLiveConnections() }) { Text("Сброс", fontSize = 11.sp, color = RoadShieldRed) }
+            }
         }
-        if (sniffer.isEmpty()) {
-            Text("Список пуст. Подключитесь и обновите список.", color = RoadShieldMuted, fontSize = 13.sp)
+        if (liveConnections.isEmpty() && sniffer.isEmpty()) {
+            Text("Список пуст. Подключитесь и нажмите «Обновить».", color = RoadShieldMuted, fontSize = 13.sp)
         }
         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(sniffer, key = { it.host }) { entry ->
-                val (label, color) =
-                    when (entry.route) {
-                        SniffedRoute.PROXY -> "Proxy" to RoadShieldGreen
-                        SniffedRoute.DIRECT -> "Direct" to RoadShieldMuted
-                        SniffedRoute.BLOCKED -> "Blocked" to RoadShieldRed
-                    }
+            items(liveConnections, key = { "live-${it.id}-${it.host}-${it.dstPort}" }) { conn ->
+                val isBlocked = conn.chains.any { it.contains("block") || it == "reject" }
+                val isDirect = conn.chains.firstOrNull() == "direct-out"
+                val color = if (isBlocked) RoadShieldRed else if (isDirect) RoadShieldMuted else RoadShieldGreen
                 Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text(entry.host, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
-                                Text(label, fontSize = 10.sp, color = color, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
-                            }
+                            Text(
+                                "${conn.host}${if (conn.dstPort.isNotBlank()) ":${conn.dstPort}" else ""}",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                "${conn.chains.joinToString(" → ").ifBlank { "direct" }} • ↑${conn.uploadBytes / 1024}К ↓${conn.downloadBytes / 1024}К",
+                                fontSize = 9.sp,
+                                color = color,
+                            )
                         }
-                        TextButton(onClick = { vm.addDomainFromSniffer(entry.host) }) { Text("+ В туннель", fontSize = 11.sp) }
+                        TextButton(onClick = { vm.addDomainFromSniffer(conn.host) }) { Text("+VPN", fontSize = 10.sp) }
+                        if (conn.id.isNotBlank()) {
+                            TextButton(onClick = { vm.closeLiveConnection(conn.id) }) { Text("✕", fontSize = 11.sp, color = RoadShieldRed) }
+                        }
+                    }
+                }
+            }
+            if (liveConnections.isEmpty()) {
+                items(sniffer, key = { it.host }) { entry ->
+                    val (label, color) =
+                        when (entry.route) {
+                            SniffedRoute.PROXY -> "Proxy" to RoadShieldGreen
+                            SniffedRoute.DIRECT -> "Direct" to RoadShieldMuted
+                            SniffedRoute.BLOCKED -> "Blocked" to RoadShieldRed
+                        }
+                    Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.host, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                                Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
+                                    Text(label, fontSize = 10.sp, color = color, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                }
+                            }
+                            TextButton(onClick = { vm.addDomainFromSniffer(entry.host) }) { Text("+ В туннель", fontSize = 11.sp) }
+                        }
                     }
                 }
             }

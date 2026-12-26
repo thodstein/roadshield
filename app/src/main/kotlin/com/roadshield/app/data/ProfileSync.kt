@@ -54,6 +54,9 @@ data class SyncRoutingSettings(
     val tls_fragment_enabled: Boolean? = null,
     val watchdog_enabled: Boolean? = null,
     val auto_refresh_hours: Int? = null,
+    val geoip_ru_direct: Boolean? = null,
+    val active_scenario: String? = null,
+    val service_node_bindings: Map<String, String>? = null,
 )
 
 @Serializable
@@ -162,6 +165,16 @@ object ProfileSyncCodec {
                 put("tls_fragment_enabled", profile.tlsFragmentEnabled)
                 put("watchdog_enabled", profile.watchdogEnabled)
                 put("auto_refresh_hours", profile.autoRefreshHours)
+                put("geoip_ru_direct", profile.geoipRuDirect)
+                put("active_scenario", profile.activeScenario)
+                if (profile.serviceNodeBindings.isNotEmpty()) {
+                    put(
+                        "service_node_bindings",
+                        buildJsonObject {
+                            profile.serviceNodeBindings.forEach { (k, v) -> put(k, v) }
+                        },
+                    )
+                }
             }
         if (!networkProfilesJson.isNullOrBlank()) {
             records[KEY_NETWORK_PROFILES] = JsonPrimitive(networkProfilesJson)
@@ -409,6 +422,28 @@ object ProfileSyncCodec {
                 settings.auto_refresh_hours?.let { hours ->
                     require(hours in 0..168)
                     candidate = candidate.copy(autoRefreshHours = hours)
+                    provided++
+                }
+                settings.geoip_ru_direct?.let {
+                    candidate = candidate.copy(geoipRuDirect = it)
+                    provided++
+                }
+                settings.active_scenario?.let { scenario ->
+                    if (scenario in setOf("", "train", "ai_pro", "hotel", "home")) {
+                        candidate = candidate.copy(activeScenario = scenario)
+                        provided++
+                    }
+                }
+                settings.service_node_bindings?.let { bindings ->
+                    val cleaned =
+                        bindings.entries
+                            .filter { (k, v) ->
+                                k in setOf("telegram", "claude", "ai_general", "huggingface", "youtube") &&
+                                    v.isNotBlank() &&
+                                    v.length <= 64 &&
+                                    !(k == "youtube" && v.startsWith("cf-worker-"))
+                            }.associate { it.key to it.value }
+                    candidate = candidate.copy(serviceNodeBindings = cleaned)
                     provided++
                 }
                 require(provided > 0)

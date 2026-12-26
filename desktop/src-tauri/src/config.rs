@@ -542,6 +542,10 @@ pub struct ProfileInput {
     pub watchdog_enabled: bool,
     #[serde(default = "default_auto_refresh_hours")]
     pub auto_refresh_hours: u16,
+    #[serde(default = "default_true")]
+    pub geoip_ru_direct: bool,
+    #[serde(default)]
+    pub active_scenario: String,
 }
 
 fn default_fallback_dns() -> String {
@@ -623,6 +627,8 @@ impl ProfileInput {
             tls_fragment_enabled: false,
             watchdog_enabled: true,
             auto_refresh_hours: default_auto_refresh_hours(),
+            geoip_ru_direct: true,
+            active_scenario: String::new(),
         }
     }
 
@@ -663,8 +669,13 @@ impl ProfileInput {
 
     pub fn validate_for_runtime(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        if self.youtube_channel != "warp-amnezia-out" && self.youtube_channel != "direct-out" {
-            problems.push("youtube-out must be warp-amnezia-out or direct-out (never Cloudflare Worker)".into());
+        let yt = self.youtube_channel.as_str();
+        let yt_allowed = yt == "warp-amnezia-out"
+            || yt == "direct-out"
+            || yt == "non-worker-auto-out"
+            || yt.starts_with("custom-");
+        if !yt_allowed {
+            problems.push("youtube-out must be warp-amnezia-out, direct-out, non-worker-auto-out, or a custom node (never Cloudflare Worker)".into());
         }
         if self.clash_secret.trim().is_empty() || self.clash_secret.contains('<') {
             problems.push("clash_secret is required".into());
@@ -1643,6 +1654,12 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
 
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
+    if effective.youtube_channel.starts_with("cf-worker-") || effective.youtube_channel == "primary-auto-out" {
+        return Err("youtube-out must never use Cloudflare Worker or primary-auto-out".into());
+    }
+    if scaffold.youtube_channel != "direct-out" {
+        scaffold.youtube_channel = "warp-amnezia-out".into();
+    }
     if !warp_ok {
         scaffold.warp_private_key = format!("{}=", "A".repeat(43));
         scaffold.warp_ipv6 = "2606:4700:110:8a36:df92:102a:9602:fa18".into();
@@ -1693,10 +1710,10 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
 
     let mut telegram_choices = vec![primary_tag.to_string()];
     telegram_choices.extend(proxy_tags.clone());
-    let telegram_default = if let Some(pref) = &preferred {
-        pref.as_str()
-    } else if telegram_choices.contains(&effective.telegram_channel) && effective.telegram_channel != "warp-amnezia-out" {
+    let telegram_default = if telegram_choices.contains(&effective.telegram_channel) && effective.telegram_channel != "warp-amnezia-out" {
         effective.telegram_channel.as_str()
+    } else if let Some(pref) = &preferred {
+        pref.as_str()
     } else {
         auto_default
     };
@@ -1704,12 +1721,17 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     let mut claude_choices = vec![primary_tag.to_string()];
     claude_choices.extend(proxy_tags.clone());
     claude_choices.push(block_tag.into());
-    let claude_default = if let Some(pref) = &preferred {
+    let claude_explicit = effective.claude_channel.as_str();
+    let claude_default = if claude_explicit != "cf-worker-vless-out"
+        && claude_explicit != direct_tag
+        && claude_explicit != block_tag
+        && proxy_tags.contains(&effective.claude_channel)
+    {
+        claude_explicit
+    } else if let Some(pref) = &preferred {
         pref.as_str()
     } else if cf_free_active {
         primary_tag
-    } else if effective.claude_channel != "cf-worker-vless-out" && proxy_tags.contains(&effective.claude_channel) {
-        effective.claude_channel.as_str()
     } else if !custom_nodes.is_empty() || proxy_tags.len() >= 2 {
         primary_tag
     } else if let Some(first_worker) = worker_tags.first() {
@@ -1723,7 +1745,12 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     if effective.ai_guard_openai || effective.ai_guard_gemini {
         ai_choices.push(block_tag.into());
     }
-    let ai_default = if let Some(pref) = &preferred {
+    let ai_default = if effective.ai_general_channel != primary_tag
+        && effective.ai_general_channel != block_tag
+        && ai_choices.contains(&effective.ai_general_channel)
+    {
+        effective.ai_general_channel.as_str()
+    } else if let Some(pref) = &preferred {
         pref.as_str()
     } else if ai_choices.contains(&effective.ai_general_channel) {
         effective.ai_general_channel.as_str()
@@ -1740,6 +1767,12 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     yt_choices.push(direct_tag.into());
     let yt_default = if effective.youtube_channel == direct_tag {
         direct_tag
+    } else if effective.youtube_channel.starts_with("custom-")
+        && non_worker_tags.contains(&effective.youtube_channel)
+    {
+        effective.youtube_channel.as_str()
+    } else if effective.youtube_channel == non_worker_auto_tag && has_non_worker_auto {
+        non_worker_auto_tag
     } else if let Some(pref) = &preferred {
         if non_worker_tags.contains(pref) {
             pref.as_str()
@@ -1769,6 +1802,8 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     hf_choices.push(direct_tag.into());
     let hf_default = if effective.huggingface_channel == direct_tag {
         direct_tag
+    } else if effective.huggingface_channel != primary_tag && hf_choices.contains(&effective.huggingface_channel) {
+        effective.huggingface_channel.as_str()
     } else if let Some(pref) = &preferred {
         if hf_choices.contains(pref) { pref.as_str() } else { primary_tag }
     } else if has_non_worker_auto && effective.huggingface_channel == primary_tag {
@@ -2006,6 +2041,23 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
                 "outbound": "media-travel-out"
             }));
         }
+        if !effective.full_tunnel_mode && effective.geoip_ru_direct {
+            rules.push(json!({
+                "rule_set": ["rs-geoip-ru"],
+                "outbound": "direct-out"
+            }));
+        }
+    }
+    if !effective.full_tunnel_mode && effective.geoip_ru_direct {
+        if let Some(rs_list) = value
+            .get_mut("route")
+            .and_then(|r| r.get_mut("rule_set"))
+            .and_then(Value::as_array_mut)
+        {
+            if !rs_list.iter().any(|item| item.get("tag").and_then(Value::as_str) == Some("rs-geoip-ru")) {
+                rs_list.push(local_rule_set("rs-geoip-ru"));
+            }
+        }
     }
 
     let migrated = migrate_config_to_current_schema(value)?;
@@ -2068,7 +2120,90 @@ mod tests {
             tls_fragment_enabled: false,
             watchdog_enabled: true,
             auto_refresh_hours: default_auto_refresh_hours(),
+            geoip_ru_direct: true,
+            active_scenario: String::new(),
         }
+    }
+
+    #[test]
+    fn runtime_config_v160_geoip_ru_and_per_service_node_binding() {
+        let mut p = test_profile();
+        let node = CustomServerNode {
+            id: "node-de1".into(),
+            name: "DE Reality".into(),
+            protocol: ServerProtocol::VlessReality,
+            server: "198.51.100.42".into(),
+            port: 443,
+            enabled: true,
+            region: "DE".into(),
+            uuid_or_password: format!("{}-1111-2222-3333-444455556666", "12345678"),
+            sni: "www.microsoft.com".into(),
+            flow: "xtls-rprx-vision".into(),
+            public_key: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
+            short_id: "01ab".into(),
+            fingerprint: "chrome".into(),
+            ws_path: String::new(),
+            ws_host: String::new(),
+            obfs_type: String::new(),
+            obfs_password: String::new(),
+            grpc_service_name: String::new(),
+            http_upgrade: false,
+            congestion_control: String::new(),
+            ss_method: String::new(),
+            wg_private_key: String::new(),
+            wg_peer_public_key: String::new(),
+            wg_address_v4: String::new(),
+            wg_address_v6: String::new(),
+            wg_reserved: Vec::new(),
+            jc: None,
+            jmin: None,
+            jmax: None,
+            quality_score: 90,
+            verified_hf: true,
+            verified_claude: true,
+            verified_telegram: true,
+            verified_youtube: true,
+            last_latency_ms: 42,
+            source_feed: String::new(),
+            pinned: true,
+            last_verified_ms: 1000,
+        };
+        let node_tag = node.outbound_tag();
+        p.custom_servers = vec![node];
+        p.geoip_ru_direct = true;
+        p.full_tunnel_mode = false;
+        p.claude_channel = node_tag.clone();
+        p.youtube_channel = node_tag.clone();
+        assert!(p.validate_for_runtime().is_empty());
+
+        let json_str = generate_runtime_config(&p).expect("runtime v1.6.0 config");
+        let root: Value = serde_json::from_str(&json_str).unwrap();
+        let rule_sets = root["route"]["rule_set"].as_array().unwrap();
+        assert!(rule_sets.iter().any(|rs| rs["tag"] == "rs-geoip-ru"));
+        assert!(root["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rule_set"] == json!(["rs-geoip-ru"]) && r["outbound"] == "direct-out"));
+
+        let outbounds = root["outbounds"].as_array().unwrap();
+        let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").unwrap();
+        assert_eq!(claude["default"], json!(node_tag));
+        assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
+        assert!(!claude["outbounds"].as_array().unwrap().iter().any(|v| v == "direct-out"));
+
+        let yt = outbounds.iter().find(|o| o["tag"] == "youtube-out").unwrap();
+        assert_eq!(yt["default"], json!(node_tag));
+        assert!(!yt["outbounds"].as_array().unwrap().iter().any(|v| v.as_str().unwrap_or("").starts_with("cf-worker")));
+
+        // Full tunnel mode omits rs-geoip-ru direct routing.
+        p.full_tunnel_mode = true;
+        let full_root: Value = serde_json::from_str(&generate_runtime_config(&p).unwrap()).unwrap();
+        assert!(!full_root["route"]["rule_set"].as_array().unwrap().iter().any(|rs| rs["tag"] == "rs-geoip-ru"));
+
+        // YouTube MUST reject Cloudflare Worker binding.
+        p.youtube_channel = "cf-worker-vless-out".into();
+        assert!(!p.validate_for_runtime().is_empty());
     }
 
     #[test]
@@ -2287,12 +2422,20 @@ mod tests {
             inb
         };
         assert_eq!(cfg["inbounds"], expected_inbounds);
-        assert_eq!(cfg["route"]["rule_set"], legacy["route"]["rule_set"]);
+        let runtime_rule_sets = cfg["route"]["rule_set"].as_array().expect("runtime rule_set");
+        assert!(runtime_rule_sets.iter().any(|r| r["tag"] == "rs-geoip-ru"));
+        let runtime_rule_sets_without_geoip: Vec<Value> = runtime_rule_sets
+            .iter()
+            .filter(|r| r["tag"] != "rs-geoip-ru")
+            .cloned()
+            .collect();
+        assert_eq!(Value::Array(runtime_rule_sets_without_geoip), legacy["route"]["rule_set"]);
         let runtime_rules = cfg["route"]["rules"].as_array().expect("runtime rules");
         assert!(runtime_rules.iter().any(|r| r["outbound"] == "huggingface-out"));
         let without_hf: Vec<Value> = runtime_rules
             .iter()
             .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
+            .filter(|r| r.get("rule_set") != Some(&json!(["rs-geoip-ru"])))
             .map(|r| {
                 if r.get("outbound").and_then(Value::as_str) == Some("direct-out")
                     && r.get("domain_suffix").is_some()

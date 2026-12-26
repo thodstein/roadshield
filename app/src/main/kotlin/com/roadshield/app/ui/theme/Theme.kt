@@ -89,10 +89,31 @@ private val RoadShieldShapes =
 @Composable
 fun RoadShieldTheme(
     darkTheme: Boolean = true,
+    accentColor: String = "sky",
     content: @Composable () -> Unit,
 ) {
+    val accentDark =
+        when (accentColor.lowercase()) {
+            "emerald" -> Color(0xFF10B981)
+            "violet" -> Color(0xFFA78BFA)
+            "amber" -> Color(0xFFF59E0B)
+            else -> RoadShieldAccent
+        }
+    val accentLight =
+        when (accentColor.lowercase()) {
+            "emerald" -> Color(0xFF059669)
+            "violet" -> Color(0xFF7C3AED)
+            "amber" -> Color(0xFFD97706)
+            else -> Color(0xFF0284C7)
+        }
+    val scheme =
+        if (darkTheme) {
+            RoadShieldDarkColors.copy(primary = accentDark, primaryContainer = accentDark.copy(alpha = 0.22f))
+        } else {
+            RoadShieldLightColors.copy(primary = accentLight, primaryContainer = accentLight.copy(alpha = 0.16f))
+        }
     MaterialTheme(
-        colorScheme = if (darkTheme) RoadShieldDarkColors else RoadShieldLightColors,
+        colorScheme = scheme,
         typography = RoadShieldTypography,
         shapes = RoadShieldShapes,
         content = content,

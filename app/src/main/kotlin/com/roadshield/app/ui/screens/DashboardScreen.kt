@@ -7,6 +7,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -55,7 +56,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -105,15 +109,18 @@ fun DashboardScreen(
     }
 
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
+    var speedHistory by remember { mutableStateOf(listOf<Pair<Long, Long>>()) }
     LaunchedEffect(state) {
         if (state == ConnectionState.CONNECTED) {
             val started = System.currentTimeMillis()
             while (true) {
                 elapsedSeconds = (System.currentTimeMillis() - started) / 1000
+                speedHistory = (speedHistory + (uploadSpeed to downloadSpeed)).takeLast(24)
                 delay(1000)
             }
         } else {
             elapsedSeconds = 0L
+            speedHistory = emptyList()
         }
     }
 
@@ -268,6 +275,42 @@ fun DashboardScreen(
                         TelemetryCell("Загрузка ↑", formatSpeed(uploadSpeed))
                         TelemetryCell("Приём ↓", formatSpeed(downloadSpeed))
                     }
+                    if (speedHistory.size >= 2) {
+                        val accentColor = MaterialTheme.colorScheme.primary
+                        Canvas(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                        ) {
+                            val maxVal = speedHistory.maxOf { maxOf(it.first, it.second) }.coerceAtLeast(1024L).toFloat()
+                            val stepX = size.width / (speedHistory.size - 1).coerceAtLeast(1)
+                            val downPath = Path()
+                            val upPath = Path()
+                            speedHistory.forEachIndexed { idx, (up, down) ->
+                                val x = idx * stepX
+                                val dy = size.height - 4f - (down / maxVal) * (size.height - 8f)
+                                val uy = size.height - 4f - (up / maxVal) * (size.height - 8f)
+                                if (idx == 0) {
+                                    downPath.moveTo(x, dy)
+                                    upPath.moveTo(x, uy)
+                                } else {
+                                    downPath.lineTo(x, dy)
+                                    upPath.lineTo(x, uy)
+                                }
+                            }
+                            drawPath(downPath, color = accentColor, style = Stroke(width = 3f))
+                            drawPath(upPath, color = RoadShieldGreen.copy(alpha = 0.85f), style = Stroke(width = 2f))
+                            drawLine(
+                                color = accentColor.copy(alpha = 0.15f),
+                                start = Offset(0f, size.height - 1f),
+                                end = Offset(size.width, size.height - 1f),
+                                strokeWidth = 1f,
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         "Узел: $selectedServerTitle",
@@ -341,6 +384,30 @@ fun DashboardScreen(
                         fontSize = 11.sp,
                         color = if (heal.success) RoadShieldGreen else RoadShieldRed,
                     )
+                }
+            }
+        }
+
+        // 1-Click Scenarios
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Сценарии в 1 клик", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "train" to "🚆 Поезд",
+                        "ai_pro" to "🤖 AI Pro",
+                        "hotel" to "🏨 Отель",
+                        "home" to "🏠 Дом",
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = profile.activeScenario == id,
+                            onClick = { vm.applyScenario(id) },
+                            label = { Text(label, fontSize = 11.sp) },
+                        )
+                    }
                 }
             }
         }

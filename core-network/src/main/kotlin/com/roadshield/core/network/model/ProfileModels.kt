@@ -262,6 +262,14 @@ data class RoadShieldProfile(
     val watchdogEnabled: Boolean = true,
     /** Auto-refresh interval in hours for curated/custom subscriptions (0 = off). */
     val autoRefreshHours: Int = 12,
+    /** Route Russian IP ranges directly in Smart mode via bundled rs-geoip-ru.srs. */
+    val geoipRuDirect: Boolean = true,
+    /** Last applied 1-click scenario id ("train", "ai_pro", "hotel", "home", or ""). */
+    val activeScenario: String = "",
+    /** Optional per-service pinned outbound tag overrides ("telegram", "claude", "ai_general", "huggingface", "youtube"). */
+    val serviceNodeBindings: Map<String, String> = emptyMap(),
+    /** Accent theme id ("sky", "emerald", "violet", "amber"). */
+    val accentColor: String = "sky",
     /** UI theme preference (dark mode by default per TZ §8). */
     val darkTheme: Boolean = true,
 ) {

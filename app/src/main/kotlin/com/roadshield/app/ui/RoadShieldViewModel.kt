@@ -38,6 +38,7 @@ class RoadShieldViewModel(
     val claudeSafety = repository.claudeSafety
     val audit = repository.audit
     val snifferDomains = repository.snifferDomains
+    val liveConnections = repository.liveConnections
     val quarantineEntries = repository.quarantineEntries
     val networkProfileRecords = repository.networkProfileRecords
     val message = repository.message
@@ -151,6 +152,23 @@ class RoadShieldViewModel(
     fun setWatchdogEnabled(enabled: Boolean) = repository.setWatchdogEnabled(enabled)
 
     fun setAutoRefreshHours(hours: Int) = repository.setAutoRefreshHours(hours)
+
+    fun setGeoipRuDirect(enabled: Boolean) = repository.setGeoipRuDirect(enabled)
+
+    fun setAccentColor(accent: String) = repository.setAccentColor(accent)
+
+    fun setServiceNodeBinding(
+        serviceKey: String,
+        outboundTag: String,
+    ) = repository.setServiceNodeBinding(serviceKey, outboundTag)
+
+    fun applyScenario(scenario: String) = repository.applyScenario(scenario)
+
+    fun refreshLiveConnections() = repository.refreshLiveConnections()
+
+    fun closeLiveConnection(id: String) = repository.closeLiveConnection(id)
+
+    fun closeAllLiveConnections() = repository.closeAllLiveConnections()
 
     fun scanCloudflareEdgeIps() = repository.scanCloudflareEdgeIps()
 

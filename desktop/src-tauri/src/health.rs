@@ -84,7 +84,7 @@ fn build_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&st
         .proxy(proxy)
         .timeout_connect(Duration::from_secs(3))
         .timeout(Duration::from_secs(8))
-        .user_agent("RoadShield-Desktop/1.5.0")
+        .user_agent("RoadShield-Desktop/1.6.0")
         .build())
 }
 

@@ -151,6 +151,16 @@ fun SettingsScreen(
                     Text("Тёмная тема", modifier = Modifier.weight(1f), fontSize = 13.sp)
                     Switch(checked = profile.darkTheme, onCheckedChange = { vm.setDarkTheme(it) })
                 }
+                Text("Акцентный цвет (Obsidian Telemetry 2.0)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("sky" to "Sky", "emerald" to "Emerald", "violet" to "Violet", "amber" to "Amber").forEach { (id, label) ->
+                        FilterChip(
+                            selected = profile.accentColor == id,
+                            onClick = { vm.setAccentColor(id) },
+                            label = { Text(label, fontSize = 10.sp) },
+                        )
+                    }
+                }
                 OutlinedButton(
                     onClick = {
                         val intent = android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)

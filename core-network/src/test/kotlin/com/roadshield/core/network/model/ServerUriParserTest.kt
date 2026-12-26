@@ -403,4 +403,63 @@ class ServerUriParserTest {
         assertFalse(byTag.getValue(pinnedReality.outboundTag)["tls"]!!.jsonObject.containsKey("fragment"))
         assertEquals(pinnedReality.outboundTag, byTag.getValue("primary-auto-out")["outbounds"]!!.jsonArray[0].jsonPrimitive.content)
     }
+
+    @Test
+    fun `v160 geoip-ru direct and per-service node binding invariants`() {
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val deNode =
+            ServerUriParser
+                .parse("vless://$id@198.51.100.70:443?security=reality&sni=www.microsoft.com&pbk=KEYDE&fp=chrome#DE%20Fast")
+                .getOrThrow()
+        val nlNode =
+            ServerUriParser
+                .parse("vless://$id@198.51.100.71:443?security=reality&sni=www.microsoft.com&pbk=KEYNL&fp=chrome#NL%20AI")
+                .getOrThrow()
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker =
+                    WorkerConfig(
+                        server = "103.31.4.1",
+                        uuid = id,
+                        domain = "worker.example.com",
+                        proxyIp = "203.0.113.10",
+                    ),
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(deNode, nlNode),
+                geoipRuDirect = true,
+                serviceNodeBindings =
+                    mapOf(
+                        "claude" to nlNode.outboundTag,
+                        "youtube" to "cf-worker-vless-out", // MUST be ignored!
+                    ),
+            )
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val ruleSets = root["route"]!!.jsonObject["rule_set"]!!.jsonArray.map { it.jsonObject["tag"]!!.jsonPrimitive.content }
+        assertTrue(ruleSets.contains("rs-geoip-ru"))
+        assertTrue(
+            root["route"]!!.jsonObject["rules"]!!.jsonArray.any {
+                it.jsonObject["outbound"]?.jsonPrimitive?.content == "direct-out" &&
+                    it.jsonObject["rule_set"]?.jsonArray?.any { t -> t.jsonPrimitive.content == "rs-geoip-ru" } == true
+            },
+        )
+        val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
+        assertEquals(nlNode.outboundTag, byTag.getValue("claude-out")["default"]!!.jsonPrimitive.content)
+        assertTrue(byTag.getValue("claude-out")["outbounds"]!!.jsonArray.any { it.jsonPrimitive.content == "ai-leak-guard-block" })
+        assertTrue(byTag.getValue("youtube-out")["default"]!!.jsonPrimitive.content != "cf-worker-vless-out")
+        assertTrue(byTag.getValue("youtube-out")["outbounds"]!!.jsonArray.none { it.jsonPrimitive.content.startsWith("cf-worker-") })
+
+        // Full tunnel mode omits rs-geoip-ru direct routing.
+        val fullRoot =
+            Json
+                .parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile.copy(routingMode = RoutingMode.FULL_TUNNEL)))
+                .jsonObject
+        assertFalse(
+            fullRoot["route"]!!.jsonObject["rule_set"]!!.jsonArray.any {
+                it.jsonObject["tag"]!!.jsonPrimitive.content == "rs-geoip-ru"
+            },
+        )
+    }
 }

@@ -329,6 +329,8 @@ fn encode_values_with_networks(
             "tls_fragment_enabled": profile.tls_fragment_enabled,
             "watchdog_enabled": profile.watchdog_enabled,
             "auto_refresh_hours": profile.auto_refresh_hours,
+            "geoip_ru_direct": profile.geoip_ru_direct,
+            "active_scenario": profile.active_scenario,
             "process_proxy": profile.process_proxy,
             "process_direct": profile.process_direct,
         }),
@@ -472,6 +474,7 @@ fn apply_routing(
         "bypass_media_travel",
         "tls_fragment_enabled",
         "watchdog_enabled",
+        "geoip_ru_direct",
     ] {
         if let Some(raw) = object.get(key) {
             let Some(flag) = raw.as_bool() else {
@@ -490,9 +493,18 @@ fn apply_routing(
                 "bypass_media_travel" => candidate.bypass_media_travel = flag,
                 "tls_fragment_enabled" => candidate.tls_fragment_enabled = flag,
                 "watchdog_enabled" => candidate.watchdog_enabled = flag,
+                "geoip_ru_direct" => candidate.geoip_ru_direct = flag,
                 _ => {}
             }
             provided += 1;
+        }
+    }
+    if let Some(raw) = object.get("active_scenario") {
+        if let Some(s) = raw.as_str() {
+            if matches!(s, "" | "train" | "ai_pro" | "hotel" | "home") {
+                candidate.active_scenario = s.to_string();
+                provided += 1;
+            }
         }
     }
     if let Some(raw) = object.get("auto_refresh_hours") {

@@ -37,7 +37,7 @@ fn build_http_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Optio
     Ok(ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.5.0")
+        .user_agent("RoadShield-Desktop/1.6.0")
         .build())
 }
 
@@ -171,7 +171,7 @@ pub fn compute_leak_verdict(
 pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
     let direct_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.5.0")
+        .user_agent("RoadShield-Desktop/1.6.0")
         .build();
     let tunnel_agent = build_http_agent(proxy_port, proxy_user, proxy_pass);
 
@@ -627,7 +627,7 @@ mod tests {
     fn embedded_manifest_matches_core_rules_count() {
         let manifest: SrsManifest =
             serde_json::from_str(include_str!("../../../app/src/main/assets/srs-manifest.json")).unwrap();
-        assert_eq!(manifest.artifacts.len(), 6);
+        assert_eq!(manifest.artifacts.len(), 7);
         assert!(manifest.artifacts.iter().all(|a| a.sha256.len() == 64 && !a.urls.is_empty()));
         let names: HashSet<&str> = manifest.artifacts.iter().map(|a| a.file_name.as_str()).collect();
         assert!(names.contains("rs-telegram.srs"));
@@ -636,5 +636,6 @@ mod tests {
         assert!(names.contains("rs-google-ai.srs"));
         assert!(names.contains("rs-youtube.srs"));
         assert!(names.contains("rs-ads-block.srs"));
+        assert!(names.contains("rs-geoip-ru.srs"));
     }
 }

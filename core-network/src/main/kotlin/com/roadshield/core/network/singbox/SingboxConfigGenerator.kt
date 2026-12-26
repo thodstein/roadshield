@@ -371,6 +371,14 @@ class SingboxConfigGenerator(
                         },
                     )
                 }
+                if (profile.routingMode == RoutingMode.SMART && profile.geoipRuDirect) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("rule_set") { add("rs-geoip-ru") }
+                            put("outbound", "direct-out")
+                        },
+                    )
+                }
             }
             putJsonArray("rule_set") {
                 add(localRuleSet("rs-telegram"))
@@ -380,6 +388,9 @@ class SingboxConfigGenerator(
                 add(localRuleSet("rs-youtube"))
                 if (profile.dataSaverEnabled) {
                     add(localRuleSet("rs-ads-block"))
+                }
+                if (profile.routingMode == RoutingMode.SMART && profile.geoipRuDirect) {
+                    add(localRuleSet("rs-geoip-ru"))
                 }
             }
         }
@@ -455,8 +466,10 @@ class SingboxConfigGenerator(
             )
 
             val telegramChoices = (listOf(primaryTag) + allProxyTags).distinct()
+            val tgBound = profile.serviceNodeBindings["telegram"]?.takeIf { it in telegramChoices }
             val telegramDefault =
                 when {
+                    tgBound != null -> tgBound
                     preferredTag != null && preferredTag in telegramChoices -> preferredTag
                     profile.telegramChannel.outboundTag in telegramChoices && profile.telegramChannel != OutboundChannel.WARP ->
                         profile.telegramChannel.outboundTag
@@ -473,8 +486,13 @@ class SingboxConfigGenerator(
             )
 
             val claudeChoices = (listOf(primaryTag) + allProxyTags + blockTag).distinct()
+            val claudeBound =
+                profile.serviceNodeBindings["claude"]?.takeIf {
+                    it in allProxyTags && it != directTag && it != blockTag
+                }
             val claudeDefault =
                 when {
+                    claudeBound != null -> claudeBound
                     preferredTag != null && preferredTag in allProxyTags -> preferredTag
                     cfFreeActive -> primaryTag
                     profile.claudeChannel != OutboundChannel.WORKER && profile.claudeChannel.outboundTag in allProxyTags ->
@@ -500,8 +518,13 @@ class SingboxConfigGenerator(
                     addAll(allProxyTags)
                     if (profile.aiGuardOpenAi || profile.aiGuardGemini) add(blockTag)
                 }.distinct()
+            val aiBound =
+                profile.serviceNodeBindings["ai_general"]?.takeIf {
+                    it in aiChoices && it != blockTag
+                }
             val aiDefault =
                 when {
+                    aiBound != null -> aiBound
                     preferredTag != null && preferredTag in aiChoices -> preferredTag
                     profile.aiGeneralChannel.outboundTag in aiChoices -> profile.aiGeneralChannel.outboundTag
                     else -> primaryTag
@@ -542,8 +565,10 @@ class SingboxConfigGenerator(
                     addAll(workerTags)
                     add(directTag)
                 }.distinct()
+            val hfBound = profile.serviceNodeBindings["huggingface"]?.takeIf { it in hfChoices }
             val hfDefault =
                 when {
+                    hfBound != null -> hfBound
                     profile.huggingfaceChannel == OutboundChannel.DIRECT -> directTag
                     preferredTag != null && preferredTag in hfChoices -> preferredTag
                     hasNonWorkerAuto && profile.huggingfaceChannel == OutboundChannel.PRIMARY_AUTO -> nonWorkerAutoTag
@@ -567,9 +592,14 @@ class SingboxConfigGenerator(
                     addAll(nonWorkerTags)
                     add(directTag)
                 }.distinct()
+            val ytBound =
+                profile.serviceNodeBindings["youtube"]?.takeIf {
+                    it in youtubeChoices && !it.startsWith("cf-worker-") && it != primaryTag
+                }
             val youtubeDefault =
                 when {
                     !profile.youtubeEnabled -> directTag
+                    ytBound != null -> ytBound
                     profile.youtubeChannel == OutboundChannel.DIRECT -> directTag
                     preferredTag != null && preferredTag in nonWorkerTags -> preferredTag
                     hasNonWorkerAuto -> nonWorkerAutoTag

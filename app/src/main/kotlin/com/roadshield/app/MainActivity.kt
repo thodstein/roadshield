@@ -46,7 +46,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             val profile by viewModel.profile.collectAsState()
-            RoadShieldTheme(darkTheme = profile.darkTheme) {
+            RoadShieldTheme(darkTheme = profile.darkTheme, accentColor = profile.accentColor) {
                 RoadShieldApp(
                     vm = viewModel,
                     onConnectRequested = ::requestConnect,
