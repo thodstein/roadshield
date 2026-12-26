@@ -121,6 +121,9 @@ object SingboxConfigMigrator {
                 else -> routeElement
             }
 
+        val migratedInbounds: JsonElement? =
+            (config["inbounds"] as? JsonArray)?.let { migrateInbounds(it) } ?: config["inbounds"]
+
         val result = LinkedHashMap<String, JsonElement>()
         var endpointsEmitted = false
         var routeEmitted = false
@@ -128,6 +131,9 @@ object SingboxConfigMigrator {
             when (key) {
                 "dns" -> {
                     result[key] = migratedDns ?: value
+                }
+                "inbounds" -> {
+                    result[key] = migratedInbounds ?: value
                 }
                 "outbounds" -> {
                     result[key] = migratedOutbounds ?: value
@@ -324,6 +330,24 @@ object SingboxConfigMigrator {
         }
         return server
     }
+
+    private fun migrateInbounds(inbounds: JsonArray): JsonArray =
+        JsonArray(
+            inbounds.map { element ->
+                val inbound = element as? JsonObject ?: return@map element
+                if (inbound.stringOrNull("type") != "tun") return@map element
+                val stack = inbound.stringOrNull("stack")?.lowercase()
+                // Bundled libbox.aar is built without `-tags with_gvisor`, so `mixed`/`gvisor`
+                // fail at `start inbound/tun[tun-in]`. Use `system` stack at runtime.
+                if (stack == null || stack == "mixed" || stack == "gvisor") {
+                    val updated = LinkedHashMap<String, JsonElement>(inbound)
+                    updated["stack"] = JsonPrimitive("system")
+                    JsonObject(updated)
+                } else {
+                    element
+                }
+            },
+        )
 
     private fun migrateUrltestOutbound(outbound: JsonObject): JsonObject {
         if (outbound.stringOrNull("url") != LEGACY_URLTEST_URL) return outbound

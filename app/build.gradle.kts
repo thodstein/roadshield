@@ -26,8 +26,8 @@ android {
         applicationId = "com.roadshield.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 16
-        versionName = "1.6.0"
+        versionCode = 17
+        versionName = "1.6.1"
 
         vectorDrawables {
             useSupportLibrary = true

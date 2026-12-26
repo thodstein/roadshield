@@ -322,13 +322,24 @@ fun DashboardScreen(
                     Surface(
                         color = RoadShieldRed.copy(alpha = 0.12f),
                         shape = RoundedCornerShape(10.dp),
+                        modifier =
+                            Modifier.fillMaxWidth().clickable {
+                                copyToClipboard(error)
+                                vm.showMessage("Ошибка скопирована в буфер")
+                            },
                     ) {
-                        Text(
-                            error,
-                            color = RoadShieldRed,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                error,
+                                color = RoadShieldRed,
+                                fontSize = 12.sp,
+                            )
+                            Text(
+                                "Нажмите, чтобы скопировать",
+                                color = RoadShieldRed.copy(alpha = 0.72f),
+                                fontSize = 10.sp,
+                            )
+                        }
                     }
                 }
                 Row(

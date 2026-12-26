@@ -514,13 +514,32 @@ class RoadShieldRepository(
                 withContext(Dispatchers.IO) {
                     runConnectFailover(current, preferWorker, quarantined)
                 }
-            val effectiveProfile =
+            val baseProfile =
                 when {
                     selected.udpBlocked && current.telegramChannel == OutboundChannel.WARP && current.hasValidWorker() ->
                         current.copy(telegramChannel = OutboundChannel.WORKER)
                     selected.preferredTag.isNotBlank() && current.preferredServerTag.isBlank() ->
                         current.copy(preferredServerTag = selected.preferredTag)
                     else -> current
+                }
+            val effectiveProfile =
+                if (baseProfile.hotspotEnabled) {
+                    val freeProxyPort =
+                        withContext(Dispatchers.IO) {
+                            pickFreeLocalPort(baseProfile.hotspot.proxyPort, 10818..10838)
+                        }
+                    val freePacPort =
+                        withContext(Dispatchers.IO) {
+                            pickFreeLocalPort(baseProfile.hotspot.pacPort, 10819..10839)
+                        }
+                    if (freeProxyPort != baseProfile.hotspot.proxyPort || freePacPort != baseProfile.hotspot.pacPort) {
+                        log("hotspot: port busy, switched runtime ports to proxy=$freeProxyPort pac=$freePacPort")
+                        baseProfile.copy(hotspot = baseProfile.hotspot.copy(proxyPort = freeProxyPort, pacPort = freePacPort))
+                    } else {
+                        baseProfile
+                    }
+                } else {
+                    baseProfile
                 }
             val configJson =
                 runCatching {
@@ -1579,7 +1598,7 @@ class RoadShieldRepository(
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/1.6.0")
+                                .header("User-Agent", "RoadShield/1.6.1")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use
@@ -1803,6 +1822,22 @@ class RoadShieldRepository(
         } catch (_: Exception) {
             ServerProbeStatus(tag = "$host:$port", reachable = false, latencyMs = -1L, detail = "QUIC/UDP недоступен")
         }
+    }
+
+    private fun pickFreeLocalPort(
+        preferred: Int,
+        fallbackRange: IntRange,
+    ): Int {
+        fun canBind(port: Int): Boolean =
+            runCatching {
+                java.net.ServerSocket().use { socket ->
+                    socket.reuseAddress = true
+                    socket.bind(InetSocketAddress("0.0.0.0", port))
+                }
+                true
+            }.getOrDefault(false)
+        if (canBind(preferred)) return preferred
+        return fallbackRange.firstOrNull { canBind(it) } ?: preferred
     }
 
     private fun probeTcpHost(

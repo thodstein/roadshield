@@ -232,17 +232,23 @@ class RoadShieldVpnService :
                 }
             }
         val server = Libbox.newCommandServer(handler, this)
-        server.start()
-        VpnRuntime.appendLog("vpn: command server started")
-        // Never pass null here: libbox v1.15 dereferences OverrideOptions without a nil check.
-        val overrideOptions =
-            OverrideOptions().apply {
-                autoRedirect = false
-                excludePackage = StringListIterator(excludedPackages)
-            }
-        server.startOrReloadService(configJson, overrideOptions)
-        VpnRuntime.appendLog("vpn: libbox service started")
-        commandServer = server
+        try {
+            server.start()
+            VpnRuntime.appendLog("vpn: command server started")
+            // Never pass null here: libbox v1.15 dereferences OverrideOptions without a nil check.
+            val overrideOptions =
+                OverrideOptions().apply {
+                    autoRedirect = false
+                    excludePackage = StringListIterator(excludedPackages)
+                }
+            server.startOrReloadService(configJson, overrideOptions)
+            VpnRuntime.appendLog("vpn: libbox service started")
+            commandServer = server
+        } catch (err: Throwable) {
+            runCatching { server.closeService() }
+            runCatching { server.close() }
+            throw err
+        }
     }
 
     private fun startPacServerIfNeeded(profile: RoadShieldProfile) {
@@ -426,35 +432,41 @@ class RoadShieldVpnService :
         var hasV4 = false
         var hasV6 = false
         forEachRoute(options.inet4Address) { prefix ->
-            hasV4 = true
-            builder.addAddress(prefix.address(), prefix.prefix())
+            if (runCatching { builder.addAddress(prefix.address(), prefix.prefix()) }.isSuccess) {
+                hasV4 = true
+            }
         }
         forEachRoute(options.inet6Address) { prefix ->
-            hasV6 = true
-            builder.addAddress(prefix.address(), prefix.prefix())
+            if (runCatching { builder.addAddress(prefix.address(), prefix.prefix()) }.isSuccess) {
+                hasV6 = true
+            }
         }
         if (!hasV4) builder.addAddress("172.19.0.1", 30)
-        if (!hasV6) builder.addAddress("fdfe:dcba:9876::1", 126)
+        if (!hasV6) runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
         var hasV4Route = false
         var hasV6Route = false
         forEachRoute(options.inet4RouteAddress) { prefix ->
-            hasV4Route = true
-            builder.addRoute(prefix.address(), prefix.prefix())
+            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                hasV4Route = true
+            }
         }
         forEachRoute(options.inet4RouteRange) { prefix ->
-            hasV4Route = true
-            builder.addRoute(prefix.address(), prefix.prefix())
+            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                hasV4Route = true
+            }
         }
         forEachRoute(options.inet6RouteAddress) { prefix ->
-            hasV6Route = true
-            builder.addRoute(prefix.address(), prefix.prefix())
+            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                hasV6Route = true
+            }
         }
         forEachRoute(options.inet6RouteRange) { prefix ->
-            hasV6Route = true
-            builder.addRoute(prefix.address(), prefix.prefix())
+            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                hasV6Route = true
+            }
         }
-        if (options.autoRoute && !hasV4Route) builder.addRoute("0.0.0.0", 0)
-        if (options.autoRoute && !hasV6Route) builder.addRoute("::", 0)
+        if (options.autoRoute && !hasV4Route) runCatching { builder.addRoute("0.0.0.0", 0) }
+        if (options.autoRoute && !hasV6Route) runCatching { builder.addRoute("::", 0) }
         var dnsCount = 0
         forEachString(options.dnsServerAddress) { dns ->
             dnsCount++
