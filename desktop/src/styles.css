@@ -8,7 +8,7 @@ body,
   width: 100%;
   height: 100%;
   margin: 0;
-  background-color: #070c16;
+  background: radial-gradient(circle at 50% -10%, rgba(56, 189, 248, 0.14), transparent 48%), #060b14;
   color: #f1f5f9;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -17,11 +17,11 @@ body,
 @keyframes pulse-ring {
   0%, 100% {
     transform: scale(1);
-    opacity: 0.45;
+    opacity: 0.4;
   }
   50% {
-    transform: scale(1.09);
-    opacity: 0.85;
+    transform: scale(1.1);
+    opacity: 0.9;
   }
 }
 
@@ -30,7 +30,7 @@ body,
 }
 
 .rs-card {
-  @apply rounded-2xl border border-rs-border/80 bg-rs-surface p-3 shadow-sm;
+  @apply rounded-2xl border border-rs-border/80 bg-rs-surface/90 p-3 shadow-sm backdrop-blur-sm;
 }
 
 .rs-input {
@@ -55,7 +55,7 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #1e2e4a;
+  background: #1f3254;
   border-radius: 999px;
 }
 

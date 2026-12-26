@@ -531,6 +531,28 @@ class UpdateManagerTest {
     }
 
     @Test
+    fun `fetchUpdateManifestWithFallback switches to secondary mirror on HTTP 500`() {
+        val failing = startServer(status = 500, body = "error code: 1101".toByteArray())
+        val goodBody =
+            """{"versionCode":10,"versionName":"1.3.0","apkUrl":"https://example.com/rs.apk","sha256":"${"a".repeat(64)}","sizeBytes":1024}"""
+                .toByteArray()
+        val backup = startServer(status = 200, body = goodBody)
+        val parsed =
+            fetchUpdateManifestWithFallback(
+                httpClient = httpClient,
+                manifestUrls =
+                    listOf(
+                        "http://127.0.0.1:${failing.port}/updates/latest.json",
+                        "http://127.0.0.1:${backup.port}/updates/latest.json",
+                    ),
+            )
+        assertEquals(10, parsed.versionCode)
+        assertEquals("1.3.0", parsed.versionName)
+        assertEquals(1, failing.requests.size)
+        assertEquals(1, backup.requests.size)
+    }
+
+    @Test
     fun `download rejects invalid Content-Range without retrying and removes part`() {
         val payload = ByteArray(20_000) { it.toByte() }
         val split = 5_000

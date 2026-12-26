@@ -106,6 +106,18 @@ fun SettingsScreen(
             if (uri != null) vm.importBackup(uri, backupPassword)
         }
 
+    val pendingPairing by vm.pendingPairing.collectAsState()
+    var showSyncQr by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingPairing) {
+        val pair = pendingPairing ?: return@LaunchedEffect
+        syncHost = pair.host
+        syncPort = pair.port.toString()
+        syncPin = pair.pin
+        pinVisible = false
+        vm.consumePendingPairing()
+    }
+
     LaunchedEffect(pendingSync) {
         val attempt = pendingSync ?: return@LaunchedEffect
         vm.busy.first { !it }
@@ -427,6 +439,15 @@ fun SettingsScreen(
                     onClick = { showForgetDialog = true },
                     enabled = !syncBusy,
                 ) { Text("Забыть доверенное устройство") }
+                if (isValidSyncPin(syncPin)) {
+                    OutlinedButton(onClick = { showSyncQr = !showSyncQr }) {
+                        Text(if (showSyncQr) "Скрыть QR" else "Показать QR сопряжения")
+                    }
+                    if (showSyncQr) {
+                        val qrUri = "roadshield-sync://pair?ip=${profile.hotspot.phoneIp}&port=45873&pin=$syncPin"
+                        com.roadshield.app.ui.components.QrCodeCard(payload = qrUri)
+                    }
+                }
                 syncPeers.forEach { peer ->
                     OutlinedButton(
                         onClick = {

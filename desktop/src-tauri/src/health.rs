@@ -17,12 +17,13 @@ pub struct HealthItem {
     pub detail: String,
 }
 
-pub const TARGETS: [(&str, &str); 5] = [
+pub const TARGETS: [(&str, &str); 6] = [
     ("Telegram", "https://telegram.org/"),
     ("Gemini", "https://gemini.google.com/"),
     ("Antigravity", "https://antigravity.google/"),
     ("ChatGPT", "https://chatgpt.com/"),
     ("Claude", "https://claude.ai/"),
+    ("Hugging Face", "https://huggingface.co/"),
 ];
 
 pub const SLOW_LATENCY_MS: i64 = 1500;
@@ -69,25 +70,30 @@ pub fn classify(
     }
 }
 
-fn build_agent(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<ureq::Agent, String> {
+fn build_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<ureq::Agent, String> {
     let proxy_url = match (proxy_user, proxy_pass) {
         (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {
-            format!("http://{user}:{pass}@127.0.0.1:10808")
+            format!("http://{user}:{pass}@127.0.0.1:{proxy_port}")
         }
-        _ => "http://127.0.0.1:10808".to_string(),
+        _ => format!("http://127.0.0.1:{proxy_port}"),
     };
     let proxy = ureq::Proxy::new(&proxy_url).map_err(|e| format!("invalid proxy url: {e}"))?;
     Ok(ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout_connect(Duration::from_secs(3))
         .timeout(Duration::from_secs(8))
-        .user_agent("RoadShield-Desktop/1.2.1")
+        .user_agent("RoadShield-Desktop/1.3.1")
         .build())
 }
 
 /// Parallel Traffic Light check through the local sing-box mixed port (127.0.0.1:10808).
 pub fn check_services(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Vec<HealthItem> {
-    let agent = match build_agent(proxy_user, proxy_pass) {
+    check_services_on_port(10808, proxy_user, proxy_pass)
+}
+
+/// Parallel Traffic Light check through a specific local sing-box mixed port.
+pub fn check_services_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Vec<HealthItem> {
+    let agent = match build_agent(proxy_port, proxy_user, proxy_pass) {
         Ok(agent) => agent,
         Err(err) => {
             return TARGETS
@@ -163,7 +169,7 @@ mod tests {
     #[test]
     fn unreachable_proxy_reports_red_for_all_services() {
         let results = check_services(Some("rsuser"), Some("wrong-password"));
-        assert_eq!(results.len(), 5);
+        assert_eq!(results.len(), 6);
         assert!(results.iter().all(|item| item.status == "RED"));
     }
 }

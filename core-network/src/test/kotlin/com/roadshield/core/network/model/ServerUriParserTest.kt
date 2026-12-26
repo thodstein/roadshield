@@ -139,5 +139,107 @@ class ServerUriParserTest {
         val dnsDirect = dnsServers.first { it["tag"]!!.jsonPrimitive.content == "dns-direct" }
         assertEquals("udp", dnsDirect["type"]!!.jsonPrimitive.content)
         assertEquals("77.88.8.8", dnsDirect["server"]!!.jsonPrimitive.content)
+
+        // Hugging Face routing & DNS proxy rule exist in runtime config.
+        assertTrue(byTag.containsKey("huggingface-out"))
+        val routeRules = root["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val hfRule = routeRules.firstOrNull { it["outbound"]?.jsonPrimitive?.content == "huggingface-out" }
+        assertTrue(hfRule != null)
+        val hfSuffixes = hfRule!!["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(hfSuffixes.contains("huggingface.co"))
+        assertTrue(hfSuffixes.contains("hf.co"))
+        val dnsRules = root["dns"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        val dnsProxyRule = dnsRules.first { it["server"]?.jsonPrimitive?.content == "dns-proxy" }
+        val dnsProxySuffixes = dnsProxyRule["domain_suffix"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(dnsProxySuffixes.contains("huggingface.co"))
+        assertTrue(dnsProxySuffixes.contains("hf.space"))
+    }
+
+    @Test
+    fun `quality scorer loopback filter and dedup work properly`() {
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val bulk =
+            """
+            vless://$id@127.0.0.1:443?security=reality&sni=www.microsoft.com&pbk=KEY1#Loopback
+            vless://$id@198.51.100.10:443?security=reality&sni=www.microsoft.com&pbk=KEY2&flow=xtls-rprx-vision#DE%20One
+            vless://$id@198.51.100.10:443?security=reality&sni=www.microsoft.com&pbk=KEY3#DE%20Dup
+            hy2://pass@198.51.100.20:443?sni=example.com#NL%20Hy2
+            """.trimIndent()
+        val (nodes, _) = ServerUriParser.parseBulk(bulk)
+        assertEquals(2, nodes.size)
+        val realityNode = nodes.first { it.protocol == ServerProtocol.VLESS_REALITY }
+        assertEquals("DE", realityNode.region)
+        assertTrue(ServerQualityScorer.isDpiResistant(ServerProtocol.VLESS_REALITY))
+        assertFalse(ServerQualityScorer.isDpiResistant(ServerProtocol.SHADOWSOCKS))
+        val realityScore = ServerQualityScorer.score(realityNode, 60)
+        assertEquals("S", ServerQualityScorer.tier(realityScore))
+        val ssNode = CustomServerNode(id = "ss-1", name = "SS", protocol = ServerProtocol.SHADOWSOCKS, server = "198.51.100.30", port = 8388, ssMethod = "aes-256-gcm", uuidOrPassword = "p")
+        assertTrue(realityScore > ServerQualityScorer.score(ssNode, 60))
+    }
+
+    @Test
+    fun `pac fromProfile includes huggingface while default matches reference`() {
+        val gen = com.roadshield.core.network.pac.PacGenerator()
+        val refPac = gen.generate(com.roadshield.core.network.pac.PacConfig())
+        assertFalse(refPac.contains("huggingface.co"))
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker = WorkerConfig(),
+                clashApiSecret = "secret",
+            )
+        val fromProf = com.roadshield.core.network.pac.PacGenerator.fromProfile(profile)
+        assertTrue(fromProf.customProxyDomains.contains("huggingface.co"))
+        assertTrue(fromProf.customProxyDomains.contains("hf.co"))
+    }
+
+    @Test
+    fun `sanitizes utls fingerprint and parses grpc reality and tuic with non-worker urltest`() {
+        assertEquals("chrome", sanitizeUtlsFingerprint("qq"))
+        assertEquals("chrome", sanitizeUtlsFingerprint("firefox"))
+        assertEquals("chrome", sanitizeUtlsFingerprint("random"))
+        assertEquals("safari", sanitizeUtlsFingerprint("safari"))
+
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val grpc =
+            ServerUriParser
+                .parse("vless://$id@198.51.100.30:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=KEYG&fp=qq&flow=xtls-rprx-vision#DE%20gRPC")
+                .getOrThrow()
+        assertEquals("tun", grpc.grpcServiceName)
+        assertEquals("chrome", grpc.fingerprint)
+        assertEquals("", grpc.flow)
+
+        val tuic =
+            ServerUriParser
+                .parse("tuic://$id:pw123@198.51.100.40:443?sni=tuic.example.com&congestion_control=bbr#NL%20TUIC")
+                .getOrThrow()
+        assertEquals(ServerProtocol.TUIC, tuic.protocol)
+        assertEquals("NL", tuic.region)
+        assertTrue(ServerQualityScorer.isDpiResistant(ServerProtocol.TUIC))
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker = WorkerConfig(),
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(grpc.copy(fingerprint = "firefox"), tuic),
+                preferredServerTag = "auto",
+            )
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
+
+        val grpcOb = byTag.getValue(grpc.outboundTag)
+        assertEquals("chrome", grpcOb["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+        assertEquals("grpc", grpcOb["transport"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertFalse(grpcOb.containsKey("flow"))
+
+        val tuicOb = byTag.getValue(tuic.outboundTag)
+        assertEquals("tuic", tuicOb["type"]!!.jsonPrimitive.content)
+
+        val nwAuto = byTag.getValue("non-worker-auto-out")
+        assertEquals("urltest", nwAuto["type"]!!.jsonPrimitive.content)
+        assertEquals("non-worker-auto-out", byTag.getValue("youtube-out")["default"]!!.jsonPrimitive.content)
+        assertEquals("non-worker-auto-out", byTag.getValue("huggingface-out")["default"]!!.jsonPrimitive.content)
     }
 }

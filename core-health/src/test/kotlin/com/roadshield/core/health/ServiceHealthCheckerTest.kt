@@ -70,7 +70,7 @@ class ServiceHealthCheckerTest {
     }
 
     @Test
-    fun `checkAll checks all five services in parallel`() {
+    fun `checkAll checks all six services in parallel`() {
         val requested = java.util.Collections.synchronizedList(mutableListOf<String>())
         val checker =
             ServiceHealthChecker { url, method, timeout ->
@@ -80,9 +80,9 @@ class ServiceHealthCheckerTest {
                 response(200, 90)
             }
         val results = checker.checkAll()
-        assertEquals(5, results.size)
+        assertEquals(6, results.size)
         assertEquals(TargetService.entries.toSet(), results.map { it.service }.toSet())
-        assertEquals(5, requested.size)
+        assertEquals(6, requested.size)
         assertTrue(results.all { it.status == HealthStatus.GREEN })
     }
 

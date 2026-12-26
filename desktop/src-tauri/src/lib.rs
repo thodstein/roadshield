@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{Manager, State};
@@ -32,13 +32,17 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 const MAX_LOCAL_LOGS: usize = 250;
 static HELLO_UNLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+static ACTIVE_MIXED_PORT: AtomicU16 = AtomicU16::new(10808);
 
 pub struct SidecarState {
     child: Mutex<Option<Child>>,
     active_channel: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
     system_proxy_enabled: AtomicBool,
+    mixed_port: AtomicU16,
+    clash_port: AtomicU16,
     logs: Arc<Mutex<VecDeque<String>>>,
+    tray: Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
 impl Default for SidecarState {
@@ -48,9 +52,134 @@ impl Default for SidecarState {
             active_channel: Mutex::new(String::new()),
             started_at: Mutex::new(None),
             system_proxy_enabled: AtomicBool::new(false),
+            mixed_port: AtomicU16::new(10808),
+            clash_port: AtomicU16::new(9090),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOCAL_LOGS))),
+            tray: Mutex::new(None),
         }
     }
+}
+
+fn pick_free_local_port(preferred: u16, fallback_start: u16, fallback_end: u16) -> u16 {
+    if std::net::TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        return preferred;
+    }
+    for port in fallback_start..=fallback_end {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    preferred
+}
+
+fn detect_competing_vpn_adapter() -> Option<String> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        let lower = iface.name.to_ascii_lowercase();
+        if lower == "roadshield-tun" {
+            continue;
+        }
+        let is_tunnel = lower == "wintun"
+            || lower.contains("wintun")
+            || lower.starts_with("tun")
+            || lower.contains("wireguard")
+            || lower.starts_with("wg")
+            || lower.starts_with("utun")
+            || lower.contains("tap-windows");
+        if is_tunnel {
+            return Some(iface.name);
+        }
+    }
+    None
+}
+
+/// Generates a 32x32 RGBA shield status badge icon for the Windows system tray.
+fn tray_icon_rgba(status: &str) -> Vec<u8> {
+    let (r, g, b): (u8, u8, u8) = match status {
+        "connected" => (16, 185, 129),  // emerald
+        "warning" => (245, 158, 11),    // amber (reconnecting / Claude safety)
+        "error" => (244, 63, 94),       // rose
+        _ => (100, 116, 139),           // slate gray (disconnected)
+    };
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * 32 + x) * 4;
+            if dist <= 13.5 {
+                let (cr, cg, cb) = if dist <= 5.5 {
+                    (248, 250, 252) // crisp white center core
+                } else if dist >= 11.2 {
+                    (11, 18, 32) // obsidian rim
+                } else {
+                    (r, g, b)
+                };
+                pixels[idx] = cr;
+                pixels[idx + 1] = cg;
+                pixels[idx + 2] = cb;
+                pixels[idx + 3] = 255;
+            }
+        }
+    }
+    pixels
+}
+
+fn update_tray_visual(state: &SidecarState, status: &str, tooltip: &str) {
+    if let Ok(guard) = state.tray.lock() {
+        if let Some(tray) = guard.as_ref() {
+            let img = tauri::image::Image::new_owned(tray_icon_rgba(status), 32, 32);
+            let _ = tray.set_icon(Some(img));
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hidden_cmd(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(windows))]
+fn hidden_cmd(program: &str) -> Command {
+    Command::new(program)
+}
+
+/// Detects the current Windows Wi-Fi SSID via `netsh wlan show interfaces` without flashing a console.
+/// Returns `(network_key, display_ssid, is_wifi)`.
+fn detect_current_wifi_ssid() -> (String, String, bool) {
+    #[cfg(windows)]
+    {
+        if let Ok(output) = hidden_cmd("netsh")
+            .args(["wlan", "show", "interfaces"])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let key = k.trim();
+                        if key.eq_ignore_ascii_case("SSID") {
+                            let ssid = v.trim();
+                            if !ssid.is_empty() {
+                                return (format!("wifi:{ssid}"), ssid.to_string(), true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ("desktop:lan".to_string(), "Ethernet / LAN".to_string(), false)
 }
 
 fn push_local_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
@@ -74,6 +203,8 @@ pub struct TunnelStatus {
     config_path: Option<String>,
     service_pipe: String,
     uptime_seconds: u64,
+    mixed_port: u16,
+    clash_port: u16,
 }
 
 fn find_sidecar() -> Option<PathBuf> {
@@ -248,7 +379,7 @@ impl failover::ChannelProbe for RealChannelProbe {
                     .custom_servers
                     .iter()
                     .find(|n| n.outbound_tag() == endpoint.id)
-                    .map(|n| matches!(n.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Wireguard))
+                    .map(|n| matches!(n.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic | servers::ServerProtocol::Wireguard))
                     .unwrap_or(false);
                 if is_udp {
                     servers::probe_udp_wg(&endpoint.host, endpoint.port, timeout_ms)
@@ -280,16 +411,18 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
     let quarantine = load_quarantine();
     let quarantined = quarantine.active_addresses(now_ms);
     let mut np = load_network_profiles();
-    let prefer_worker = np.should_start_with_worker("desktop:default");
+    let (network_key, _, _) = detect_current_wifi_ssid();
+    let prefer_worker = np.should_start_with_worker(&network_key);
 
     let mut effective = profile.clone();
-    if !effective.preferred_server_tag.is_empty() {
+    let explicit_pref = !effective.preferred_server_tag.is_empty() && effective.preferred_server_tag != "auto";
+    if explicit_pref {
         if let Some(node) = effective
             .custom_servers
             .iter()
             .find(|n| n.enabled && n.outbound_tag() == effective.preferred_server_tag)
         {
-            let ping = if matches!(node.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Wireguard) {
+            let ping = if matches!(node.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic | servers::ServerProtocol::Wireguard) {
                 servers::probe_udp_wg(&node.server, node.port, 1800)
             } else {
                 servers::probe_tcp(&node.server, node.port, 1800)
@@ -313,6 +446,45 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
         }
     }
 
+    // Multi-node auto pool: sort enabled custom servers by verified status, quality score, and latency.
+    let mut active_nodes: Vec<servers::CustomServerNode> = effective
+        .active_custom_servers()
+        .into_iter()
+        .cloned()
+        .collect();
+    active_nodes.sort_by(|a, b| {
+        let av = a.verified_hf || a.verified_claude;
+        let bv = b.verified_hf || b.verified_claude;
+        bv.cmp(&av)
+            .then_with(|| b.quality_score.cmp(&a.quality_score))
+            .then_with(|| {
+                let la = if a.last_latency_ms > 0 { a.last_latency_ms } else { i64::MAX };
+                let lb = if b.last_latency_ms > 0 { b.last_latency_ms } else { i64::MAX };
+                la.cmp(&lb)
+            })
+    });
+    if !active_nodes.is_empty() && (!explicit_pref || !effective.has_valid_warp()) {
+        for node in &active_nodes {
+            let host_lower = node.server.to_ascii_lowercase();
+            if quarantined.iter().any(|q| q.to_ascii_lowercase().starts_with(&host_lower)) {
+                continue;
+            }
+            let ping = if matches!(node.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic | servers::ServerProtocol::Wireguard) {
+                servers::probe_udp_wg(&node.server, node.port, 1600)
+            } else {
+                servers::probe_tcp(&node.server, node.port, 1600)
+            };
+            if ping.reachable {
+                let label = if active_nodes.len() > 1 {
+                    format!("Авто ({} узлов) • {} ({})", active_nodes.len(), node.name, node.protocol.badge())
+                } else {
+                    format!("{} ({}) • {} мс", node.name, node.protocol.badge(), ping.latency_ms)
+                };
+                return (effective, label);
+            }
+        }
+    }
+
     let primary_warp = if effective.has_valid_warp() {
         Some(failover::ChannelEndpoint {
             kind: failover::ChannelKind::Warp,
@@ -323,7 +495,27 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
     } else {
         None
     };
-    let manual = effective.active_custom_servers().first().map(|n| failover::ChannelEndpoint {
+    let backup_warps: Vec<failover::ChannelEndpoint> = if effective.has_valid_warp() {
+        np.records()
+            .iter()
+            .filter_map(|r| {
+                let ep = r.endpoint.as_deref()?;
+                if ep == effective.warp_server || ep.is_empty() {
+                    return None;
+                }
+                Some(failover::ChannelEndpoint {
+                    kind: failover::ChannelKind::Warp,
+                    id: format!("warp-backup-{ep}"),
+                    host: ep.to_string(),
+                    port: effective.warp_port,
+                })
+            })
+            .take(3)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let manual = active_nodes.first().map(|n| failover::ChannelEndpoint {
         kind: failover::ChannelKind::Manual,
         id: n.outbound_tag(),
         host: n.server.clone(),
@@ -357,7 +549,7 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
     };
     let input = failover::FailoverInput {
         primary_warp,
-        backup_warps: Vec::new(),
+        backup_warps,
         worker: worker_ep,
         smart_dns,
         manual,
@@ -380,7 +572,7 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
         .and_then(|s| s.latency_ms);
     let label = match result.selected_kind {
         Some(failover::ChannelKind::Warp) => {
-            np.record_mobile("desktop:default", "warp-amnezia-out", Some(effective.warp_server.clone()), false, now_ms);
+            np.record_mobile(&network_key, "warp-amnezia-out", Some(effective.warp_server.clone()), false, now_ms);
             save_network_profiles(&np);
             match latency {
                 Some(ms) => format!("WARP + AmneziaWG • {ms} мс"),
@@ -388,7 +580,7 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
             }
         }
         Some(failover::ChannelKind::Worker) => {
-            np.record_mobile("desktop:default", "cf-worker-vless-out", None, udp_blocked, now_ms);
+            np.record_mobile(&network_key, "cf-worker-vless-out", None, udp_blocked, now_ms);
             save_network_profiles(&np);
             match latency {
                 Some(ms) => format!("Cloudflare Worker ({}) • {ms} мс", effective.proxy_ip),
@@ -407,7 +599,7 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
                 None => name,
             }
         }
-        _ => "Авто (WARP → Worker)".into(),
+        _ => "Авто (urltest)".into(),
     };
     (effective, label)
 }
@@ -543,10 +735,11 @@ fn pac_body() -> String {
     let profile = load_profile_raw()
         .ok()
         .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok());
+    let active_port = ACTIVE_MIXED_PORT.load(Ordering::Relaxed);
     let config = match profile {
         Some(profile) => PacConfig {
             phone_ip: "127.0.0.1".into(),
-            proxy_port: 10808,
+            proxy_port: active_port,
             full_tunnel_mode: profile.full_tunnel_mode,
             ai_geo_leak_guard: true,
             youtube_proxy_enabled: profile.youtube_channel != "direct-out",
@@ -554,6 +747,7 @@ fn pac_body() -> String {
         },
         None => PacConfig {
             phone_ip: "127.0.0.1".into(),
+            proxy_port: active_port,
             ..PacConfig::default()
         },
     };
@@ -624,11 +818,12 @@ fn set_system_proxy(mode: Option<String>, state: State<'_, SidecarState>) -> Res
         return Err(format!("Неизвестный режим прокси: {mode}"));
     }
     let (user, pass) = load_hotspot_credentials();
+    let mixed_port = state.mixed_port.load(Ordering::Relaxed).to_string();
     let args: Vec<String> = vec![
         "-PhoneIp".into(),
         "127.0.0.1".into(),
         "-ProxyPort".into(),
-        "10808".into(),
+        mixed_port,
         "-PacPort".into(),
         "10809".into(),
         "-User".into(),
@@ -664,7 +859,7 @@ fn clear_system_proxy(state: State<'_, SidecarState>) -> Result<String, String> 
     result
 }
 
-fn ensure_config_from_profile() -> Result<(PathBuf, String), String> {
+fn ensure_config_from_profile(state: &SidecarState) -> Result<(PathBuf, String), String> {
     if let Some(env_path) = std::env::var("ROADSHIELD_CONFIG_PATH")
         .ok()
         .map(PathBuf::from)
@@ -677,7 +872,28 @@ fn ensure_config_from_profile() -> Result<(PathBuf, String), String> {
         serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
     validate_real_profile(&profile)?;
     let (effective, active_label) = select_connect_channel(&profile);
-    let config_text = config::generate_runtime_config(&effective)?;
+    let mut config_text = config::generate_runtime_config(&effective)?;
+    // Automatically pick free local ports if 10808/9090 are occupied (e.g. by another proxy like xray).
+    let mixed_port = pick_free_local_port(10808, 10818, 10838);
+    let clash_port = pick_free_local_port(9090, 9095, 9115);
+    if let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&config_text) {
+        if let Some(inbounds) = root.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+            for inbound in inbounds.iter_mut() {
+                if inbound.get("type").and_then(|v| v.as_str()) == Some("mixed") {
+                    inbound["listen_port"] = serde_json::json!(mixed_port);
+                }
+            }
+        }
+        if let Some(api) = root.get_mut("experimental").and_then(|e| e.get_mut("clash_api")) {
+            api["external_controller"] = serde_json::json!(format!("127.0.0.1:{clash_port}"));
+        }
+        if let Ok(patched) = serde_json::to_string_pretty(&root) {
+            config_text = patched;
+        }
+    }
+    state.mixed_port.store(mixed_port, Ordering::Relaxed);
+    state.clash_port.store(clash_port, Ordering::Relaxed);
+    ACTIVE_MIXED_PORT.store(mixed_port, Ordering::Relaxed);
     let dir = app_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = generated_config_file();
@@ -739,6 +955,8 @@ fn get_status(state: State<'_, SidecarState>) -> TunnelStatus {
         config_path: config_path().map(|p| p.display().to_string()),
         service_pipe: service::DEFAULT_PIPE_NAME.to_string(),
         uptime_seconds: uptime,
+        mixed_port: state.mixed_port.load(Ordering::Relaxed),
+        clash_port: state.clash_port.load(Ordering::Relaxed),
     }
 }
 
@@ -770,19 +988,31 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
                 *started = None;
             }
             disable_system_proxy_if_enabled(state);
+            update_tray_visual(state, "disconnected", "RoadShield — Отключено");
             return Ok("Туннель остановлен: RoadShieldCoreService".into());
         }
         require_hello()?;
-        let (cfg, active_label) = ensure_config_from_profile()?;
+        update_tray_visual(state, "warning", "RoadShield — Подключение...");
+        let (cfg, active_label) = match ensure_config_from_profile(state) {
+            Ok(pair) => pair,
+            Err(err) => {
+                update_tray_visual(state, "error", "RoadShield — Ошибка");
+                return Err(err);
+            }
+        };
         let response = service_reply(&format!("TUNNEL_START\t{}", cfg.display()));
         let _ = std::fs::remove_file(&cfg);
-        response.ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string())??;
+        if let Err(err) = response.ok_or_else(|| "RoadShieldCoreService не ответила на TUNNEL_START".to_string()).and_then(|r| r) {
+            update_tray_visual(state, "error", "RoadShield — Ошибка запуска");
+            return Err(err);
+        }
         if let Ok(mut channel) = state.active_channel.lock() {
             *channel = active_label.clone();
         }
         if let Ok(mut started) = state.started_at.lock() {
             *started = Some(Instant::now());
         }
+        update_tray_visual(state, "connected", &format!("RoadShield — {active_label}"));
         return Ok(format!("Туннель запущен: {active_label}"));
     }
     let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
@@ -790,15 +1020,24 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             stop_locked(&mut guard, state)?;
             disable_system_proxy_if_enabled(state);
+            update_tray_visual(state, "disconnected", "RoadShield — Отключено");
             return Ok("Туннель остановлен".into());
         }
         *guard = None;
     }
     require_hello()?;
     let sidecar = find_sidecar().ok_or_else(|| {
+        update_tray_visual(state, "error", "RoadShield — sing-box не найден");
         "sing-box.exe sidecar не найден: запустите scripts/fetch-desktop-binaries.ps1 (Windows amd64, AmneziaWG-сборка)".to_string()
     })?;
-    let (cfg, active_label) = ensure_config_from_profile()?;
+    update_tray_visual(state, "warning", "RoadShield — Подключение...");
+    let (cfg, active_label) = match ensure_config_from_profile(state) {
+        Ok(pair) => pair,
+        Err(err) => {
+            update_tray_visual(state, "error", "RoadShield — Ошибка");
+            return Err(err);
+        }
+    };
     let base_dir = sidecar
         .parent()
         .map(|p| p.to_path_buf())
@@ -875,10 +1114,71 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
     if let Ok(mut started) = state.started_at.lock() {
         *started = Some(Instant::now());
     }
+    update_tray_visual(state, "connected", &format!("RoadShield — {active_label}"));
     Ok(format!("Туннель запущен: {active_label}"))
 }
 
+fn auto_refresh_pool_if_low() -> Option<usize> {
+    let raw = load_profile_raw().ok()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).ok()?;
+    if profile.active_custom_servers().len() >= 2 {
+        return None;
+    }
+    let quarantined: std::collections::HashSet<String> = load_quarantine()
+        .active(SystemClock.now_ms() as i64)
+        .into_iter()
+        .map(|q| q.address.split(':').next().unwrap_or("").to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sources: Vec<(&str, &str)> = servers::SUBSCRIPTION_SOURCES
+        .iter()
+        .take(4)
+        .map(|s| (s.id, s.url))
+        .collect();
+    let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 10);
+    if alive.is_empty() {
+        return None;
+    }
+    let final_nodes = if let Some(sb) = find_sidecar() {
+        let wd = sb.parent().map(|p| p.to_path_buf()).unwrap_or_else(app_data_dir);
+        match servers::deep_vet_with_singbox(&sb, &wd, &alive) {
+            Ok((vetted, dirty)) => {
+                if !dirty.is_empty() {
+                    let mut q = load_quarantine();
+                    let now = SystemClock.now_ms() as i64;
+                    for h in &dirty {
+                        q.quarantine(h, warp::QuarantineReason::Http403, now);
+                    }
+                    save_quarantine(&q);
+                }
+                vetted.into_iter().filter(|n| n.verified_hf || n.verified_claude).collect::<Vec<_>>()
+            }
+            Err(_) => alive,
+        }
+    } else {
+        alive
+    };
+    if final_nodes.is_empty() {
+        return None;
+    }
+    let count = final_nodes.len();
+    let mut merged = final_nodes;
+    for old in profile.custom_servers.drain(..) {
+        if !merged.iter().any(|n| n.server.eq_ignore_ascii_case(&old.server) && n.port == old.port) {
+            merged.push(old);
+        }
+    }
+    merged.truncate(24);
+    profile.custom_servers = merged;
+    profile.preferred_server_tag = "auto".into();
+    if let Ok(json) = serde_json::to_string(&profile) {
+        let _ = save_profile_raw(json);
+    }
+    Some(count)
+}
+
 fn do_fix(state: &SidecarState) -> Result<String, String> {
+    update_tray_visual(state, "warning", "RoadShield — Восстановление связи...");
     if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
         if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
             service_reply("TUNNEL_STOP")
@@ -889,8 +1189,12 @@ fn do_fix(state: &SidecarState) -> Result<String, String> {
         let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
         stop_locked(&mut guard, state)?;
     }
+    let refreshed = auto_refresh_pool_if_low();
     let message = do_toggle(state)?;
-    Ok(format!("Соединение перезапущено: {message}"))
+    match refreshed {
+        Some(n) => Ok(format!("Пул обновлён (+{n} живых) • {message}")),
+        None => Ok(format!("Соединение перезапущено: {message}")),
+    }
 }
 
 #[tauri::command]
@@ -918,7 +1222,19 @@ fn get_config_preview(profile: Option<ProfileInput>) -> Result<String, String> {
 
 #[tauri::command]
 fn get_pac_preview(pac_config: Option<PacConfig>) -> Result<String, String> {
-    pac::generate_pac(&pac_config.unwrap_or_default())
+    let mut cfg = pac_config.unwrap_or_default();
+    if let Ok(raw) = load_profile_raw() {
+        if let Ok(p) = serde_json::from_str::<ProfileInput>(&raw) {
+            if p.huggingface_channel != "direct-out" {
+                for domain in config::HUGGINGFACE_DOMAINS {
+                    if !cfg.custom_proxy_domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+                        cfg.custom_proxy_domains.push((*domain).to_string());
+                    }
+                }
+            }
+        }
+    }
+    pac::generate_pac(&cfg)
 }
 
 #[tauri::command]
@@ -939,10 +1255,15 @@ fn get_windows_proxy_command(
 }
 
 #[tauri::command]
-async fn check_health(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<Vec<HealthItem>, String> {
+async fn check_health(
+    state: State<'_, SidecarState>,
+    proxy_user: Option<String>,
+    proxy_pass: Option<String>,
+) -> Result<Vec<HealthItem>, String> {
+    let port = state.mixed_port.load(Ordering::Relaxed);
     let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     tauri::async_runtime::spawn_blocking(move || {
-        health::check_services(user.as_deref(), pass.as_deref())
+        health::check_services_on_port(port, user.as_deref(), pass.as_deref())
     })
     .await
     .map_err(|e| format!("health check failed: {e}"))
@@ -983,17 +1304,23 @@ fn regenerate_amnezia_preset() -> warp::AmneziaPreset {
 }
 
 #[tauri::command]
-async fn run_ip_dns_audit(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<IpDnsAuditResult, String> {
+async fn run_ip_dns_audit(
+    state: State<'_, SidecarState>,
+    proxy_user: Option<String>,
+    proxy_pass: Option<String>,
+) -> Result<IpDnsAuditResult, String> {
+    let port = state.mixed_port.load(Ordering::Relaxed);
     let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::run_audit(user.as_deref(), pass.as_deref())
+        diagnostics::run_audit_on_port(port, user.as_deref(), pass.as_deref())
     })
     .await
     .map_err(|e| format!("audit failed: {e}"))
 }
 
 #[tauri::command]
-async fn fetch_sniffer(clash_secret: String) -> Result<Vec<SniffedDomain>, String> {
+async fn fetch_sniffer(state: State<'_, SidecarState>, clash_secret: String) -> Result<Vec<SniffedDomain>, String> {
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
     let secret = if clash_secret.trim().is_empty() {
         let raw = load_profile_raw()?;
         let profile: ProfileInput =
@@ -1007,21 +1334,27 @@ async fn fetch_sniffer(clash_secret: String) -> Result<Vec<SniffedDomain>, Strin
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        LiveDomainSniffer::fetch_from_clash_api(&secret, now)
+        LiveDomainSniffer::fetch_from_clash_api_on_port(clash_port, &secret, now)
     })
     .await
     .map_err(|e| format!("sniffer failed: {e}"))?
 }
 
 #[tauri::command]
-async fn check_claude_safety(proxy_user: Option<String>, proxy_pass: Option<String>) -> Result<serde_json::Value, String> {
+async fn check_claude_safety(
+    state: State<'_, SidecarState>,
+    proxy_user: Option<String>,
+    proxy_pass: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let port = state.mixed_port.load(Ordering::Relaxed);
     let (user, pass) = resolve_proxy_credentials(proxy_user, proxy_pass);
     let (safe, indicator, warning) = tauri::async_runtime::spawn_blocking(move || {
-        diagnostics::check_claude_safety(user.as_deref(), pass.as_deref())
+        diagnostics::check_claude_safety_on_port(port, user.as_deref(), pass.as_deref())
     })
     .await
     .map_err(|e| format!("claude safety failed: {e}"))??;
     if !safe {
+        update_tray_visual(state.inner(), "warning", "RoadShield — Риск IP для Claude");
         if let Ok(raw) = load_profile_raw() {
             if let Ok(profile) = serde_json::from_str::<ProfileInput>(&raw) {
                 let target = if profile.claude_channel == "warp-amnezia-out" {
@@ -1088,6 +1421,474 @@ async fn scan_edge_ips() -> Result<Vec<servers::ServerPing>, String> {
     tauri::async_runtime::spawn_blocking(servers::scan_edge_ips)
         .await
         .map_err(|e| format!("edge scan failed: {e}"))
+}
+
+#[tauri::command]
+async fn discover_quality_servers(
+    feed_ids: Vec<String>,
+    custom_url: Option<String>,
+    dpi_resistant_only: Option<bool>,
+    deep_verify: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let dpi_only = dpi_resistant_only.unwrap_or(true);
+    let do_deep = deep_verify.unwrap_or(true);
+    let quarantined: std::collections::HashSet<String> = load_quarantine()
+        .active(SystemClock.now_ms() as i64)
+        .into_iter()
+        .map(|q| q.address.split(':').next().unwrap_or("").to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sidecar = find_sidecar();
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let mut sources: Vec<(String, String)> = Vec::new();
+        for id in &feed_ids {
+            if let Some(preset) = servers::find_subscription(id) {
+                sources.push((preset.id.to_string(), preset.url.to_string()));
+            }
+        }
+        if let Some(url) = custom_url {
+            let trimmed = url.trim().to_string();
+            if trimmed.starts_with("https://") && !trimmed.contains(' ') {
+                sources.push(("custom".into(), trimmed));
+            }
+        }
+        if sources.is_empty() {
+            for preset in servers::SUBSCRIPTION_SOURCES {
+                sources.push((preset.id.to_string(), preset.url.to_string()));
+            }
+        }
+        let borrowed: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(id, url)| (id.as_str(), url.as_str()))
+            .collect();
+        let (alive_nodes, fetched_count) =
+            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 10);
+        let alive_count = alive_nodes.len();
+        let (final_nodes, dirty_hosts) = if do_deep && !alive_nodes.is_empty() {
+            if let Some(sb) = sidecar {
+                let workdir = sb
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(app_data_dir);
+                servers::deep_vet_with_singbox(&sb, &workdir, &alive_nodes)?
+            } else {
+                (alive_nodes, Vec::new())
+            }
+        } else {
+            (alive_nodes, Vec::new())
+        };
+        let quarantined_count = dirty_hosts.len();
+        if !dirty_hosts.is_empty() {
+            let mut q = load_quarantine();
+            let now = SystemClock.now_ms() as i64;
+            for host in &dirty_hosts {
+                q.quarantine(host, warp::QuarantineReason::Http403, now);
+            }
+            save_quarantine(&q);
+        }
+        let verified_clean = final_nodes
+            .iter()
+            .filter(|n| n.verified_hf && n.verified_claude && n.verified_telegram)
+            .count();
+        Ok(serde_json::json!({
+            "nodes": final_nodes,
+            "fetched": fetched_count,
+            "alive": alive_count,
+            "verified_clean": verified_clean,
+            "quarantined_count": quarantined_count,
+        }))
+    })
+    .await
+    .map_err(|e| format!("discovery failed: {e}"))?
+}
+
+#[tauri::command]
+async fn vet_existing_servers() -> Result<serde_json::Value, String> {
+    let raw = load_profile_raw()?;
+    let profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if profile.custom_servers.is_empty() {
+        return Err("Список серверов пуст — сначала нажмите «Найти и проверить»".into());
+    }
+    let sidecar = find_sidecar().ok_or_else(|| "sing-box.exe не найден".to_string())?;
+    let workdir = sidecar
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(app_data_dir);
+    let nodes = profile.custom_servers.clone();
+    let (vetted, dirty_hosts) = tauri::async_runtime::spawn_blocking(move || {
+        servers::deep_vet_with_singbox(&sidecar, &workdir, &nodes)
+    })
+    .await
+    .map_err(|e| format!("vetting failed: {e}"))??;
+    if !dirty_hosts.is_empty() {
+        let mut q = load_quarantine();
+        let now = SystemClock.now_ms() as i64;
+        for host in &dirty_hosts {
+            q.quarantine(host, warp::QuarantineReason::Http403, now);
+        }
+        save_quarantine(&q);
+    }
+    let verified_clean = vetted
+        .iter()
+        .filter(|n| n.verified_hf && n.verified_claude && n.verified_telegram)
+        .count();
+    Ok(serde_json::json!({
+        "nodes": vetted,
+        "verified_clean": verified_clean,
+        "quarantined_count": dirty_hosts.len(),
+    }))
+}
+
+#[tauri::command]
+fn get_current_network_info() -> serde_json::Value {
+    let (network_key, ssid, is_wifi) = detect_current_wifi_ssid();
+    let np = load_network_profiles();
+    let known = np.records().iter().any(|r| r.key == network_key);
+    let competing_vpn = detect_competing_vpn_adapter();
+    serde_json::json!({
+        "network_key": network_key,
+        "ssid": ssid,
+        "is_wifi": is_wifi,
+        "is_new_wifi": is_wifi && !known,
+        "competing_vpn": competing_vpn,
+    })
+}
+
+#[tauri::command]
+async fn get_clash_stats(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return Ok(serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 }));
+    }
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1200))
+            .build();
+        match agent
+            .get(&format!("http://127.0.0.1:{clash_port}/connections"))
+            .set("Authorization", &format!("Bearer {secret}"))
+            .call()
+        {
+            Ok(resp) => {
+                if let Ok(v) = resp.into_json::<serde_json::Value>() {
+                    let up = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let down = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let conns = v
+                        .get("connections")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    return serde_json::json!({
+                        "upload_total": up,
+                        "download_total": down,
+                        "active_connections": conns,
+                    });
+                }
+                serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 })
+            }
+            Err(_) => serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 }),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 })))
+}
+
+#[tauri::command]
+async fn get_clash_proxies(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1200))
+            .build();
+        let Ok(resp) = agent
+            .get(&format!("http://127.0.0.1:{clash_port}/proxies"))
+            .set("Authorization", &format!("Bearer {secret}"))
+            .call()
+        else {
+            return serde_json::json!({});
+        };
+        let Ok(root) = resp.into_json::<serde_json::Value>() else {
+            return serde_json::json!({});
+        };
+        let proxies = root.get("proxies").and_then(|v| v.as_object());
+        let now_of = |tag: &str| -> String {
+            proxies
+                .and_then(|m| m.get(tag))
+                .and_then(|p| p.get("now"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let mut delays = serde_json::Map::new();
+        if let Some(map) = proxies {
+            for (tag, val) in map {
+                if let Some(hist) = val.get("history").and_then(|h| h.as_array()) {
+                    if let Some(last_delay) = hist.last().and_then(|e| e.get("delay")).and_then(|d| d.as_u64()) {
+                        delays.insert(tag.clone(), serde_json::json!(last_delay));
+                    }
+                }
+            }
+        }
+        serde_json::json!({
+            "primary_now": now_of("primary-auto-out"),
+            "non_worker_now": now_of("non-worker-auto-out"),
+            "huggingface_now": now_of("huggingface-out"),
+            "claude_now": now_of("claude-out"),
+            "delays": serde_json::Value::Object(delays),
+        })
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({})))
+}
+
+#[tauri::command]
+async fn switch_clash_proxy(
+    state: State<'_, SidecarState>,
+    group: String,
+    target: String,
+) -> Result<String, String> {
+    if !matches!(
+        group.as_str(),
+        "primary-auto-out" | "non-worker-auto-out" | "huggingface-out" | "claude-out" | "telegram-out" | "ai-general-out" | "youtube-out"
+    ) {
+        return Err(format!("Недопустимая группа прокси: {group}"));
+    }
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+        let url = format!("http://127.0.0.1:{clash_port}/proxies/{group}");
+        agent
+            .put(&url)
+            .set("Authorization", &format!("Bearer {secret}"))
+            .send_json(serde_json::json!({ "name": target }))
+            .map_err(|e| format!("Не удалось переключить узел: {e}"))?;
+        Ok(format!("{group} → {target}"))
+    })
+    .await
+    .map_err(|e| format!("switch failed: {e}"))?
+}
+
+#[tauri::command]
+async fn retest_clash_urltest(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
+    let clash_port = state.clash_port.load(Ordering::Relaxed);
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return Err("Clash API secret отсутствует".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(7)).build();
+        let mut results = serde_json::Map::new();
+        for group in ["primary-auto-out", "non-worker-auto-out"] {
+            let url = format!(
+                "http://127.0.0.1:{clash_port}/group/{group}/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=5000"
+            );
+            if let Ok(resp) = agent
+                .get(&url)
+                .set("Authorization", &format!("Bearer {secret}"))
+                .call()
+            {
+                if let Ok(v) = resp.into_json::<serde_json::Value>() {
+                    results.insert(group.to_string(), v);
+                }
+            }
+        }
+        Ok(serde_json::Value::Object(results))
+    })
+    .await
+    .map_err(|e| format!("retest failed: {e}"))?
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(out) = hidden_cmd("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "RoadShield"])
+            .output()
+        {
+            return out.status.success();
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let value = format!("\"{}\"", exe.display());
+            let out = hidden_cmd("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RoadShield",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok("Автозапуск с Windows включён".into())
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        } else {
+            let _ = hidden_cmd("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "RoadShield",
+                    "/f",
+                ])
+                .output();
+            Ok("Автозапуск с Windows отключён".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Автозапуск поддерживается только на Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn install_or_update_core_service() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .ok_or_else(|| "Не найден каталог приложения".to_string())?;
+            let script = [
+                exe_dir.join("install-core-service.ps1"),
+                exe_dir.join("resources/install-core-service.ps1"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install-core-service.ps1"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "install-core-service.ps1 не найден".to_string())?;
+            let bin = [
+                exe_dir.join("roadshield-core-service.exe"),
+                exe_dir.join("binaries/roadshield-core-service.exe"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries/roadshield-core-service.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "roadshield-core-service.exe не найден".to_string())?;
+            let sha = sha256_file_hex(&bin).ok_or_else(|| "Не удалось вычислить SHA-256".to_string())?;
+            let ps_cmd = format!(
+                "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\" -BinaryPath \"{}\" -ExpectedSha256 {}'; exit $p.ExitCode",
+                script.display(),
+                bin.display(),
+                sha
+            );
+            let out = hidden_cmd("powershell.exe")
+                .args(["-NoLogo", "-NoProfile", "-Command", &ps_cmd])
+                .output()
+                .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+            if out.status.success() {
+                Ok("Служба RoadShieldCoreService успешно установлена/обновлена".into())
+            } else {
+                Err(format!("Установка службы не завершена (код {:?})", out.status.code()))
+            }
+        })
+        .await
+        .map_err(|e| format!("installer failed: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Служба поддерживается только на Windows".into())
+    }
+}
+
+#[tauri::command]
+async fn list_running_processes() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut names = std::collections::BTreeSet::new();
+        if let Ok(output) = hidden_cmd("tasklist").args(["/FO", "CSV", "/NH"]).output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    if let Some(first) = line.split(',').next() {
+                        let exe = first.trim().trim_matches('"').trim();
+                        if exe.to_ascii_lowercase().ends_with(".exe") && !exe.is_empty() {
+                            names.insert(exe.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        names.into_iter().take(200).collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[tauri::command]
+async fn get_service_diagnostics() -> serde_json::Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        let reachable = service::request_blocking(service::DEFAULT_PIPE_NAME, "PING").is_ok();
+        let installed = PathBuf::from(r"C:\Program Files\RoadShieldCore\roadshield-core-service.exe");
+        let bundled = std::env::current_exe().ok().and_then(|e| {
+            let dir = e.parent()?.to_path_buf();
+            [dir.join("roadshield-core-service.exe"), dir.join("binaries/roadshield-core-service.exe")]
+                .into_iter()
+                .find(|p| p.is_file())
+        });
+        let installed_sha = if installed.is_file() { sha256_file_hex(&installed) } else { None };
+        let bundled_sha = bundled.as_ref().and_then(|p| sha256_file_hex(p));
+        let version_matches = match (&installed_sha, &bundled_sha) {
+            (Some(a), Some(b)) => a == b,
+            _ => installed.is_file() && reachable,
+        };
+        serde_json::json!({
+            "reachable": reachable,
+            "installed": installed.is_file(),
+            "version_matches": version_matches,
+            "install_hint": "scripts/install-core-service.ps1",
+        })
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({ "reachable": false, "installed": false, "version_matches": false }))
 }
 
 #[tauri::command]
@@ -1339,7 +2140,8 @@ async fn sync_as_client(
         move || -> Result<(sync::SyncOutcome, ProfileInput, Vec<String>, profile_sync::SyncMetaFile), String> {
             let now = sync_now_secs();
             let meta = profile_sync::load_meta(&worker_meta_path);
-            let records = profile_sync::build_local_records(&profile, &meta, now);
+            let np_json = std::fs::read_to_string(network_profiles_file()).ok();
+            let records = profile_sync::build_local_records_with_networks(&profile, np_json.as_deref(), &meta, now);
             let mut device_state = sync_state::ensure_identity(&state_path)?;
             let identity =
                 sync::PairingIdentity::from_seed(sync_state::ed25519_seed(&device_state)?);
@@ -1366,6 +2168,11 @@ async fn sync_as_client(
             let _ = std::io::Write::flush(&mut tls_stream);
             let (updated, applied) = profile_sync::apply_records(&profile, &outcome.records);
             validate_real_profile(&updated)?;
+            if let Some(np_remote) = profile_sync::extract_network_profiles(&outcome.records) {
+                let dir = app_data_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(network_profiles_file(), np_remote);
+            }
             let next_meta = profile_sync::update_meta_after_merge(
                 &updated,
                 &meta,
@@ -1406,7 +2213,8 @@ async fn sync_as_server(
         move || -> Result<(sync::SyncOutcome, ProfileInput, Vec<String>, profile_sync::SyncMetaFile), String> {
             let now = sync_now_secs();
             let meta = profile_sync::load_meta(&worker_meta_path);
-            let records = profile_sync::build_local_records(&profile, &meta, now);
+            let np_json = std::fs::read_to_string(network_profiles_file()).ok();
+            let records = profile_sync::build_local_records_with_networks(&profile, np_json.as_deref(), &meta, now);
             let mut device_state = sync_state::ensure_identity(&state_path)?;
             let identity =
                 sync::PairingIdentity::from_seed(sync_state::ed25519_seed(&device_state)?);
@@ -1466,6 +2274,11 @@ async fn sync_as_server(
             let _ = std::io::Write::flush(&mut tls_stream);
             let (updated, applied) = profile_sync::apply_records(&profile, &outcome.records);
             validate_real_profile(&updated)?;
+            if let Some(np_remote) = profile_sync::extract_network_profiles(&outcome.records) {
+                let dir = app_data_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(network_profiles_file(), np_remote);
+            }
             let next_meta = profile_sync::update_meta_after_merge(
                 &updated,
                 &meta,
@@ -1576,13 +2389,13 @@ pub fn run() {
                 &[&toggle_item, &fix_item, &mode_item, &show_item, &quit_item],
             )?;
             let icon = tauri::image::Image::new_owned(
-                include_bytes!("../icons/icon_rgba.bin").to_vec(),
+                tray_icon_rgba("disconnected"),
                 32,
                 32,
             );
-            tauri::tray::TrayIconBuilder::new()
+            let tray = tauri::tray::TrayIconBuilder::new()
                 .icon(icon)
-                .tooltip("RoadShield")
+                .tooltip("RoadShield — Отключено")
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => {
@@ -1610,6 +2423,9 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
+            if let Ok(mut guard) = app.state::<SidecarState>().tray.lock() {
+                *guard = Some(tray);
+            }
             if let Err(err) = app.global_shortcut().register("Control+Alt+R") {
                 eprintln!("Global shortcut register failed: {err}");
             }
@@ -1663,12 +2479,24 @@ pub fn run() {
             import_server_uris,
             ping_servers,
             scan_edge_ips,
+            discover_quality_servers,
+            vet_existing_servers,
             get_quarantine,
             clear_quarantine,
             get_network_profiles,
             clear_network_profiles,
             add_custom_domain,
-            get_core_logs
+            get_core_logs,
+            get_current_network_info,
+            get_clash_stats,
+            list_running_processes,
+            get_service_diagnostics,
+            get_clash_proxies,
+            switch_clash_proxy,
+            retest_clash_urltest,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            install_or_update_core_service
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");
@@ -1728,5 +2556,14 @@ mod tests {
             assert!(!is_private_sync_peer(&peer(addr)), "{addr} must be rejected");
         }
         assert!(!is_private_sync_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn pick_free_local_port_skips_occupied_port() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = occupied.local_addr().expect("addr").port();
+        let chosen = super::pick_free_local_port(port, port.saturating_add(1), port.saturating_add(20));
+        assert_ne!(chosen, port);
+        assert!(chosen >= port.saturating_add(1) && chosen <= port.saturating_add(20));
     }
 }

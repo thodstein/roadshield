@@ -108,18 +108,26 @@ class PacGenerator(
             .replace("\n", "")
 
     companion object {
-        fun fromProfile(profile: RoadShieldProfile): PacConfig =
-            PacConfig(
+        fun fromProfile(profile: RoadShieldProfile): PacConfig {
+            val baseCustom =
+                profile.customDomains
+                    .filter { it.route == DomainRoute.PROXY }
+                    .map { it.domain }
+            val merged =
+                if (profile.huggingfaceChannel != com.roadshield.core.network.model.OutboundChannel.DIRECT) {
+                    (baseCustom + com.roadshield.core.network.model.ServiceDomains.HUGGINGFACE_DOMAINS).distinct()
+                } else {
+                    baseCustom
+                }
+            return PacConfig(
                 phoneIp = profile.hotspot.phoneIp,
                 proxyPort = profile.hotspot.proxyPort,
                 fullTunnelMode = profile.routingMode == RoutingMode.FULL_TUNNEL,
                 aiGeoLeakGuard = true,
                 youtubeProxyEnabled = profile.youtubeEnabled,
-                customProxyDomains =
-                    profile.customDomains
-                        .filter { it.route == DomainRoute.PROXY }
-                        .map { it.domain },
+                customProxyDomains = merged,
             )
+        }
 
         fun loadTemplate(): String {
             val stream =

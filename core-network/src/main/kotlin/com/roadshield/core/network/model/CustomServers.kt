@@ -10,10 +10,22 @@ enum class ServerProtocol(
     VLESS_REALITY("VLESS Reality", "REALITY"),
     VLESS_WS("VLESS WS+TLS", "WS+TLS"),
     HYSTERIA2("Hysteria2", "HY2"),
+    TUIC("TUIC v5", "TUIC"),
     TROJAN("Trojan", "TROJAN"),
     SHADOWSOCKS("Shadowsocks", "SS"),
     WIREGUARD("WireGuard / AWG", "WG"),
 }
+
+/**
+ * Normalizes uTLS client fingerprints to the safe subset accepted by sing-box 1.15.
+ * Prevents `nil ecdheKey` errors triggered by exotic feed values such as `qq` or `firefox`.
+ */
+fun sanitizeUtlsFingerprint(raw: String): String {
+    val clean = raw.trim().lowercase()
+    return if (clean in SAFE_UTLS_FINGERPRINTS) clean else "chrome"
+}
+
+private val SAFE_UTLS_FINGERPRINTS: Set<String> = setOf("chrome", "safari", "edge", "ios", "android")
 
 @Serializable
 data class CustomServerNode(
@@ -34,6 +46,8 @@ data class CustomServerNode(
     val wsHost: String = "",
     val obfsType: String = "",
     val obfsPassword: String = "",
+    val grpcServiceName: String = "",
+    val congestionControl: String = "bbr",
     val ssMethod: String = "",
     val wgPrivateKey: String = "",
     val wgPeerPublicKey: String = "",
@@ -41,6 +55,13 @@ data class CustomServerNode(
     val wgAddressV6: String = "",
     val wgReserved: List<Int> = emptyList(),
     val wgPreset: AmneziaPreset? = null,
+    val qualityScore: Int = 0,
+    val verifiedHf: Boolean = false,
+    val verifiedClaude: Boolean = false,
+    val verifiedTelegram: Boolean = false,
+    val verifiedYoutube: Boolean = false,
+    val lastLatencyMs: Long = -1L,
+    val sourceFeed: String = "",
 ) {
     val outboundTag: String
         get() = "custom-${sanitizeId(id)}"
@@ -83,6 +104,12 @@ data class CustomServerNode(
             }
             ServerProtocol.HYSTERIA2 -> {
                 if (uuidOrPassword.isBlank()) problems += "Hysteria2 password is empty"
+            }
+            ServerProtocol.TUIC -> {
+                val parts = uuidOrPassword.split(":", limit = 2)
+                if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+                    problems += "TUIC credentials must be uuid:password"
+                }
             }
             ServerProtocol.TROJAN -> {
                 if (uuidOrPassword.isBlank()) problems += "Trojan password is empty"
@@ -132,6 +159,78 @@ data class SmartDnsPreset(
     val description: String,
 )
 
+data class SubscriptionSourcePreset(
+    val id: String,
+    val name: String,
+    val region: String,
+    val url: String,
+    val description: String,
+    val protocols: String,
+)
+
+/**
+ * Scores VPN nodes by anti-DPI resilience, transport features, and measured latency.
+ */
+object ServerQualityScorer {
+    fun isDpiResistant(protocol: ServerProtocol): Boolean =
+        protocol in
+            setOf(
+                ServerProtocol.VLESS_REALITY,
+                ServerProtocol.HYSTERIA2,
+                ServerProtocol.TUIC,
+                ServerProtocol.WIREGUARD,
+                ServerProtocol.TROJAN,
+            )
+
+    fun score(
+        node: CustomServerNode,
+        rttMs: Long,
+    ): Int {
+        var points =
+            when (node.protocol) {
+                ServerProtocol.VLESS_REALITY -> 46
+                ServerProtocol.HYSTERIA2 -> 42
+                ServerProtocol.TUIC -> 42
+                ServerProtocol.WIREGUARD -> 40
+                ServerProtocol.TROJAN -> 34
+                ServerProtocol.VLESS_WS -> 26
+                ServerProtocol.SHADOWSOCKS -> 18
+            }
+        if (node.protocol == ServerProtocol.VLESS_REALITY && node.flow.contains("vision", ignoreCase = true)) {
+            points += 8
+        }
+        if (node.sni.isNotBlank() && !node.sni.contains("fuck", ignoreCase = true)) {
+            points += 4
+        }
+        if (node.wgPreset != null) {
+            points += 6
+        }
+        if (rttMs >= 0) {
+            points +=
+                when {
+                    rttMs < 80 -> 26
+                    rttMs < 150 -> 20
+                    rttMs < 250 -> 14
+                    rttMs < 400 -> 8
+                    else -> 2
+                }
+        }
+        if (node.verifiedHf) points += 5
+        if (node.verifiedClaude) points += 6
+        if (node.verifiedTelegram) points += 3
+        if (node.verifiedYoutube) points += 2
+        return points.coerceIn(0, 100)
+    }
+
+    fun tier(score: Int): String =
+        when {
+            score >= 80 -> "S"
+            score >= 62 -> "A"
+            score >= 45 -> "B"
+            else -> "C"
+        }
+}
+
 /**
  * Curated catalog of clean regional ProxyIP relays (for the user's own Cloudflare Worker),
  * Cloudflare edge IP addresses, and DoH Smart DNS presets. Contains no secrets or credentials.
@@ -170,5 +269,59 @@ object CleanServerCatalog {
             SmartDnsPreset("freedns.controld.com", "ControlD DoH", "Чистый резервный резолвер"),
         )
 
+    /** Curated anti-DPI subscription feeds (public HTTPS URLs only, zero hardcoded secrets). */
+    val SUBSCRIPTION_SOURCES: List<SubscriptionSourcePreset> =
+        listOf(
+            SubscriptionSourcePreset(
+                id = "igareck-black",
+                name = "Anti-DPI Reality (RU)",
+                region = "EU/GLOBAL",
+                url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
+                description = "Проверенные узлы VLESS Reality для сетей с DPI/ТСПУ",
+                protocols = "REALITY",
+            ),
+            SubscriptionSourcePreset(
+                id = "igareck-mobile",
+                name = "Mobile White-List",
+                region = "RU-MOB",
+                url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+                description = "Мобильный обход белых списков (Reality + Hysteria2)",
+                protocols = "REALITY / HY2",
+            ),
+            SubscriptionSourcePreset(
+                id = "zieng-universal",
+                name = "Universal Reality Pool",
+                region = "MULTI",
+                url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
+                description = "Широкий пул VLESS Reality для автоматического отбора",
+                protocols = "REALITY",
+            ),
+            SubscriptionSourcePreset(
+                id = "zieng-lite",
+                name = "Lite Reality (TCP+gRPC)",
+                region = "MULTI",
+                url = "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
+                description = "Компактный пул Reality TCP/gRPC (проверен HTTP 200)",
+                protocols = "REALITY / GRPC",
+            ),
+            SubscriptionSourcePreset(
+                id = "barry-far-sub1",
+                name = "Multi-Protocol Reality+Hy2",
+                region = "GLOBAL",
+                url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
+                description = "Сборник VLESS Reality (TCP/gRPC) и Hysteria2",
+                protocols = "REALITY / HY2",
+            ),
+        )
+
+    /** Official Cloudflare WARP UDP ports for extended endpoint scanning. */
+    val WARP_EXTENDED_PORTS: List<Int> =
+        listOf(
+            2408, 1701, 500, 4500, 854, 859, 864, 878, 880, 890, 891, 894,
+            903, 928, 934, 939, 1074, 1387, 2371, 2506, 3581, 4198, 7156, 8854,
+        )
+
     fun findRelay(id: String): CleanRelayPreset? = WORKER_RELAYS.firstOrNull { it.id == id }
+
+    fun findSubscription(id: String): SubscriptionSourcePreset? = SUBSCRIPTION_SOURCES.firstOrNull { it.id == id }
 }

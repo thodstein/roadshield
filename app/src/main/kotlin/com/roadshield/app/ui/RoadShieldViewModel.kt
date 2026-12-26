@@ -58,6 +58,25 @@ class RoadShieldViewModel(
     private val _lastHealResult = MutableStateFlow<HealResult?>(null)
     val lastHealResult: StateFlow<HealResult?> = _lastHealResult
 
+    data class PendingPairing(val host: String, val port: Int, val pin: String)
+
+    private val _pendingPairing = MutableStateFlow<PendingPairing?>(null)
+    val pendingPairing: StateFlow<PendingPairing?> = _pendingPairing
+
+    fun handleSyncPairingUri(rawUri: String) {
+        val parsed = runCatching { android.net.Uri.parse(rawUri) }.getOrNull() ?: return
+        val ip = parsed.getQueryParameter("ip").orEmpty().trim()
+        val pin = parsed.getQueryParameter("pin").orEmpty().filter(Char::isDigit).take(6)
+        val port = parsed.getQueryParameter("port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 45873
+        if (ip.isEmpty() || pin.length != 6) return
+        _pendingPairing.value = PendingPairing(ip, port, pin)
+        repository.showMessage("QR-сопряжение готово: $ip:$port — откройте «Настройки» → «Синхронизация»")
+    }
+
+    fun consumePendingPairing() {
+        _pendingPairing.value = null
+    }
+
     init {
         viewModelScope.launch {
             repository.biometricLockEnabled.collect { enabled ->
@@ -117,6 +136,19 @@ class RoadShieldViewModel(
     fun scanCloudflareEdgeIps() = repository.scanCloudflareEdgeIps()
 
     fun pingAllServers() = repository.pingAllServers()
+
+    fun discoverQualityServers(
+        feedIds: List<String>,
+        customSubUrl: String = "",
+        dpiResistantOnly: Boolean = true,
+        maxKeep: Int = 10,
+    ) = repository.discoverQualityServers(feedIds, customSubUrl, dpiResistantOnly, maxKeep)
+
+    fun vetServersViaClashApi() = repository.vetServersViaClashApi()
+
+    fun addSubscriptionUrl(url: String) = repository.addSubscriptionUrl(url)
+
+    fun removeSubscriptionUrl(url: String) = repository.removeSubscriptionUrl(url)
 
     fun setChannel(
         group: ServiceGroup,

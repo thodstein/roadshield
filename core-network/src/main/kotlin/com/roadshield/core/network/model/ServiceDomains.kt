@@ -82,6 +82,14 @@ object ServiceDomains {
             "youtubei.googleapis.com",
         )
 
+    val HUGGINGFACE_DOMAINS: List<String> =
+        listOf(
+            "huggingface.co",
+            "hf.co",
+            "hf.space",
+            "huggingface.cloud",
+        )
+
     val DIRECT_TLDS: List<String> = listOf(".ru", ".xn--p1ai", ".su", ".by")
 
     val PRIVATE_CIDRS: List<String> =

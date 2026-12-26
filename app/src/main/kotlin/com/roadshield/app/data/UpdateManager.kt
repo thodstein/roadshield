@@ -585,9 +585,26 @@ internal fun fetchUpdateManifest(
     }
 }
 
+internal fun fetchUpdateManifestWithFallback(
+    httpClient: OkHttpClient,
+    manifestUrls: List<String>,
+): UpdateManifest {
+    var lastError: UpdateValidationException? = null
+    for (candidate in manifestUrls) {
+        if (candidate.isBlank()) continue
+        try {
+            return fetchUpdateManifest(httpClient, candidate)
+        } catch (err: UpdateValidationException) {
+            lastError = err
+        }
+    }
+    throw lastError ?: UpdateValidationException("Нет доступных зеркал обновлений")
+}
+
 class UpdateManager(
     private val context: Context,
     private val manifestUrl: String = DEFAULT_MANIFEST_URL,
+    private val fallbackManifestUrls: List<String> = DEFAULT_FALLBACK_MANIFEST_URLS,
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val currentVersionCode: Int = BuildConfig.VERSION_CODE,
     @Suppress("unused")
@@ -595,9 +612,10 @@ class UpdateManager(
 ) {
     fun checkAndDownload(onState: (UpdateState) -> Unit): UpdateState {
         val directory = File(context.filesDir, UPDATES_DIR_NAME)
+        val urls = (listOf(manifestUrl) + fallbackManifestUrls).distinct()
         return runUpdateFlow(
             currentVersionCode = currentVersionCode,
-            fetchManifest = { fetchUpdateManifest(httpClient, manifestUrl) },
+            fetchManifest = { fetchUpdateManifestWithFallback(httpClient, urls) },
             download = { manifest, emit ->
                 UpdateDownloader.downloadToDirectory(httpClient, manifest, directory, onState = emit)
             },
@@ -607,7 +625,12 @@ class UpdateManager(
 
     companion object {
         const val DEFAULT_MANIFEST_URL: String =
-            "https://roadshield-relay.roadshield-a14334134.workers.dev/updates/latest.json"
+            "https://roadshield-updates.roadshield-worker.workers.dev/updates/latest.json"
+        val DEFAULT_FALLBACK_MANIFEST_URLS: List<String> =
+            listOf(
+                "https://roadshield-updates.roadshield-a14334134.workers.dev/updates/latest.json",
+                "https://roadshield-relay.roadshield-a14334134.workers.dev/updates/latest.json",
+            )
         const val UPDATES_DIR_NAME: String = "updates"
 
         private fun defaultHttpClient(): OkHttpClient =

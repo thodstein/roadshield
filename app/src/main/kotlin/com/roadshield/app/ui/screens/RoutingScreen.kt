@@ -237,6 +237,7 @@ private fun DomainsTab(
                             ServiceGroup.TELEGRAM -> profile.telegramChannel
                             ServiceGroup.CLAUDE -> profile.claudeChannel
                             ServiceGroup.AI_GENERAL -> profile.aiGeneralChannel
+                            ServiceGroup.HUGGINGFACE -> profile.huggingfaceChannel
                             ServiceGroup.YOUTUBE -> profile.youtubeChannel
                         }
                     val allowed =
@@ -244,6 +245,7 @@ private fun DomainsTab(
                             ServiceGroup.TELEGRAM -> listOf(OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.PRIMARY_AUTO)
                             ServiceGroup.CLAUDE -> listOf(OutboundChannel.WORKER, OutboundChannel.WARP)
                             ServiceGroup.AI_GENERAL -> listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER)
+                            ServiceGroup.HUGGINGFACE -> listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.DIRECT)
                             ServiceGroup.YOUTUBE -> listOf(OutboundChannel.WARP, OutboundChannel.DIRECT)
                         }
                     Text("${group.title}: ${current.title}", fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -301,6 +303,7 @@ private fun DomainsTab(
                     PresetGroup("Claude / Anthropic", ServiceDomains.CLAUDE)
                     PresetGroup("OpenAI / ChatGPT", ServiceDomains.OPENAI)
                     PresetGroup("Google AI / Flow / Antigravity", ServiceDomains.GOOGLE_AI)
+                    PresetGroup("Hugging Face / AI Hub", ServiceDomains.HUGGINGFACE_DOMAINS)
                     PresetGroup("YouTube (без Worker)", ServiceDomains.YOUTUBE)
                     PresetGroup("Напрямую (Direct)", ServiceDomains.DIRECT_TLDS)
                 }

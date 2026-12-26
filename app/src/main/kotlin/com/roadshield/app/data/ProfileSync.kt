@@ -41,6 +41,7 @@ data class SyncRoutingSettings(
     val telegram_channel: String? = null,
     val claude_channel: String? = null,
     val ai_general_channel: String? = null,
+    val huggingface_channel: String? = null,
     val youtube_channel: String? = null,
     val excluded_packages: List<String>? = null,
 )
@@ -134,6 +135,7 @@ object ProfileSyncCodec {
                 put("telegram_channel", profile.telegramChannel.outboundTag)
                 put("claude_channel", profile.claudeChannel.outboundTag)
                 put("ai_general_channel", profile.aiGeneralChannel.outboundTag)
+                put("huggingface_channel", profile.huggingfaceChannel.outboundTag)
                 put("youtube_channel", profile.youtubeChannel.outboundTag)
                 put("excluded_packages", buildJsonArray { profile.excludedPackages.forEach { add(JsonPrimitive(it)) } })
             }
@@ -317,6 +319,12 @@ object ProfileSyncCodec {
                     val channel = channel(tag)
                     require(channel in listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER))
                     candidate = candidate.copy(aiGeneralChannel = channel)
+                    provided++
+                }
+                settings.huggingface_channel?.let { tag ->
+                    val channel = channel(tag)
+                    require(channel in listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.DIRECT))
+                    candidate = candidate.copy(huggingfaceChannel = channel)
                     provided++
                 }
                 settings.youtube_channel?.let { tag ->

@@ -1,6 +1,7 @@
 package com.roadshield.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -40,11 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roadshield.app.ui.RoadShieldViewModel
+import com.roadshield.app.ui.theme.RoadShieldAccent
 import com.roadshield.app.ui.theme.RoadShieldGreen
 import com.roadshield.app.ui.theme.RoadShieldMuted
 import com.roadshield.app.ui.theme.RoadShieldRed
@@ -52,6 +57,7 @@ import com.roadshield.app.ui.theme.RoadShieldYellow
 import com.roadshield.app.ui.theme.RsCard
 import com.roadshield.core.network.model.CleanServerCatalog
 import com.roadshield.core.network.model.OutboundChannel
+import com.roadshield.core.network.model.ServerQualityScorer
 
 @Composable
 fun ServersScreen(vm: RoadShieldViewModel) {
@@ -59,7 +65,14 @@ fun ServersScreen(vm: RoadShieldViewModel) {
     val pings by vm.serverPings.collectAsState()
     val busy by vm.busy.collectAsState()
     val message by vm.message.collectAsState()
+    val context = LocalContext.current
     var uriInput by remember { mutableStateOf("") }
+    var customSubUrl by remember { mutableStateOf("") }
+    var dpiResistantOnly by remember { mutableStateOf(true) }
+    var selectedFeeds by remember {
+        mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
+    }
+    var showWorkerRelays by remember { mutableStateOf(false) }
 
     Column(
         modifier =
@@ -74,41 +87,86 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
             ) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(text, modifier = Modifier.weight(1f), fontSize = 12.sp)
                     TextButton(onClick = { vm.clearMessage() }) { Text("OK") }
                 }
             }
         }
 
-        // Default selection & quick actions
-        RsCard(modifier = Modifier.fillMaxWidth()) {
+        // Hero: Smart Quality Discovery
+        RsCard(
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = RoadShieldAccent.copy(alpha = 0.45f),
+        ) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Активный узел", fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Star, contentDescription = null, tint = RoadShieldAccent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Умный подбор серверов", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Text(
+                    "Автоматический отбор живых VLESS Reality / Hysteria2 / Trojan узлов с оценкой качества (S/A/B) и защитой от перегруженных или карантинных IP.",
+                    fontSize = 11.sp,
+                    color = RoadShieldMuted,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { src ->
+                        val active = src.id in selectedFeeds
+                        FilterChip(
+                            selected = active,
+                            onClick = {
+                                selectedFeeds = if (active) selectedFeeds - src.id else selectedFeeds + src.id
+                            },
+                            label = { Text(src.name, fontSize = 10.sp) },
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Только DPI-стойкие (Reality / Hy2 / WG / Trojan)", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    Switch(checked = dpiResistantOnly, onCheckedChange = { dpiResistantOnly = it })
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
-                        onClick = { vm.pingAllServers() },
+                        onClick = {
+                            vm.discoverQualityServers(
+                                feedIds = selectedFeeds.toList(),
+                                customSubUrl = customSubUrl,
+                                dpiResistantOnly = dpiResistantOnly,
+                            )
+                        },
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Пинг всех", fontSize = 12.sp)
+                        Text("Найти лучшие", fontSize = 12.sp)
                     }
                     OutlinedButton(
-                        onClick = { vm.scanCloudflareEdgeIps() },
+                        onClick = { vm.pingAllServers() },
                         enabled = !busy,
-                        modifier = Modifier.weight(1f),
                     ) {
-                        Text("Лучший Edge IP", fontSize = 12.sp)
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Пинг", fontSize = 12.sp)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
-                        selected = profile.preferredServerTag.isBlank(),
-                        onClick = { vm.selectPreferredServer("") },
-                        label = { Text("Авто", fontSize = 11.sp) },
+                        selected = profile.preferredServerTag.isBlank() || profile.preferredServerTag == "auto",
+                        onClick = { vm.selectPreferredServer("auto") },
+                        label = { Text("Авто (urltest)", fontSize = 11.sp) },
                     )
+                    OutlinedButton(
+                        onClick = { vm.vetServersViaClashApi() },
+                        enabled = !busy,
+                    ) {
+                        Text("Тест HF", fontSize = 11.sp)
+                    }
                     if (profile.hasValidWarp()) {
                         FilterChip(
                             selected = profile.preferredServerTag == OutboundChannel.WARP.outboundTag,
@@ -127,55 +185,97 @@ fun ServersScreen(vm: RoadShieldViewModel) {
             }
         }
 
-        // Clean regional relays over personal Cloudflare Worker
+        // Custom verified servers list
         RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Чистые региональные серверы (Worker)", fontWeight = FontWeight.Bold)
-                Text(
-                    "Маршрутизируются через ваш личный Cloudflare Worker с автоматическим каскадом ProxyIP при сбое. Без общего наплыва.",
-                    fontSize = 11.sp,
-                    color = RoadShieldMuted,
-                )
-                CleanServerCatalog.WORKER_RELAYS.forEach { relay ->
-                    val enabled = relay.id in profile.extraWorkerRelays
-                    val isSelected = profile.preferredServerTag == relay.outboundTag
-                    val ping = pings[relay.outboundTag]
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Проверенные и свои серверы", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("${profile.customServers.count { it.enabled }}/${profile.customServers.size}", fontSize = 11.sp, color = RoadShieldMuted)
+                }
+                if (profile.customServers.isEmpty()) {
+                    Text(
+                        "Нажмите «Найти лучшие» выше или вставьте свой vless:// / hysteria2:// / trojan:// / wireguard:// ниже.",
+                        fontSize = 12.sp,
+                        color = RoadShieldMuted,
+                    )
+                }
+                profile.customServers.forEach { node ->
+                    val ping = pings[node.outboundTag]
+                    val latency = ping?.takeIf { it.reachable }?.latencyMs ?: node.lastLatencyMs
+                    val score = if (node.qualityScore > 0) node.qualityScore else ServerQualityScorer.score(node, latency)
+                    val tier = ServerQualityScorer.tier(score)
+                    val tierColor =
+                        when (tier) {
+                            "S" -> RoadShieldGreen
+                            "A" -> RoadShieldAccent
+                            "B" -> RoadShieldYellow
+                            else -> RoadShieldMuted
+                        }
+                    val isSelected = profile.preferredServerTag == node.outboundTag
                     Surface(
-                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surfaceVariant,
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f) else MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(8.dp),
-                            ) {
-                                Text(
-                                    relay.region,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(relay.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text(relay.description, fontSize = 10.sp, color = RoadShieldMuted)
-                            }
-                            ping?.let { status ->
-                                val color = if (status.reachable) (if (status.latencyMs < 220) RoadShieldGreen else RoadShieldYellow) else RoadShieldRed
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 6.dp)) {
-                                    Box(Modifier.size(7.dp).clip(CircleShape).background(color))
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(color = tierColor.copy(alpha = 0.2f), shape = RoundedCornerShape(6.dp)) {
+                                    Text(
+                                        tier,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = tierColor,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Surface(color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp)) {
+                                    Text(
+                                        if (node.grpcServiceName.isNotBlank()) "REALITY gRPC" else node.protocol.badge,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                    )
+                                }
+                                if (node.region.isNotBlank()) {
                                     Spacer(Modifier.width(4.dp))
-                                    Text(if (status.reachable) "${status.latencyMs}мс" else "—", fontSize = 11.sp, color = color, fontFamily = FontFamily.Monospace)
+                                    Text(node.region, fontSize = 10.sp, color = RoadShieldMuted, fontWeight = FontWeight.SemiBold)
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    node.name,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (latency >= 0) {
+                                    val lColor = if (latency < 150) RoadShieldGreen else if (latency < 300) RoadShieldYellow else RoadShieldRed
+                                    Text(
+                                        "${latency}мс",
+                                        fontSize = 10.sp,
+                                        color = lColor,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
                                 }
                             }
-                            if (enabled) {
-                                IconButton(onClick = { vm.selectPreferredServer(relay.outboundTag) }, modifier = Modifier.size(30.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "${node.server}:${node.port}",
+                                    fontSize = 10.sp,
+                                    color = RoadShieldMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (node.verifiedHf) MiniBadge("HF")
+                                if (node.verifiedClaude) MiniBadge("Claude")
+                                if (node.verifiedTelegram) MiniBadge("TG")
+                                if (node.verifiedYoutube) MiniBadge("YT")
+                                IconButton(onClick = { vm.selectPreferredServer(node.outboundTag) }, modifier = Modifier.size(28.dp)) {
                                     Icon(
                                         Icons.Default.Check,
                                         contentDescription = "Выбрать",
@@ -183,98 +283,76 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
+                                Switch(checked = node.enabled, onCheckedChange = { vm.toggleCustomServer(node.id, it) })
+                                IconButton(onClick = { vm.removeCustomServer(node.id) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = RoadShieldRed, modifier = Modifier.size(16.dp))
+                                }
                             }
-                            Switch(checked = enabled, onCheckedChange = { vm.toggleWorkerRelay(relay.id) })
                         }
                     }
                 }
             }
         }
 
-        // Custom external servers (VLESS Reality, Hysteria2, Trojan, SS, WireGuard)
+        // Import URI / Custom Subscription
         RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Свои серверы (URI / подписка)", fontWeight = FontWeight.Bold)
-                Text(
-                    "Поддерживаются vless:// (Reality / WS+TLS), hysteria2://, hy2://, trojan://, ss://, wireguard:// (или base64-список).",
-                    fontSize = 11.sp,
-                    color = RoadShieldMuted,
-                )
+                Text("Импорт URI или своей подписки", fontWeight = FontWeight.Bold)
                 OutlinedTextField(
                     value = uriInput,
                     onValueChange = { uriInput = it },
-                    label = { Text("Вставьте URI или список серверов") },
+                    label = { Text("vless://, hy2://, trojan://, ss://, wireguard:// или base64") },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     maxLines = 4,
                 )
-                Button(
-                    onClick = {
-                        vm.importServerUris(uriInput)
-                        uriInput = ""
-                    },
-                    enabled = uriInput.isNotBlank(),
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                            if (pasted.isNotEmpty()) {
+                                uriInput = pasted
+                                vm.importServerUris(pasted)
+                            } else {
+                                vm.showMessage("Буфер обмена пуст")
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Вставить из буфера", fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = {
+                            vm.importServerUris(uriInput)
+                            uriInput = ""
+                        },
+                        enabled = uriInput.isNotBlank(),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Импорт", fontSize = 11.sp)
+                    }
+                }
+                OutlinedTextField(
+                    value = customSubUrl,
+                    onValueChange = { customSubUrl = it },
+                    label = { Text("URL подписки https:// (опционально)") },
                     modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Импортировать")
-                }
-                if (profile.customServers.isEmpty()) {
-                    Text("Пользовательских серверов пока нет.", fontSize = 12.sp, color = RoadShieldMuted)
-                }
-                profile.customServers.forEach { node ->
-                    val ping = pings[node.outboundTag]
-                    val isSelected = profile.preferredServerTag == node.outboundTag
-                    Surface(
-                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(12.dp),
+                    singleLine = true,
+                )
+                if (customSubUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            vm.addSubscriptionUrl(customSubUrl)
+                            vm.discoverQualityServers(emptyList(), customSubUrl = customSubUrl, dpiResistantOnly = dpiResistantOnly)
+                            customSubUrl = ""
+                        },
+                        enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(6.dp),
-                            ) {
-                                Text(
-                                    node.protocol.badge,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(node.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Text("${node.server}:${node.port}", fontSize = 10.sp, color = RoadShieldMuted, fontFamily = FontFamily.Monospace)
-                            }
-                            ping?.let { status ->
-                                val color = if (status.reachable) RoadShieldGreen else RoadShieldRed
-                                Text(
-                                    if (status.reachable) "${status.latencyMs}мс" else "—",
-                                    fontSize = 11.sp,
-                                    color = color,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.padding(end = 4.dp),
-                                )
-                            }
-                            IconButton(onClick = { vm.selectPreferredServer(node.outboundTag) }, modifier = Modifier.size(30.dp)) {
-                                Icon(
-                                    Icons.Default.Check,
-                                    contentDescription = "Выбрать",
-                                    tint = if (isSelected) RoadShieldGreen else RoadShieldMuted,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Switch(checked = node.enabled, onCheckedChange = { vm.toggleCustomServer(node.id, it) })
-                            IconButton(onClick = { vm.removeCustomServer(node.id) }, modifier = Modifier.size(30.dp)) {
-                                Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = RoadShieldRed, modifier = Modifier.size(16.dp))
-                            }
-                        }
+                        Text("Сохранить и загрузить подписку", fontSize = 12.sp)
                     }
                 }
             }
@@ -305,5 +383,71 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                 }
             }
         }
+
+        // Collapsible Cloudflare Worker Relays & Edge IP section
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Cloudflare Worker релеи (резерв)", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showWorkerRelays = !showWorkerRelays }) {
+                        Text(if (showWorkerRelays) "Скрыть" else "Показать", fontSize = 11.sp)
+                    }
+                }
+                if (showWorkerRelays) {
+                    OutlinedButton(
+                        onClick = { vm.scanCloudflareEdgeIps() },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Найти лучший Cloudflare Edge IP", fontSize = 12.sp)
+                    }
+                    CleanServerCatalog.WORKER_RELAYS.forEach { relay ->
+                        val enabled = relay.id in profile.extraWorkerRelays
+                        val isSelected = profile.preferredServerTag == relay.outboundTag
+                        val ping = pings[relay.outboundTag]
+                        Surface(
+                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(relay.region, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = RoadShieldAccent)
+                                Spacer(Modifier.width(8.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(relay.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(relay.description, fontSize = 10.sp, color = RoadShieldMuted)
+                                }
+                                ping?.let { status ->
+                                    val color = if (status.reachable) RoadShieldGreen else RoadShieldRed
+                                    Box(Modifier.size(7.dp).clip(CircleShape).background(color))
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Switch(checked = enabled, onCheckedChange = { vm.toggleWorkerRelay(relay.id) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniBadge(label: String) {
+    Surface(
+        color = RoadShieldGreen.copy(alpha = 0.16f),
+        shape = RoundedCornerShape(5.dp),
+        modifier = Modifier.padding(end = 3.dp),
+    ) {
+        Text(
+            label,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Bold,
+            color = RoadShieldGreen,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+        )
     }
 }

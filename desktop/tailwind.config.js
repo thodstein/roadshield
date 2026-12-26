@@ -5,14 +5,14 @@ export default {
     extend: {
       colors: {
         rs: {
-          bg: "#070c16",
-          surface: "#0e1729",
-          elevated: "#15223b",
-          border: "#1e2e4a",
+          bg: "#060b14",
+          surface: "#0d1526",
+          elevated: "#13203a",
+          border: "#1f3254",
           accent: "#38bdf8",
-          green: "#22c55e",
+          green: "#10b981",
           yellow: "#f59e0b",
-          red: "#ef4444",
+          red: "#f43f5e",
         },
       },
     },

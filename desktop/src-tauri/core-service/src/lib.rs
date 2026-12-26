@@ -1053,7 +1053,7 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
         let kind = outbound.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if !matches!(
             kind,
-            "urltest" | "selector" | "wireguard" | "vless" | "hysteria2" | "trojan" | "shadowsocks" | "direct" | "block"
+            "urltest" | "selector" | "wireguard" | "vless" | "hysteria2" | "trojan" | "shadowsocks" | "tuic" | "direct" | "block"
         ) {
             return Err(format!("outbound type not allowed: {kind}"));
         }

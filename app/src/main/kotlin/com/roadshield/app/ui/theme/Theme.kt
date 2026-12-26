@@ -17,15 +17,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-val RoadShieldBackground = Color(0xFF070C16)
-val RoadShieldSurface = Color(0xFF0E1729)
-val RoadShieldSurfaceElevated = Color(0xFF15223B)
-val RoadShieldBorder = Color(0xFF1E2E4A)
+val RoadShieldBackground = Color(0xFF060B14)
+val RoadShieldSurface = Color(0xFF0D1526)
+val RoadShieldSurfaceElevated = Color(0xFF13203A)
+val RoadShieldBorder = Color(0xFF1F3254)
 val RoadShieldAccent = Color(0xFF38BDF8)
 val RoadShieldAccentSoft = Color(0xFF0C4A6E)
-val RoadShieldGreen = Color(0xFF22C55E)
+val RoadShieldGreen = Color(0xFF10B981)
 val RoadShieldYellow = Color(0xFFF59E0B)
-val RoadShieldRed = Color(0xFFEF4444)
+val RoadShieldRed = Color(0xFFF43F5E)
 val RoadShieldMuted = Color(0xFF94A3B8)
 
 private val RoadShieldDarkColors =

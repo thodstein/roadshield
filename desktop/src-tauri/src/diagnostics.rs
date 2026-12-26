@@ -20,18 +20,18 @@ pub struct IpDnsAuditResult {
     pub error: Option<String>,
 }
 
-fn build_http_agent(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<ureq::Agent, String> {
+fn build_http_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<ureq::Agent, String> {
     let proxy_url = match (proxy_user, proxy_pass) {
         (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {
-            format!("http://{user}:{pass}@127.0.0.1:10808")
+            format!("http://{user}:{pass}@127.0.0.1:{proxy_port}")
         }
-        _ => "http://127.0.0.1:10808".to_string(),
+        _ => format!("http://127.0.0.1:{proxy_port}"),
     };
     let proxy = ureq::Proxy::new(&proxy_url).map_err(|e| format!("invalid proxy url: {e}"))?;
     Ok(ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.2.1")
+        .user_agent("RoadShield-Desktop/1.3.1")
         .build())
 }
 
@@ -79,11 +79,15 @@ pub fn parse_dns_resolver(body: &str) -> Option<String> {
 
 /// Express IP & DNS Audit: direct IP, tunnel exit IP (country/ASN), DNS resolver.
 pub fn run_audit(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
+    run_audit_on_port(10808, proxy_user, proxy_pass)
+}
+
+pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
     let direct_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.2.1")
+        .user_agent("RoadShield-Desktop/1.3.1")
         .build();
-    let tunnel_agent = build_http_agent(proxy_user, proxy_pass);
+    let tunnel_agent = build_http_agent(proxy_port, proxy_user, proxy_pass);
 
     let direct_ip = get_json(&direct_agent, "https://api.ipify.org?format=json")
         .and_then(|v| v.get("ip").and_then(|ip| ip.as_str()).map(String::from));
@@ -214,10 +218,14 @@ impl LiveDomainSniffer {
     }
 
     pub fn fetch_from_clash_api(clash_secret: &str, now_ms: i64) -> Result<Vec<SniffedDomain>, String> {
+        Self::fetch_from_clash_api_on_port(9090, clash_secret, now_ms)
+    }
+
+    pub fn fetch_from_clash_api_on_port(clash_port: u16, clash_secret: &str, now_ms: i64) -> Result<Vec<SniffedDomain>, String> {
         let response = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(2))
             .build()
-            .get("http://127.0.0.1:9090/connections")
+            .get(&format!("http://127.0.0.1:{clash_port}/connections"))
             .set("Authorization", &format!("Bearer {clash_secret}"))
             .call()
             .map_err(|e| format!("Clash API недоступен: {e}"))?;
@@ -318,7 +326,7 @@ pub fn fetch_srs_through_tunnel(
     proxy_pass: Option<&str>,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let agent = build_http_agent(proxy_user, proxy_pass)?;
+    let agent = build_http_agent(10808, proxy_user, proxy_pass)?;
     let response = agent.get(url).call().map_err(|e| format!("HTTP error: {e}"))?;
     let mut bytes = Vec::new();
     response
@@ -330,7 +338,11 @@ pub fn fetch_srs_through_tunnel(
 
 /// Claude Safety Indicator: fail-closed on 403/451/Cloudflare Challenge for claude.ai and api.anthropic.com.
 pub fn check_claude_safety(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<(bool, String, Option<String>), String> {
-    let agent = build_http_agent(proxy_user, proxy_pass)?;
+    check_claude_safety_on_port(10808, proxy_user, proxy_pass)
+}
+
+pub fn check_claude_safety_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<(bool, String, Option<String>), String> {
+    let agent = build_http_agent(proxy_port, proxy_user, proxy_pass)?;
     let timer = |service: &str, url: &str| -> HealthItem {
         let started = std::time::Instant::now();
         match agent.get(url).call() {

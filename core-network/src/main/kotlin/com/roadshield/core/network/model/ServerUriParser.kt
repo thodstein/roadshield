@@ -20,6 +20,7 @@ object ServerUriParser {
             when (scheme) {
                 "vless" -> parseVless(trimmed)
                 "hysteria2", "hy2" -> parseHysteria2(trimmed)
+                "tuic" -> parseTuic(trimmed)
                 "trojan" -> parseTrojan(trimmed)
                 "ss" -> parseShadowsocks(trimmed)
                 "wireguard", "wg" -> parseWireGuard(trimmed)
@@ -43,14 +44,19 @@ object ServerUriParser {
             }
         val nodes = mutableListOf<CustomServerNode>()
         val errors = mutableListOf<String>()
+        val seenHostPorts = mutableSetOf<String>()
         expanded
             .lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .forEachIndexed { index, line ->
                 parse(line)
-                    .onSuccess { nodes += it }
-                    .onFailure { err -> errors += "Line ${index + 1}: ${err.message ?: "invalid URI"}" }
+                    .onSuccess { node ->
+                        val key = "${node.server.lowercase()}:${node.port}"
+                        if (!isPrivateOrLoopbackHost(node.server) && seenHostPorts.add(key)) {
+                            nodes += node
+                        }
+                    }.onFailure { err -> errors += "Line ${index + 1}: ${err.message ?: "invalid URI"}" }
             }
         return nodes to errors
     }
@@ -66,24 +72,38 @@ object ServerUriParser {
         val security = params["security"].orEmpty().lowercase()
         val transportType = params["type"].orEmpty().lowercase()
         val sni = params["sni"].orEmpty().ifBlank { params["host"].orEmpty() }.ifBlank { host }
-        val fp = params["fp"].orEmpty().ifBlank { "chrome" }
+        val fp = sanitizeUtlsFingerprint(params["fp"].orEmpty().ifBlank { "chrome" })
+        val region = inferRegion("$name $sni $host")
         val id = stableId("vless", "$host:$port:$name:${params["pbk"].orEmpty()}:${params["path"].orEmpty()}")
 
         return if (security == "reality" || !params["pbk"].isNullOrBlank()) {
+            val isGrpc = transportType == "grpc"
+            require(transportType.isEmpty() || transportType == "tcp" || transportType == "raw" || isGrpc) {
+                "Unsupported VLESS Reality transport: $transportType"
+            }
             val publicKey = params["pbk"].orEmpty().trim()
             require(publicKey.isNotEmpty()) { "VLESS Reality public key (pbk) is missing" }
+            val grpcService =
+                if (isGrpc) {
+                    params["servicename"].orEmpty().ifBlank { params["service_name"].orEmpty() }.ifBlank { "grpc" }
+                } else {
+                    ""
+                }
+            val flow = if (isGrpc) "" else params["flow"].orEmpty().takeIf { it == "xtls-rprx-vision" }.orEmpty()
             CustomServerNode(
                 id = id,
                 name = name,
                 protocol = ServerProtocol.VLESS_REALITY,
                 server = host,
                 port = port,
+                region = region,
                 uuidOrPassword = uuid,
                 sni = sni,
-                flow = params["flow"].orEmpty(),
+                flow = flow,
                 publicKey = publicKey,
                 shortId = params["sid"].orEmpty(),
                 fingerprint = fp,
+                grpcServiceName = grpcService,
             )
         } else {
             require(transportType.isEmpty() || transportType == "ws" || transportType == "tcp") {
@@ -97,6 +117,7 @@ object ServerUriParser {
                 protocol = ServerProtocol.VLESS_WS,
                 server = host,
                 port = port,
+                region = region,
                 uuidOrPassword = uuid,
                 sni = sni,
                 fingerprint = fp,
@@ -124,10 +145,42 @@ object ServerUriParser {
             protocol = ServerProtocol.HYSTERIA2,
             server = host,
             port = port,
+            region = inferRegion("$name $sni $host"),
             uuidOrPassword = password,
             sni = sni,
             obfsType = obfs,
             obfsPassword = obfsPassword,
+        )
+    }
+
+    private fun parseTuic(raw: String): CustomServerNode {
+        val uri = parseGenericUri(raw)
+        val creds = decode(uri.rawUserInfo.orEmpty()).trim()
+        val sep = creds.indexOf(':')
+        require(sep > 0 && sep < creds.length - 1) { "TUIC credentials must be uuid:password" }
+        val host = stripBrackets(requireHost(uri))
+        val port = if (uri.port > 0) uri.port else 443
+        val params = parseQuery(uri.rawQuery)
+        val sni = params["sni"].orEmpty().ifBlank { host }
+        val cc =
+            params["congestion_control"]
+                .orEmpty()
+                .ifBlank { params["congestion-control"].orEmpty() }
+                .lowercase()
+                .takeIf { it in setOf("bbr", "cubic", "new_reno") }
+                ?: "bbr"
+        val name = fragmentName(uri, "TUIC $host")
+        val id = stableId("tuic", "$host:$port:$name")
+        return CustomServerNode(
+            id = id,
+            name = name,
+            protocol = ServerProtocol.TUIC,
+            server = host,
+            port = port,
+            region = inferRegion("$name $sni $host"),
+            uuidOrPassword = creds,
+            sni = sni,
+            congestionControl = cc,
         )
     }
 
@@ -149,9 +202,10 @@ object ServerUriParser {
             protocol = ServerProtocol.TROJAN,
             server = host,
             port = port,
+            region = inferRegion("$name $sni $host"),
             uuidOrPassword = password,
             sni = sni,
-            fingerprint = params["fp"].orEmpty().ifBlank { "chrome" },
+            fingerprint = sanitizeUtlsFingerprint(params["fp"].orEmpty().ifBlank { "chrome" }),
             wsPath = wsPath,
             wsHost = wsHost,
         )
@@ -340,6 +394,44 @@ object ServerUriParser {
             String(Base64.getDecoder().decode(padded), StandardCharsets.UTF_8)
         }.getOrNull()
     }
+
+    fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
+        val h = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
+        if (h.isEmpty() || h == "localhost" || h.endsWith(".local")) return true
+        if (h == "::1" || h == "::") return true
+        val parts = h.split('.')
+        if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+            val a = parts[0].toInt()
+            val b = parts[1].toInt()
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 169 && b == 254) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 192 && b == 168) return true
+            if (a == 100 && b in 64..127) return true
+        }
+        return false
+    }
+
+    private val REGION_HINTS: List<Pair<Regex, String>> =
+        listOf(
+            Regex("\\b(nl|netherlands|amsterdam)\\b", RegexOption.IGNORE_CASE) to "NL",
+            Regex("\\b(de|germany|frankfurt|berlin)\\b", RegexOption.IGNORE_CASE) to "DE",
+            Regex("\\b(fi|finland|helsinki)\\b", RegexOption.IGNORE_CASE) to "FI",
+            Regex("\\b(se|sweden|stockholm)\\b", RegexOption.IGNORE_CASE) to "SE",
+            Regex("\\b(us|usa|america|dallas|new york)\\b", RegexOption.IGNORE_CASE) to "US",
+            Regex("\\b(uk|gb|london|britain)\\b", RegexOption.IGNORE_CASE) to "UK",
+            Regex("\\b(fr|france|paris)\\b", RegexOption.IGNORE_CASE) to "FR",
+            Regex("\\b(lt|lithuania|vilnius)\\b", RegexOption.IGNORE_CASE) to "LT",
+            Regex("\\b(pl|poland|warsaw)\\b", RegexOption.IGNORE_CASE) to "PL",
+            Regex("\\b(kz|kazakhstan|almaty)\\b", RegexOption.IGNORE_CASE) to "KZ",
+            Regex("\\b(sg|singapore)\\b", RegexOption.IGNORE_CASE) to "SG",
+            Regex("\\b(ch|switzerland|zurich)\\b", RegexOption.IGNORE_CASE) to "CH",
+            Regex("\\b(jp|japan|tokyo)\\b", RegexOption.IGNORE_CASE) to "JP",
+            Regex("\\b(ee|estonia|tallinn)\\b", RegexOption.IGNORE_CASE) to "EE",
+            Regex("\\b(lv|latvia|riga)\\b", RegexOption.IGNORE_CASE) to "LV",
+        )
+
+    private fun inferRegion(text: String): String = REGION_HINTS.firstOrNull { (re, _) -> re.containsMatchIn(text) }?.second ?: ""
 
     private fun stableId(
         prefix: String,

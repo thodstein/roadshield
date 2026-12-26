@@ -116,7 +116,10 @@ class PacGeneratorTest {
         assertTrue(pacConfig.fullTunnelMode)
         assertTrue(pacConfig.aiGeoLeakGuard)
         assertFalse(pacConfig.youtubeProxyEnabled)
-        assertEquals(listOf("proxy.example.org"), pacConfig.customProxyDomains)
+        assertEquals(
+            listOf("proxy.example.org", "huggingface.co", "hf.co", "hf.space", "huggingface.cloud"),
+            pacConfig.customProxyDomains,
+        )
     }
 
     @Test

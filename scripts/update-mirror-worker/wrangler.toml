@@ -1,0 +1,7 @@
+name = "roadshield-updates"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[[kv_namespaces]]
+binding = "RELEASES"
+id = "4a92ef96c7224dbdbe23fc08038f5c6b"

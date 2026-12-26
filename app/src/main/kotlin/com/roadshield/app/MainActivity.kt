@@ -74,6 +74,12 @@ class MainActivity : FragmentActivity() {
             intent.removeExtra(EXTRA_TILE_CONNECT)
             requestConnect()
         }
+        intent?.data?.let { uri ->
+            if (uri.scheme == "roadshield-sync" && uri.host == "pair") {
+                viewModel.handleSyncPairingUri(uri.toString())
+                intent.data = null
+            }
+        }
     }
 
     private fun requestConnect() {

@@ -296,18 +296,25 @@ fun DashboardScreen(
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Починить", fontSize = 12.sp)
+                        Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Починить", fontSize = 11.sp)
                     }
                     OutlinedButton(
                         onClick = { vm.refreshHealth() },
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Проверить", fontSize = 12.sp)
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Светофор", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenServers,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Серверы", fontSize = 11.sp)
                     }
                 }
                 lastHeal?.let { heal ->
@@ -361,31 +368,45 @@ fun DashboardScreen(
                     }
                 }
                 if (health.isEmpty()) {
-                    Text("Нажмите «Проверить» для реальной проверки через туннель", color = RoadShieldMuted, fontSize = 12.sp)
+                    Text("Нажмите «Светофор» для проверки Telegram, Claude, ChatGPT, Gemini, Antigravity и Hugging Face", color = RoadShieldMuted, fontSize = 12.sp)
                 }
-                health.forEach { result ->
-                    val dot =
-                        when (result.status) {
-                            HealthStatus.GREEN -> RoadShieldGreen
-                            HealthStatus.YELLOW -> RoadShieldYellow
-                            HealthStatus.RED -> RoadShieldRed
+                health.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pair.forEach { result ->
+                            val dot =
+                                when (result.status) {
+                                    HealthStatus.GREEN -> RoadShieldGreen
+                                    HealthStatus.YELLOW -> RoadShieldYellow
+                                    HealthStatus.RED -> RoadShieldRed
+                                }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, dot.copy(alpha = 0.25f)),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+                                    Spacer(Modifier.width(7.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(result.service.title, fontWeight = FontWeight.SemiBold, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            if (result.latencyMs >= 0) "${result.latencyMs} мс" else "недост.",
+                                            fontSize = 10.sp,
+                                            color = dot,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    }
+                                }
+                            }
                         }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(10.dp).clip(CircleShape).background(dot))
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(result.service.title, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                            Text(result.detail, fontSize = 10.sp, color = RoadShieldMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Surface(color = dot.copy(alpha = 0.14f), shape = RoundedCornerShape(8.dp)) {
-                            Text(
-                                if (result.latencyMs >= 0) "${result.latencyMs} мс" else "—",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = dot,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            )
-                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
                 claudeSafety?.let { safety ->

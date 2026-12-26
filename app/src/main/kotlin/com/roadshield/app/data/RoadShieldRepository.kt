@@ -37,6 +37,7 @@ import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.model.RoutingMode
 import com.roadshield.core.network.model.ServerProtocol
+import com.roadshield.core.network.model.ServerQualityScorer
 import com.roadshield.core.network.model.ServerUriParser
 import com.roadshield.core.network.model.ServiceGroup
 import com.roadshield.core.network.model.SmartDnsConfig
@@ -466,8 +467,22 @@ class RoadShieldRepository(
     // ---------------------------------------------------------------------
 
     fun connect() {
-        val current = _profile.value
+        var current = _profile.value
         val problems = current.validateForRuntime()
+        if (problems.isNotEmpty() && current.activeCustomServers().isEmpty()) {
+            _message.value = "Подбираем рабочий маршрут (Auto-Discovery)..."
+            VpnRuntime.setState(ConnectionState.SEARCHING)
+            scope.launch {
+                val found = discoverQualityServersSync(emptyList(), "", true, 8)
+                if (found.isEmpty()) {
+                    VpnRuntime.setError("Не удалось подобрать рабочий сервер. Добавьте узел на вкладке «Серверы».")
+                    _message.value = "Проверьте настройки: ${problems.first()}"
+                    return@launch
+                }
+                connect()
+            }
+            return
+        }
         if (problems.isNotEmpty()) {
             val message = "Проверьте настройки: ${problems.first()}"
             _message.value = message
@@ -1079,12 +1094,242 @@ class RoadShieldRepository(
         }
     }
 
+    fun addSubscriptionUrl(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (!url.startsWith("https://") || url.contains(' ') || url.length > 512) {
+            _message.value = "Подписка должна начинаться с https://"
+            return
+        }
+        updateProfile("Добавлена подписка") {
+            it.copy(subscriptionUrls = (it.subscriptionUrls + url).distinct())
+        }
+    }
+
+    fun removeSubscriptionUrl(url: String) {
+        updateProfile("Подписка удалена") {
+            it.copy(subscriptionUrls = it.subscriptionUrls.filterNot { existing -> existing == url })
+        }
+    }
+
+    /**
+     * Fetches curated anti-DPI subscription feeds (plus optional custom HTTPS feed), filters out
+     * quarantined and private/loopback entries, probes TCP/UDP latency in parallel, scores nodes
+     * by protocol resilience and RTT, and saves the fastest verified set into the profile/Keystore.
+     */
+    fun discoverQualityServers(
+        feedIds: List<String>,
+        customSubUrl: String = "",
+        dpiResistantOnly: Boolean = true,
+        maxKeep: Int = 10,
+    ) {
+        scope.launch {
+            _busy.value = true
+            try {
+                discoverQualityServersSync(feedIds, customSubUrl, dpiResistantOnly, maxKeep)
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private suspend fun discoverQualityServersSync(
+        feedIds: List<String>,
+        customSubUrl: String,
+        dpiResistantOnly: Boolean,
+        maxKeep: Int,
+    ): List<CustomServerNode> {
+        val sources =
+            buildList {
+                feedIds.forEach { id ->
+                    CleanServerCatalog.findSubscription(id)?.let { add(it.id to it.url) }
+                }
+                val custom = customSubUrl.trim()
+                if (custom.startsWith("https://") && !custom.contains(' ')) {
+                    add("custom" to custom)
+                }
+                if (isEmpty()) {
+                    CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { add(it.id to it.url) }
+                }
+            }
+        val quarantinedHosts =
+            quarantine
+                .active(System.currentTimeMillis())
+                .map { it.address.substringBefore(':').lowercase() }
+                .toSet()
+
+        val outcome =
+            withContext(Dispatchers.IO) {
+                val client =
+                    okhttp3.OkHttpClient
+                        .Builder()
+                        .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+                        .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+                val candidates = mutableListOf<CustomServerNode>()
+                val seenHostPort = mutableSetOf<String>()
+                for ((feedId, url) in sources) {
+                    runCatching {
+                        val req =
+                            okhttp3.Request
+                                .Builder()
+                                .url(url)
+                                .header("User-Agent", "RoadShield/1.3.0")
+                                .build()
+                        client.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use
+                            val body = resp.body ?: return@use
+                            val bytes = body.source().let { src ->
+                                src.request(2L * 1024 * 1024)
+                                src.buffer.snapshot().utf8()
+                            }
+                            val (parsed, _) = ServerUriParser.parseBulk(bytes)
+                            for (node in parsed) {
+                                if (dpiResistantOnly && !ServerQualityScorer.isDpiResistant(node.protocol)) continue
+                                if (node.server.lowercase() in quarantinedHosts) continue
+                                val key = "${node.server.lowercase()}:${node.port}"
+                                if (seenHostPort.add(key)) {
+                                    candidates +=
+                                        node.copy(
+                                            sourceFeed = feedId,
+                                            fingerprint = com.roadshield.core.network.model.sanitizeUtlsFingerprint(node.fingerprint),
+                                        )
+                                }
+                                if (candidates.size >= 64) break
+                            }
+                        }
+                    }.onFailure { log("feed fetch failed ($feedId: ${it.javaClass.simpleName})") }
+                }
+                if (candidates.isEmpty()) return@withContext emptyList<Pair<CustomServerNode, ServerProbeStatus>>()
+                val sem = kotlinx.coroutines.sync.Semaphore(16)
+                coroutineScope {
+                    candidates
+                        .take(64)
+                        .map { node ->
+                            async {
+                                sem.acquire()
+                                try {
+                                    val st = probeCustomServer(node, 1800)
+                                    if (st.reachable) {
+                                        val scored =
+                                            node.copy(
+                                                qualityScore = ServerQualityScorer.score(node, st.latencyMs),
+                                                lastLatencyMs = st.latencyMs,
+                                            )
+                                        scored to st
+                                    } else {
+                                        null
+                                    }
+                                } finally {
+                                    sem.release()
+                                }
+                            }
+                        }.awaitAll()
+                        .filterNotNull()
+                        .sortedWith(compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> { it.first.qualityScore }.thenBy { it.second.latencyMs })
+                        .take(maxKeep.coerceIn(1, 20))
+                }
+            }
+
+        if (outcome.isEmpty()) {
+            _message.value = "Не найдено доступных DPI-стойких серверов"
+            return emptyList()
+        }
+        val newNodes = outcome.map { it.first }
+        val newPings = outcome.associate { it.first.outboundTag to it.second }
+        _serverPings.value = _serverPings.value + newPings
+        val best = outcome.first()
+        updateProfile("Отобрано серверов: ${newNodes.size} (авто urltest, лучший: ${best.first.name}, ${best.second.latencyMs} мс)") { prev ->
+            val kept = prev.customServers.filterNot { old -> newNodes.any { it.server.equals(old.server, true) && it.port == old.port } }
+            prev.copy(
+                customServers = (newNodes + kept).take(32),
+                preferredServerTag = "auto",
+            )
+        }
+        return newNodes
+    }
+
+    /**
+     * Tests real HTTPS latency through each custom server outbound via local Clash API
+     * (`/proxies/<tag>/delay`) while the VPN tunnel is active.
+     */
+    fun vetServersViaClashApi() {
+        val current = _profile.value
+        if (current.customServers.isEmpty()) {
+            _message.value = "Сначала добавьте или найдите серверы"
+            return
+        }
+        if (VpnRuntime.state.value != ConnectionState.CONNECTED) {
+            _message.value = "Сначала подключите VPN для проверки через Clash API"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            try {
+                val updated =
+                    withContext(Dispatchers.IO) {
+                        val client =
+                            OkHttpClient
+                                .Builder()
+                                .connectTimeout(3, TimeUnit.SECONDS)
+                                .readTimeout(7, TimeUnit.SECONDS)
+                                .build()
+                        val pingMap = mutableMapOf<String, ServerProbeStatus>()
+                        val nodes =
+                            current.customServers.map { node ->
+                                val tagEnc = java.net.URLEncoder.encode(node.outboundTag, "UTF-8")
+                                val req =
+                                    Request
+                                        .Builder()
+                                        .url("http://127.0.0.1:9090/proxies/$tagEnc/delay?timeout=5000&url=https://huggingface.co/")
+                                        .header("Authorization", "Bearer ${current.clashApiSecret}")
+                                        .build()
+                                val delayMs =
+                                    runCatching {
+                                        client.newCall(req).execute().use { resp ->
+                                            if (!resp.isSuccessful) return@use -1L
+                                            val body = resp.body?.string().orEmpty()
+                                            json.parseToJsonElement(body).let { el ->
+                                                (el as? kotlinx.serialization.json.JsonObject)
+                                                    ?.get("delay")
+                                                    ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() }
+                                                    ?: -1L
+                                            }
+                                        }
+                                    }.getOrDefault(-1L)
+                                val ok = delayMs > 0
+                                pingMap[node.outboundTag] =
+                                    ServerProbeStatus(
+                                        tag = node.outboundTag,
+                                        reachable = ok,
+                                        latencyMs = delayMs,
+                                        detail = if (ok) "HF $delayMs мс" else "недоступен",
+                                    )
+                                node.copy(
+                                    lastLatencyMs = delayMs,
+                                    verifiedHf = ok,
+                                    qualityScore = ServerQualityScorer.score(node.copy(verifiedHf = ok), delayMs),
+                                )
+                            }.sortedWith(compareByDescending<CustomServerNode> { it.verifiedHf }.thenByDescending { it.qualityScore })
+                        nodes to pingMap
+                    }
+                _serverPings.value = _serverPings.value + updated.second
+                val alive = updated.first.count { it.verifiedHf }
+                updateProfile("Clash API: проверено $alive/${updated.first.size} узлов открывают HF") {
+                    it.copy(customServers = updated.first)
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
     private fun probeCustomServer(
         node: CustomServerNode,
         timeoutMs: Int,
     ): ServerProbeStatus =
         when (node.protocol) {
-            ServerProtocol.HYSTERIA2, ServerProtocol.WIREGUARD ->
+            ServerProtocol.HYSTERIA2, ServerProtocol.TUIC, ServerProtocol.WIREGUARD ->
                 probeUdpWarp(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
             else -> probeTcpHost(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
         }
@@ -1133,6 +1378,7 @@ class RoadShieldRepository(
                 ServiceGroup.TELEGRAM -> setOf(OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.PRIMARY_AUTO)
                 ServiceGroup.CLAUDE -> setOf(OutboundChannel.WORKER, OutboundChannel.WARP)
                 ServiceGroup.AI_GENERAL -> setOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER)
+                ServiceGroup.HUGGINGFACE -> setOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.DIRECT)
                 ServiceGroup.YOUTUBE -> setOf(OutboundChannel.WARP, OutboundChannel.DIRECT)
             }
         if (channel !in allowed) {
@@ -1144,6 +1390,7 @@ class RoadShieldRepository(
                 ServiceGroup.TELEGRAM -> current.copy(telegramChannel = channel)
                 ServiceGroup.CLAUDE -> current.withClaudeChannel(channel)
                 ServiceGroup.AI_GENERAL -> current.copy(aiGeneralChannel = channel)
+                ServiceGroup.HUGGINGFACE -> current.copy(huggingfaceChannel = channel)
                 ServiceGroup.YOUTUBE -> current.copy(youtubeChannel = channel)
             }
         updateProfile("${group.title}: ${channel.title}") { updated }

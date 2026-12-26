@@ -24,6 +24,7 @@ enum class ServiceGroup(
     TELEGRAM("telegram-out", "Telegram"),
     CLAUDE("claude-out", "Claude"),
     AI_GENERAL("ai-general-out", "ChatGPT / Google AI"),
+    HUGGINGFACE("huggingface-out", "Hugging Face"),
     YOUTUBE("youtube-out", "YouTube"),
 }
 
@@ -218,6 +219,7 @@ data class RoadShieldProfile(
     val telegramChannel: OutboundChannel = OutboundChannel.WARP,
     val claudeChannel: OutboundChannel = OutboundChannel.WORKER,
     val aiGeneralChannel: OutboundChannel = OutboundChannel.PRIMARY_AUTO,
+    val huggingfaceChannel: OutboundChannel = OutboundChannel.PRIMARY_AUTO,
     val youtubeChannel: OutboundChannel = OutboundChannel.WARP,
     val customDomains: List<CustomDomainRule> = emptyList(),
     /** Android packages excluded from the VPN (Per-App Split Tunneling, VpnService.addDisallowedApplication). */
@@ -226,6 +228,8 @@ data class RoadShieldProfile(
     val extraWorkerRelays: List<String> = emptyList(),
     /** User-imported external servers (VLESS Reality, Hysteria2, Trojan, SS, WireGuard/AWG). */
     val customServers: List<CustomServerNode> = emptyList(),
+    /** Optional custom HTTPS subscription URLs added by the user. */
+    val subscriptionUrls: List<String> = emptyList(),
     /** Empty string means automatic urltest (`primary-auto-out`); otherwise preferred outbound tag. */
     val preferredServerTag: String = "",
     /** UI theme preference (dark mode by default per TZ §8). */

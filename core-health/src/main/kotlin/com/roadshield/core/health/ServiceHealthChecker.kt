@@ -29,6 +29,7 @@ enum class TargetService(
     ANTIGRAVITY("antigravity", "Antigravity", "https://antigravity.google/", "google-ai"),
     CHATGPT("chatgpt", "ChatGPT", "https://chatgpt.com/", "openai"),
     CLAUDE("claude", "Claude", "https://claude.ai/", "anthropic"),
+    HUGGINGFACE("huggingface", "Hugging Face", "https://huggingface.co/", "huggingface"),
 }
 
 data class ServiceCheckResult(

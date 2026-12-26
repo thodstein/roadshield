@@ -69,6 +69,12 @@ pub const YOUTUBE_DOMAINS: &[&str] = &[
     "ggpht.com",
     "youtubei.googleapis.com",
 ];
+pub const HUGGINGFACE_DOMAINS: &[&str] = &[
+    "huggingface.co",
+    "hf.co",
+    "hf.space",
+    "huggingface.cloud",
+];
 pub const DIRECT_TLDS: &[&str] = &[".ru", ".xn--p1ai", ".su", ".by"];
 
 /// Desktop profile input (кроссплатформенная модель RoadShield v1.2.1 + process_name Split Tunneling).
@@ -111,12 +117,16 @@ pub struct ProfileInput {
     pub claude_channel: String,
     #[serde(default = "default_ai_general_channel")]
     pub ai_general_channel: String,
+    #[serde(default = "default_ai_general_channel")]
+    pub huggingface_channel: String,
     #[serde(default)]
     pub extra_worker_relays: Vec<String>,
     #[serde(default)]
     pub backup_proxy_ips: Vec<String>,
     #[serde(default)]
     pub custom_servers: Vec<CustomServerNode>,
+    #[serde(default)]
+    pub subscription_urls: Vec<String>,
     #[serde(default)]
     pub preferred_server_tag: String,
 }
@@ -175,9 +185,11 @@ impl ProfileInput {
             telegram_channel: default_telegram_channel(),
             claude_channel: default_claude_channel(),
             ai_general_channel: default_ai_general_channel(),
+            huggingface_channel: default_ai_general_channel(),
             extra_worker_relays: vec![],
             backup_proxy_ips: vec![],
             custom_servers: vec![],
+            subscription_urls: vec![],
             preferred_server_tag: String::new(),
         }
     }
@@ -800,6 +812,21 @@ pub fn migrate_config_to_current_schema(mut config: Value) -> Result<Value, Stri
         }
     }
 
+    // Our bundled Windows sing-box.exe (with_awg) omits gVisor; switch mixed/gvisor TUN stacks
+    // to the native Windows `system` stack at runtime while keeping legacy generate_config() intact.
+    if let Some(inbounds) = root.get_mut("inbounds").and_then(Value::as_array_mut) {
+        for inbound in inbounds.iter_mut() {
+            if let Some(obj) = inbound.as_object_mut() {
+                if obj.get("type").and_then(Value::as_str) == Some("tun") {
+                    let stack = obj.get("stack").and_then(Value::as_str).unwrap_or("");
+                    if matches!(stack, "mixed" | "gvisor") {
+                        obj.insert("stack".to_string(), Value::String("system".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(config)
 }
 
@@ -853,6 +880,7 @@ fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks:
 
 fn build_custom_outbound(node: &CustomServerNode) -> Value {
     let tag = node.outbound_tag();
+    let fp = servers::sanitize_utls_fingerprint(&node.fingerprint);
     match node.protocol {
         ServerProtocol::VlessReality => {
             let mut reality = Map::new();
@@ -867,7 +895,12 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("uuid".into(), json!(node.uuid_or_password));
-            if !node.flow.is_empty() {
+            if !node.grpc_service_name.is_empty() {
+                obj.insert(
+                    "transport".into(),
+                    json!({ "type": "grpc", "service_name": node.grpc_service_name }),
+                );
+            } else if !node.flow.is_empty() {
                 obj.insert("flow".into(), json!(node.flow));
             }
             obj.insert(
@@ -875,7 +908,7 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
                 json!({
                     "enabled": true,
                     "server_name": node.sni,
-                    "utls": { "enabled": true, "fingerprint": if node.fingerprint.is_empty() { "chrome" } else { node.fingerprint.as_str() } },
+                    "utls": { "enabled": true, "fingerprint": fp },
                     "reality": Value::Object(reality),
                 }),
             );
@@ -891,7 +924,7 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
                 "server": node.server,
                 "server_port": node.port,
                 "uuid": node.uuid_or_password,
-                "tls": { "enabled": true, "server_name": sni, "utls": { "enabled": true, "fingerprint": "chrome" } },
+                "tls": { "enabled": true, "server_name": sni, "utls": { "enabled": true, "fingerprint": fp } },
                 "transport": { "type": "ws", "path": ws_path, "headers": { "Host": ws_host } }
             })
         }
@@ -911,6 +944,24 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             }));
             Value::Object(obj)
         }
+        ServerProtocol::Tuic => {
+            let (uuid, password) = node.uuid_or_password.split_once(':').unwrap_or((&node.uuid_or_password, ""));
+            let cc = if node.congestion_control.is_empty() { "bbr" } else { node.congestion_control.as_str() };
+            json!({
+                "type": "tuic",
+                "tag": tag,
+                "server": node.server,
+                "server_port": node.port,
+                "uuid": uuid.trim(),
+                "password": password.trim(),
+                "congestion_control": cc,
+                "tls": {
+                    "enabled": true,
+                    "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() },
+                    "alpn": ["h3"]
+                }
+            })
+        }
         ServerProtocol::Trojan => {
             let mut obj = Map::new();
             obj.insert("type".into(), json!("trojan"));
@@ -921,7 +972,7 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             obj.insert("tls".into(), json!({
                 "enabled": true,
                 "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() },
-                "utls": { "enabled": true, "fingerprint": "chrome" }
+                "utls": { "enabled": true, "fingerprint": fp }
             }));
             if !node.ws_path.is_empty() {
                 let mut tr = Map::new();
@@ -988,12 +1039,23 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     }
     let warp_ok = effective.has_valid_warp();
     let worker_ok = effective.has_valid_worker();
-    let custom_nodes: Vec<CustomServerNode> = effective
+    let mut custom_nodes: Vec<CustomServerNode> = effective
         .custom_servers
         .iter()
         .filter(|n| n.enabled && n.validate().is_ok())
         .cloned()
         .collect();
+    custom_nodes.sort_by(|a, b| {
+        let a_v = a.verified_hf || a.verified_claude;
+        let b_v = b.verified_hf || b.verified_claude;
+        b_v.cmp(&a_v)
+            .then_with(|| b.quality_score.cmp(&a.quality_score))
+            .then_with(|| {
+                let la = if a.last_latency_ms > 0 { a.last_latency_ms } else { i64::MAX };
+                let lb = if b.last_latency_ms > 0 { b.last_latency_ms } else { i64::MAX };
+                la.cmp(&lb)
+            })
+    });
     let relays: Vec<&servers::CleanRelayPreset> = if worker_ok {
         effective
             .extra_worker_relays
@@ -1007,6 +1069,13 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     let mut proxy_tags: Vec<String> = Vec::new();
     let mut worker_tags: Vec<String> = Vec::new();
     let mut non_worker_tags: Vec<String> = Vec::new();
+    for node in &custom_nodes {
+        let tag = node.outbound_tag();
+        if !proxy_tags.contains(&tag) {
+            proxy_tags.push(tag.clone());
+            non_worker_tags.push(tag);
+        }
+    }
     if warp_ok {
         proxy_tags.push("warp-amnezia-out".into());
         non_worker_tags.push("warp-amnezia-out".into());
@@ -1019,13 +1088,6 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         if !worker_tags.iter().any(|t| t == relay.outbound_tag) {
             proxy_tags.push(relay.outbound_tag.into());
             worker_tags.push(relay.outbound_tag.into());
-        }
-    }
-    for node in &custom_nodes {
-        let tag = node.outbound_tag();
-        if !proxy_tags.contains(&tag) {
-            proxy_tags.push(tag.clone());
-            non_worker_tags.push(tag);
         }
     }
     if proxy_tags.is_empty() {
@@ -1053,9 +1115,12 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     let mut value: Value = serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
 
     let primary_tag = "primary-auto-out";
+    let non_worker_auto_tag = "non-worker-auto-out";
+    let has_non_worker_auto = non_worker_tags.len() >= 2;
     let direct_tag = "direct-out";
     let block_tag = "ai-leak-guard-block";
     let preferred = if !effective.preferred_server_tag.is_empty()
+        && effective.preferred_server_tag != "auto"
         && proxy_tags.contains(&effective.preferred_server_tag)
     {
         Some(effective.preferred_server_tag.clone())
@@ -1073,30 +1138,31 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     } else {
         urltest_outbounds = proxy_tags.clone();
     }
-    let auto_default = preferred
-        .as_deref()
-        .unwrap_or_else(|| proxy_tags.first().map(String::as_str).unwrap_or(primary_tag));
+    let auto_default = preferred.as_deref().unwrap_or(primary_tag);
 
-    let mut telegram_choices = proxy_tags.clone();
-    telegram_choices.push(primary_tag.into());
+    let mut telegram_choices = vec![primary_tag.to_string()];
+    telegram_choices.extend(proxy_tags.clone());
     let telegram_default = if let Some(pref) = &preferred {
         pref.as_str()
-    } else if telegram_choices.contains(&effective.telegram_channel) {
+    } else if telegram_choices.contains(&effective.telegram_channel) && effective.telegram_channel != "warp-amnezia-out" {
         effective.telegram_channel.as_str()
     } else {
         auto_default
     };
 
-    let mut claude_choices = proxy_tags.clone();
+    let mut claude_choices = vec![primary_tag.to_string()];
+    claude_choices.extend(proxy_tags.clone());
     claude_choices.push(block_tag.into());
     let claude_default = if let Some(pref) = &preferred {
         pref.as_str()
-    } else if proxy_tags.contains(&effective.claude_channel) {
+    } else if effective.claude_channel != "cf-worker-vless-out" && proxy_tags.contains(&effective.claude_channel) {
         effective.claude_channel.as_str()
+    } else if !custom_nodes.is_empty() || proxy_tags.len() >= 2 {
+        primary_tag
     } else if let Some(first_worker) = worker_tags.first() {
         first_worker.as_str()
     } else {
-        auto_default
+        primary_tag
     };
 
     let mut ai_choices = vec![primary_tag.to_string()];
@@ -1112,23 +1178,52 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         primary_tag
     };
 
-    // YouTube invariant: NEVER route video streams through Cloudflare Worker.
-    let mut yt_choices = non_worker_tags.clone();
+    // YouTube invariant: NEVER route video streams through Cloudflare Worker or primary-auto-out.
+    let mut yt_choices: Vec<String> = Vec::new();
+    if has_non_worker_auto {
+        yt_choices.push(non_worker_auto_tag.into());
+    }
+    yt_choices.extend(non_worker_tags.clone());
     yt_choices.push(direct_tag.into());
     let yt_default = if effective.youtube_channel == direct_tag {
         direct_tag
     } else if let Some(pref) = &preferred {
         if non_worker_tags.contains(pref) {
             pref.as_str()
+        } else if has_non_worker_auto {
+            non_worker_auto_tag
         } else if warp_ok {
             "warp-amnezia-out"
         } else {
             non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
         }
+    } else if has_non_worker_auto {
+        non_worker_auto_tag
     } else if warp_ok {
         "warp-amnezia-out"
     } else {
         non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+    };
+
+    // Hugging Face selector: prefer fast non-Worker auto pool (Reality/Hy2/TUIC/WARP) to save Worker quota.
+    let mut hf_choices: Vec<String> = Vec::new();
+    if has_non_worker_auto {
+        hf_choices.push(non_worker_auto_tag.into());
+    }
+    hf_choices.push(primary_tag.to_string());
+    hf_choices.extend(non_worker_tags.clone());
+    hf_choices.extend(worker_tags.clone());
+    hf_choices.push(direct_tag.into());
+    let hf_default = if effective.huggingface_channel == direct_tag {
+        direct_tag
+    } else if let Some(pref) = &preferred {
+        if hf_choices.contains(pref) { pref.as_str() } else { primary_tag }
+    } else if has_non_worker_auto && effective.huggingface_channel == primary_tag {
+        non_worker_auto_tag
+    } else if hf_choices.contains(&effective.huggingface_channel) {
+        effective.huggingface_channel.as_str()
+    } else {
+        primary_tag
     };
 
     let mut outbounds: Vec<Value> = vec![
@@ -1141,11 +1236,25 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
             "tolerance": 150,
             "interrupt_exist_connections": false
         }),
+    ];
+    if has_non_worker_auto {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": non_worker_auto_tag,
+            "outbounds": non_worker_tags,
+            "url": "https://detectportal.firefox.com/canonical.html",
+            "interval": "3m",
+            "tolerance": 150,
+            "interrupt_exist_connections": false
+        }));
+    }
+    outbounds.extend([
         json!({ "type": "selector", "tag": "telegram-out", "outbounds": telegram_choices, "default": telegram_default, "interrupt_exist_connections": true }),
         json!({ "type": "selector", "tag": "claude-out", "outbounds": claude_choices, "default": claude_default, "interrupt_exist_connections": true }),
         json!({ "type": "selector", "tag": "ai-general-out", "outbounds": ai_choices, "default": ai_default, "interrupt_exist_connections": true }),
+        json!({ "type": "selector", "tag": "huggingface-out", "outbounds": hf_choices, "default": hf_default, "interrupt_exist_connections": false }),
         json!({ "type": "selector", "tag": "youtube-out", "outbounds": yt_choices, "default": yt_default, "interrupt_exist_connections": true }),
-    ];
+    ]);
     if warp_ok {
         outbounds.push(json!({
             "type": "wireguard", "tag": "warp-amnezia-out", "server": effective.warp_server, "server_port": effective.warp_port,
@@ -1181,6 +1290,29 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     outbounds.push(json!({ "type": "direct", "tag": direct_tag }));
     outbounds.push(json!({ "type": "block", "tag": block_tag }));
     value["outbounds"] = Value::Array(outbounds);
+
+    // Add Hugging Face domains to runtime DNS proxy rule and route rule (keeping legacy generate_config untouched).
+    if let Some(rules) = value.get_mut("dns").and_then(|d| d.get_mut("rules")).and_then(Value::as_array_mut) {
+        if let Some(proxy_rule) = rules.iter_mut().find(|r| r.get("server").and_then(Value::as_str) == Some("dns-proxy")) {
+            if let Some(list) = proxy_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
+                for domain in HUGGINGFACE_DOMAINS {
+                    if !list.iter().any(|v| v.as_str() == Some(*domain)) {
+                        list.push(json!(domain));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rules) = value.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(Value::as_array_mut) {
+        let insert_at = rules
+            .iter()
+            .position(|r| r.get("outbound").and_then(Value::as_str) == Some("youtube-out"))
+            .unwrap_or(rules.len());
+        rules.insert(
+            insert_at,
+            json!({ "domain_suffix": HUGGINGFACE_DOMAINS, "outbound": "huggingface-out" }),
+        );
+    }
 
     let migrated = migrate_config_to_current_schema(value)?;
     serde_json::to_string_pretty(&migrated).map_err(|e| e.to_string())
@@ -1225,9 +1357,11 @@ mod tests {
             telegram_channel: default_telegram_channel(),
             claude_channel: default_claude_channel(),
             ai_general_channel: default_ai_general_channel(),
+            huggingface_channel: default_ai_general_channel(),
             extra_worker_relays: vec![],
             backup_proxy_ips: vec![],
             custom_servers: vec![],
+            subscription_urls: vec![],
             preferred_server_tag: String::new(),
         }
     }
@@ -1418,16 +1552,39 @@ mod tests {
             by_tag("youtube-out")["outbounds"],
             json!(["warp-amnezia-out", "direct-out"])
         );
-        assert_eq!(by_tag("claude-out")["default"], "cf-worker-vless-out");
+        assert_eq!(by_tag("claude-out")["default"], "primary-auto-out");
+        assert!(by_tag("claude-out")["outbounds"]
+            .as_array()
+            .expect("claude outbounds")
+            .iter()
+            .any(|v| v == "ai-leak-guard-block"));
         assert_eq!(
             by_tag("primary-auto-out")["outbounds"],
             json!(["warp-amnezia-out", "cf-worker-vless-out"])
         );
         assert_eq!(cfg["route"]["final"], "direct-out");
         assert_eq!(cfg["route"]["default_domain_resolver"], "dns-bootstrap");
-        assert_eq!(cfg["inbounds"], legacy["inbounds"]);
+        let expected_inbounds = {
+            let mut inb = legacy["inbounds"].clone();
+            if let Some(arr) = inb.as_array_mut() {
+                for item in arr.iter_mut() {
+                    if item.get("type").and_then(Value::as_str) == Some("tun") {
+                        item["stack"] = json!("system");
+                    }
+                }
+            }
+            inb
+        };
+        assert_eq!(cfg["inbounds"], expected_inbounds);
         assert_eq!(cfg["route"]["rule_set"], legacy["route"]["rule_set"]);
-        assert_eq!(cfg["route"]["rules"], legacy["route"]["rules"]);
+        let runtime_rules = cfg["route"]["rules"].as_array().expect("runtime rules");
+        assert!(runtime_rules.iter().any(|r| r["outbound"] == "huggingface-out"));
+        let without_hf: Vec<&Value> = runtime_rules
+            .iter()
+            .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
+            .collect();
+        let legacy_rules: Vec<&Value> = legacy["route"]["rules"].as_array().expect("legacy rules").iter().collect();
+        assert_eq!(without_hf, legacy_rules);
         assert_eq!(cfg["experimental"], legacy["experimental"]);
         assert_eq!(cfg["log"], legacy["log"]);
 
@@ -1631,6 +1788,67 @@ mod tests {
         assert!(yt_list.iter().any(|v| v.as_str() == Some(reality.outbound_tag().as_str())));
         let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").expect("claude-out");
         assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
+        let hf = outbounds.iter().find(|o| o["tag"] == "huggingface-out").expect("huggingface-out");
+        assert!(hf["outbounds"].as_array().unwrap().iter().any(|v| v == reality.outbound_tag().as_str()));
+        let route_rules = cfg["route"]["rules"].as_array().expect("route rules");
+        assert!(route_rules.iter().any(|r| {
+            r["outbound"] == "huggingface-out"
+                && r["domain_suffix"]
+                    .as_array()
+                    .map(|a| a.iter().any(|v| v == "huggingface.co") && a.iter().any(|v| v == "hf.co"))
+                    .unwrap_or(false)
+        }));
+        let dns_rules = cfg["dns"]["rules"].as_array().expect("dns rules");
+        assert!(dns_rules.iter().any(|r| {
+            r["server"] == "dns-proxy"
+                && r["domain_suffix"]
+                    .as_array()
+                    .map(|a| a.iter().any(|v| v == "huggingface.co"))
+                    .unwrap_or(false)
+        }));
         crate::service::validate_config_text(&text).expect("service validator must accept");
+    }
+
+    #[test]
+    fn runtime_config_supports_grpc_tuic_utls_sanitize_and_non_worker_urltest() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let mut grpc = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.30:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=KEYG&fp=qq#DE%20gRPC"
+        ))
+        .expect("grpc");
+        grpc.fingerprint = "firefox".into(); // force runtime sanitization
+        let tuic = crate::servers::parse_server_uri(&format!(
+            "tuic://{test_id}:pw123@198.51.100.40:443?sni=tuic.example.com&congestion_control=bbr#NL%20TUIC"
+        ))
+        .expect("tuic");
+        let mut p = test_profile();
+        p.custom_servers = vec![grpc.clone(), tuic.clone()];
+        p.preferred_server_tag = "auto".into();
+        let text = generate_runtime_config(&p).expect("runtime");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+
+        let grpc_ob = outbounds.iter().find(|o| o["tag"] == grpc.outbound_tag()).expect("grpc ob");
+        assert_eq!(grpc_ob["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(grpc_ob["transport"]["type"], "grpc");
+        assert_eq!(grpc_ob["transport"]["service_name"], "tun");
+        assert!(grpc_ob.get("flow").is_none());
+
+        let tuic_ob = outbounds.iter().find(|o| o["tag"] == tuic.outbound_tag()).expect("tuic ob");
+        assert_eq!(tuic_ob["type"], "tuic");
+        assert_eq!(tuic_ob["congestion_control"], "bbr");
+
+        let nw = outbounds.iter().find(|o| o["tag"] == "non-worker-auto-out").expect("non-worker-auto-out");
+        assert_eq!(nw["type"], "urltest");
+        assert!(nw["outbounds"].as_array().unwrap().iter().all(|v| !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+
+        let yt = outbounds.iter().find(|o| o["tag"] == "youtube-out").expect("youtube-out");
+        assert_eq!(yt["default"], "non-worker-auto-out");
+        let hf = outbounds.iter().find(|o| o["tag"] == "huggingface-out").expect("huggingface-out");
+        assert_eq!(hf["default"], "non-worker-auto-out");
+        let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").expect("claude-out");
+        assert_eq!(claude["default"], "primary-auto-out");
+        assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
+        crate::service::validate_config_text(&text).expect("service validator must accept gRPC+TUIC");
     }
 }

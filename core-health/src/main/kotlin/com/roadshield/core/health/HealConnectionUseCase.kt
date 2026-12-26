@@ -39,9 +39,9 @@ class HealConnectionUseCase(
         val available = health.count { it.status == HealthStatus.GREEN }
         val message =
             when {
-                active && !usedWorker -> "Переключено на WARP + AmneziaWG, $available/5 сервисов доступны"
-                active -> "Переключено на Cloudflare Worker (TCP/443), $available/5 сервисов доступны"
-                else -> "Не удалось восстановить соединение, $available/5 сервисов доступны"
+                active && !usedWorker -> "Переключено на WARP + AmneziaWG, $available/${health.size} сервисов доступны"
+                active -> "Переключено на Cloudflare Worker (TCP/443), $available/${health.size} сервисов доступны"
+                else -> "Не удалось восстановить соединение, $available/${health.size} сервисов доступны"
             }
         return HealResult(success = active, usedWorker = usedWorker, message = message, health = health)
     }

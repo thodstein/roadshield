@@ -15,6 +15,8 @@ pub const KEY_SMART_DNS: &str = "smart_dns";
 pub const KEY_HOTSPOT: &str = "hotspot";
 pub const KEY_DOMAINS: &str = "domains";
 pub const KEY_ROUTING: &str = "routing";
+pub const KEY_SERVERS: &str = "servers";
+pub const KEY_NETWORK_PROFILES: &str = "network_profiles";
 pub const MAX_FUTURE_SKEW_SECS: i64 = 86_400;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -70,7 +72,148 @@ fn valid_domain(domain: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
 }
 
+fn encode_custom_server_for_android(node: &crate::servers::CustomServerNode) -> Value {
+    let protocol = match node.protocol {
+        crate::servers::ServerProtocol::VlessReality => "VLESS_REALITY",
+        crate::servers::ServerProtocol::VlessWs => "VLESS_WS",
+        crate::servers::ServerProtocol::Hysteria2 => "HYSTERIA2",
+        crate::servers::ServerProtocol::Tuic => "TUIC",
+        crate::servers::ServerProtocol::Trojan => "TROJAN",
+        crate::servers::ServerProtocol::Shadowsocks => "SHADOWSOCKS",
+        crate::servers::ServerProtocol::Wireguard => "WIREGUARD",
+    };
+    json!({
+        "id": node.id,
+        "name": node.name,
+        "protocol": protocol,
+        "server": node.server,
+        "port": node.port,
+        "enabled": node.enabled,
+        "region": node.region,
+        "uuidOrPassword": node.uuid_or_password,
+        "sni": node.sni,
+        "flow": node.flow,
+        "publicKey": node.public_key,
+        "shortId": node.short_id,
+        "fingerprint": crate::servers::sanitize_utls_fingerprint(&node.fingerprint),
+        "wsPath": node.ws_path,
+        "wsHost": node.ws_host,
+        "obfsType": node.obfs_type,
+        "obfsPassword": node.obfs_password,
+        "grpcServiceName": node.grpc_service_name,
+        "congestionControl": node.congestion_control,
+        "ssMethod": node.ss_method,
+        "wgPrivateKey": node.wg_private_key,
+        "wgPeerPublicKey": node.wg_peer_public_key,
+        "wgAddressV4": node.wg_address_v4,
+        "wgAddressV6": node.wg_address_v6,
+        "wgReserved": node.wg_reserved,
+        "qualityScore": node.quality_score,
+        "verifiedHf": node.verified_hf,
+        "verifiedClaude": node.verified_claude,
+        "verifiedTelegram": node.verified_telegram,
+        "verifiedYoutube": node.verified_youtube,
+        "lastLatencyMs": node.last_latency_ms,
+        "sourceFeed": node.source_feed,
+    })
+}
+
+fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomServerNode> {
+    let obj = val.as_object()?;
+    let str_any = |snake: &str, camel: &str| -> String {
+        obj.get(snake)
+            .or_else(|| obj.get(camel))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let proto_raw = str_any("protocol", "protocol").to_ascii_uppercase();
+    let protocol = match proto_raw.as_str() {
+        "VLESS_REALITY" => crate::servers::ServerProtocol::VlessReality,
+        "VLESS_WS" => crate::servers::ServerProtocol::VlessWs,
+        "HYSTERIA2" | "HY2" => crate::servers::ServerProtocol::Hysteria2,
+        "TUIC" => crate::servers::ServerProtocol::Tuic,
+        "TROJAN" => crate::servers::ServerProtocol::Trojan,
+        "SHADOWSOCKS" | "SS" => crate::servers::ServerProtocol::Shadowsocks,
+        "WIREGUARD" | "WG" => crate::servers::ServerProtocol::Wireguard,
+        _ => return None,
+    };
+    let server = str_any("server", "server");
+    if crate::servers::is_private_or_loopback_host(&server) {
+        return None;
+    }
+    let port_u64 = obj.get("port").and_then(Value::as_u64)?;
+    if !(1..=65535).contains(&port_u64) {
+        return None;
+    }
+    let fp = crate::servers::sanitize_utls_fingerprint(&str_any("fingerprint", "fingerprint"));
+    let wg_reserved: Vec<u8> = obj
+        .get("wg_reserved")
+        .or_else(|| obj.get("wgReserved"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok())).take(3).collect())
+        .unwrap_or_default();
+    let node = crate::servers::CustomServerNode {
+        id: str_any("id", "id"),
+        name: str_any("name", "name"),
+        protocol,
+        server,
+        port: port_u64 as u16,
+        enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        region: str_any("region", "region"),
+        uuid_or_password: str_any("uuid_or_password", "uuidOrPassword"),
+        sni: str_any("sni", "sni"),
+        flow: str_any("flow", "flow"),
+        public_key: str_any("public_key", "publicKey"),
+        short_id: str_any("short_id", "shortId"),
+        fingerprint: fp,
+        ws_path: str_any("ws_path", "wsPath"),
+        ws_host: str_any("ws_host", "wsHost"),
+        obfs_type: str_any("obfs_type", "obfsType"),
+        obfs_password: str_any("obfs_password", "obfsPassword"),
+        grpc_service_name: str_any("grpc_service_name", "grpcServiceName"),
+        congestion_control: str_any("congestion_control", "congestionControl"),
+        ss_method: str_any("ss_method", "ssMethod"),
+        wg_private_key: str_any("wg_private_key", "wgPrivateKey"),
+        wg_peer_public_key: str_any("wg_peer_public_key", "wgPeerPublicKey"),
+        wg_address_v4: str_any("wg_address_v4", "wgAddressV4"),
+        wg_address_v6: str_any("wg_address_v6", "wgAddressV6"),
+        wg_reserved,
+        jc: obj.get("jc").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()),
+        jmin: obj.get("jmin").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()),
+        jmax: obj.get("jmax").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()),
+        quality_score: obj
+            .get("quality_score")
+            .or_else(|| obj.get("qualityScore"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(100) as u8,
+        verified_hf: obj.get("verified_hf").or_else(|| obj.get("verifiedHf")).and_then(Value::as_bool).unwrap_or(false),
+        verified_claude: obj.get("verified_claude").or_else(|| obj.get("verifiedClaude")).and_then(Value::as_bool).unwrap_or(false),
+        verified_telegram: obj.get("verified_telegram").or_else(|| obj.get("verifiedTelegram")).and_then(Value::as_bool).unwrap_or(false),
+        verified_youtube: obj.get("verified_youtube").or_else(|| obj.get("verifiedYoutube")).and_then(Value::as_bool).unwrap_or(false),
+        last_latency_ms: obj
+            .get("last_latency_ms")
+            .or_else(|| obj.get("lastLatencyMs"))
+            .and_then(Value::as_i64)
+            .unwrap_or(-1),
+        source_feed: str_any("source_feed", "sourceFeed"),
+    };
+    if node.id.is_empty() || node.validate().is_err() {
+        return None;
+    }
+    Some(node)
+}
+
 fn encode_values(profile: &ProfileInput) -> Vec<(&'static str, Value)> {
+    encode_values_with_networks(profile, None)
+}
+
+fn encode_values_with_networks(
+    profile: &ProfileInput,
+    network_profiles_json: Option<&str>,
+) -> Vec<(&'static str, Value)> {
     let mut values: Vec<(&'static str, Value)> = Vec::new();
     let warp_valid = clean(&profile.warp_private_key)
         && clean(&profile.warp_ipv6)
@@ -146,6 +289,7 @@ fn encode_values(profile: &ProfileInput) -> Vec<(&'static str, Value)> {
             "routing_mode": if profile.full_tunnel_mode { "FULL_TUNNEL" } else { "SMART" },
             "youtube_enabled": !youtube_direct,
             "youtube_channel": if youtube_direct { "direct-out" } else { "warp-amnezia-out" },
+            "huggingface_channel": profile.huggingface_channel,
             "data_saver_enabled": profile.data_saver_enabled,
             "ai_guard_openai": profile.ai_guard_openai,
             "ai_guard_gemini": profile.ai_guard_gemini,
@@ -153,6 +297,24 @@ fn encode_values(profile: &ProfileInput) -> Vec<(&'static str, Value)> {
             "process_direct": profile.process_direct,
         }),
     ));
+    if !profile.extra_worker_relays.is_empty() || !profile.custom_servers.is_empty() {
+        let servers_json: Vec<Value> = profile
+            .custom_servers
+            .iter()
+            .take(64)
+            .map(encode_custom_server_for_android)
+            .collect();
+        values.push((
+            KEY_SERVERS,
+            json!({
+                "extra_worker_relays": profile.extra_worker_relays,
+                "custom_servers": servers_json,
+            }),
+        ));
+    }
+    if let Some(np_json) = network_profiles_json.filter(|s| !s.trim().is_empty()) {
+        values.push((KEY_NETWORK_PROFILES, Value::String(np_json.to_string())));
+    }
     values
 }
 
@@ -167,7 +329,16 @@ pub fn build_local_records(
     meta: &SyncMetaFile,
     now: i64,
 ) -> Vec<SyncRecord> {
-    encode_values(profile)
+    build_local_records_with_networks(profile, None, meta, now)
+}
+
+pub fn build_local_records_with_networks(
+    profile: &ProfileInput,
+    network_profiles_json: Option<&str>,
+    meta: &SyncMetaFile,
+    now: i64,
+) -> Vec<SyncRecord> {
+    encode_values_with_networks(profile, network_profiles_json)
         .into_iter()
         .filter_map(|(key, value)| {
             if skip_initial_empty_domains(key, &value, meta) {
@@ -264,6 +435,15 @@ fn apply_routing(
                 _ => {}
             }
             provided += 1;
+        }
+    }
+    if let Some(raw) = object.get("huggingface_channel") {
+        match raw.as_str() {
+            Some(ch @ ("primary-auto-out" | "warp-amnezia-out" | "cf-worker-vless-out" | "direct-out")) => {
+                candidate.huggingface_channel = ch.into();
+                provided += 1;
+            }
+            _ => return false,
         }
     }
     if let Some(raw) = object.get("youtube_channel") {
@@ -434,7 +614,50 @@ pub fn apply_records(
             applied.push(KEY_ROUTING.to_string());
         }
     }
+    if let Some(value) = record_value(remote, KEY_SERVERS) {
+        if let Some(object) = value.as_object() {
+            let mut changed = false;
+            if let Some(relays) = object.get("extra_worker_relays").and_then(Value::as_array) {
+                let parsed: Vec<String> = relays
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| crate::servers::find_relay(id).is_some())
+                    .map(|s| s.to_string())
+                    .take(16)
+                    .collect();
+                updated.extra_worker_relays = parsed;
+                changed = true;
+            }
+            if let Some(list) = object.get("custom_servers").and_then(Value::as_array) {
+                let mut parsed: Vec<crate::servers::CustomServerNode> = Vec::new();
+                for item in list.iter().take(64) {
+                    if let Some(node) = decode_custom_server_from_sync(item) {
+                        if !parsed.iter().any(|existing| existing.id == node.id) {
+                            parsed.push(node);
+                        }
+                    }
+                }
+                if !parsed.is_empty() || list.is_empty() {
+                    updated.custom_servers = parsed;
+                    changed = true;
+                }
+            }
+            if changed {
+                applied.push(KEY_SERVERS.to_string());
+            }
+        }
+    }
     (updated, applied)
+}
+
+pub fn extract_network_profiles(remote: &[SyncRecord]) -> Option<String> {
+    let raw = record_value(remote, KEY_NETWORK_PROFILES)?.as_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 * 1024 {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed).ok()?;
+    Some(trimmed.to_string())
 }
 
 pub fn update_meta_after_merge(
@@ -634,5 +857,33 @@ mod tests {
         let (unchanged, none) = apply_records(&updated, &invalid);
         assert!(none.is_empty());
         assert_eq!(unchanged.warp_private_key, "android-warp-key");
+    }
+
+    #[test]
+    fn servers_and_network_profiles_sync_roundtrip_with_android_schema() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let mut p = sample_profile();
+        let node = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.55:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=KEY55&fp=qq#EE%20Sync"
+        ))
+        .expect("node");
+        p.custom_servers = vec![node];
+        p.extra_worker_relays = vec!["nl".into()];
+        let np_json = r#"{"records":[]}"#;
+
+        let local = build_local_records_with_networks(&p, Some(np_json), &SyncMetaFile::default(), 5000);
+        let servers_rec = local.iter().find(|r| r.key == KEY_SERVERS).expect("servers rec");
+        let list = servers_rec.value["custom_servers"].as_array().expect("list");
+        assert_eq!(list[0]["protocol"], "VLESS_REALITY");
+        assert_eq!(list[0]["fingerprint"], "chrome");
+        assert_eq!(list[0]["grpcServiceName"], "tun");
+
+        let target = sample_profile();
+        let (merged, applied) = apply_records(&target, &local);
+        assert!(applied.contains(&KEY_SERVERS.to_string()));
+        assert_eq!(merged.custom_servers.len(), 1);
+        assert_eq!(merged.custom_servers[0].grpc_service_name, "tun");
+        assert_eq!(merged.extra_worker_relays, vec!["nl"]);
+        assert_eq!(extract_network_profiles(&local).as_deref(), Some(np_json));
     }
 }

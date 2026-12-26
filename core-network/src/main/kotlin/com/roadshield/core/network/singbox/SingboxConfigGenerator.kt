@@ -11,6 +11,7 @@ import com.roadshield.core.network.model.ServerProtocol
 import com.roadshield.core.network.model.ServiceDomains
 import com.roadshield.core.network.model.SmartDnsConfig
 import com.roadshield.core.network.model.WorkerConfig
+import com.roadshield.core.network.model.sanitizeUtlsFingerprint
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -84,10 +85,220 @@ class SingboxConfigGenerator(
                     put("secret", profile.clashApiSecret)
                 }
             }
-            put("dns", buildDns(profile))
+            put("dns", buildRuntimeDns(profile))
             put("inbounds", buildInbounds(profile))
             put("outbounds", buildRuntimeOutbounds(profile))
-            put("route", buildRoute(profile))
+            put("route", buildRuntimeRoute(profile))
+        }
+
+    private fun buildRuntimeDns(profile: RoadShieldProfile): JsonObject =
+        buildJsonObject {
+            putJsonArray("servers") {
+                add(
+                    buildJsonObject {
+                        put("tag", "dns-proxy")
+                        put("address", "https://1.1.1.1/dns-query")
+                        put("address_resolver", "dns-bootstrap")
+                        put("strategy", "prefer_ipv4")
+                        put("detour", "primary-auto-out")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("tag", "dns-direct")
+                        put("address", "https://77.88.8.8/dns-query")
+                        put("address_resolver", "dns-bootstrap")
+                        put("strategy", "prefer_ipv4")
+                        put("detour", "direct-out")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("tag", "dns-smart-ai")
+                        put("address", profile.smartDns.dohUrl)
+                        put("address_resolver", "dns-bootstrap")
+                        put("strategy", "prefer_ipv4")
+                        put("detour", "direct-out")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("tag", "dns-bootstrap")
+                        put("address", "77.88.8.8")
+                        put("detour", "direct-out")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("tag", "dns-block")
+                        put("address", "rcode://success")
+                    },
+                )
+            }
+            putJsonArray("rules") {
+                add(
+                    buildJsonObject {
+                        put("outbound", "any")
+                        put("server", "dns-bootstrap")
+                    },
+                )
+                if (profile.dataSaverEnabled) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("rule_set") { add("rs-ads-block") }
+                            put("server", "dns-block")
+                            put("disable_cache", true)
+                        },
+                    )
+                }
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain_suffix") { ServiceDomains.DIRECT_TLDS.forEach { add(it) } }
+                        put("server", "dns-direct")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain_suffix") {
+                            (ServiceDomains.DNS_PROXY_DOMAINS + ServiceDomains.HUGGINGFACE_DOMAINS)
+                                .distinct()
+                                .forEach { add(it) }
+                        }
+                        put("server", "dns-proxy")
+                    },
+                )
+            }
+            put("final", "dns-direct")
+            put("strategy", "prefer_ipv4")
+            put("independent_cache", true)
+        }
+
+    private fun buildRuntimeRoute(profile: RoadShieldProfile): JsonObject =
+        buildJsonObject {
+            put("auto_detect_interface", true)
+            put(
+                "final",
+                if (profile.routingMode == RoutingMode.FULL_TUNNEL) {
+                    OutboundChannel.PRIMARY_AUTO.outboundTag
+                } else {
+                    OutboundChannel.DIRECT.outboundTag
+                },
+            )
+            putJsonArray("rules") {
+                add(buildJsonObject { put("action", "sniff") })
+                add(
+                    buildJsonObject {
+                        put("protocol", "dns")
+                        put("action", "hijack-dns")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("ip_is_private", true)
+                        put("outbound", "direct-out")
+                    },
+                )
+                if (profile.dataSaverEnabled) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("rule_set") { add("rs-ads-block") }
+                            put("action", "reject")
+                        },
+                    )
+                }
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain_suffix") { ServiceDomains.DIRECT_TLDS.forEach { add(it) } }
+                        put("outbound", "direct-out")
+                    },
+                )
+                add(
+                    logicalRule(
+                        outbound = "claude-out",
+                        parts =
+                            listOf(
+                                domainPart(ServiceDomains.CLAUDE),
+                                ruleSetPart(listOf("rs-anthropic")),
+                            ),
+                    ),
+                )
+                add(
+                    logicalRule(
+                        outbound = "telegram-out",
+                        parts =
+                            listOf(
+                                domainPart(ServiceDomains.TELEGRAM),
+                                cidrPart(ServiceDomains.TELEGRAM_CIDRS),
+                                ruleSetPart(listOf("rs-telegram")),
+                            ),
+                    ),
+                )
+                add(
+                    logicalRule(
+                        outbound = "ai-general-out",
+                        parts =
+                            listOf(
+                                domainPart(ServiceDomains.OPENAI),
+                                ruleSetPart(listOf("rs-openai")),
+                            ),
+                    ),
+                )
+                add(
+                    logicalRule(
+                        outbound = "ai-general-out",
+                        parts =
+                            listOf(
+                                domainPart(ServiceDomains.GOOGLE_AI),
+                                ruleSetPart(listOf("rs-google-ai")),
+                            ),
+                    ),
+                )
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain_suffix") { ServiceDomains.HUGGINGFACE_DOMAINS.forEach { add(it) } }
+                        put("outbound", "huggingface-out")
+                    },
+                )
+                add(
+                    logicalRule(
+                        outbound = "youtube-out",
+                        parts =
+                            listOf(
+                                domainPart(ServiceDomains.YOUTUBE),
+                                ruleSetPart(listOf("rs-youtube")),
+                            ),
+                    ),
+                )
+
+                val customProxy = profile.customDomains.filter { it.route == DomainRoute.PROXY }.map { it.domain }
+                if (customProxy.isNotEmpty()) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { customProxy.forEach { add(it) } }
+                            put("outbound", "primary-auto-out")
+                        },
+                    )
+                }
+                val customDirect = profile.customDomains.filter { it.route == DomainRoute.DIRECT }.map { it.domain }
+                if (customDirect.isNotEmpty()) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { customDirect.forEach { add(it) } }
+                            put("outbound", "direct-out")
+                        },
+                    )
+                }
+            }
+            putJsonArray("rule_set") {
+                add(localRuleSet("rs-telegram"))
+                add(localRuleSet("rs-anthropic"))
+                add(localRuleSet("rs-openai"))
+                add(localRuleSet("rs-google-ai"))
+                add(localRuleSet("rs-youtube"))
+                if (profile.dataSaverEnabled) {
+                    add(localRuleSet("rs-ads-block"))
+                }
+            }
         }
 
     private fun buildRuntimeOutbounds(profile: RoadShieldProfile): JsonArray =
@@ -100,7 +311,12 @@ class SingboxConfigGenerator(
 
             val hasWarp = profile.hasValidWarp()
             val hasWorker = profile.hasValidWorker()
-            val customServers = profile.activeCustomServers()
+            val customServers =
+                profile.activeCustomServers().sortedWith(
+                    compareByDescending<CustomServerNode> { it.verifiedHf || it.verifiedClaude }
+                        .thenByDescending { it.qualityScore }
+                        .thenBy { if (it.lastLatencyMs > 0) it.lastLatencyMs else Long.MAX_VALUE },
+                )
             val relayPresets =
                 if (hasWorker) {
                     profile.extraWorkerRelays.distinct().mapNotNull { CleanServerCatalog.findRelay(it) }
@@ -115,18 +331,20 @@ class SingboxConfigGenerator(
             val customNonWgTags = customServers.map { it.outboundTag }
             val allProxyTags =
                 buildList {
+                    addAll(customNonWgTags)
                     if (hasWarp) add(warpTag)
                     addAll(workerTags)
-                    addAll(customNonWgTags)
                 }
             val nonWorkerTags =
                 buildList {
-                    if (hasWarp) add(warpTag)
                     addAll(customNonWgTags)
+                    if (hasWarp) add(warpTag)
                 }
 
-            val preferredTag = profile.preferredServerTag.takeIf { it in allProxyTags }
-            val autoDefaultTag = preferredTag ?: allProxyTags.first()
+            val preferredTag =
+                profile.preferredServerTag
+                    .takeIf { it.isNotBlank() && it != "auto" && it in allProxyTags }
+            val autoDefaultTag = preferredTag ?: primaryTag
 
             val urltestCandidates =
                 if (preferredTag != null) {
@@ -147,11 +365,12 @@ class SingboxConfigGenerator(
                 },
             )
 
-            val telegramChoices = (allProxyTags + primaryTag).distinct()
+            val telegramChoices = (listOf(primaryTag) + allProxyTags).distinct()
             val telegramDefault =
                 when {
                     preferredTag != null && preferredTag in telegramChoices -> preferredTag
-                    profile.telegramChannel.outboundTag in telegramChoices -> profile.telegramChannel.outboundTag
+                    profile.telegramChannel.outboundTag in telegramChoices && profile.telegramChannel != OutboundChannel.WARP ->
+                        profile.telegramChannel.outboundTag
                     else -> autoDefaultTag
                 }
             add(
@@ -164,11 +383,13 @@ class SingboxConfigGenerator(
                 },
             )
 
-            val claudeChoices = (allProxyTags + blockTag).distinct()
+            val claudeChoices = (listOf(primaryTag) + allProxyTags + blockTag).distinct()
             val claudeDefault =
                 when {
                     preferredTag != null && preferredTag in allProxyTags -> preferredTag
-                    profile.claudeChannel.outboundTag in allProxyTags -> profile.claudeChannel.outboundTag
+                    profile.claudeChannel != OutboundChannel.WORKER && profile.claudeChannel.outboundTag in allProxyTags ->
+                        profile.claudeChannel.outboundTag
+                    customServers.isNotEmpty() || allProxyTags.size >= 2 -> primaryTag
                     hasWorker -> workerTag
                     relayPresets.isNotEmpty() -> relayPresets.first().outboundTag
                     else -> allProxyTags.first()
@@ -205,13 +426,63 @@ class SingboxConfigGenerator(
                 },
             )
 
-            // YouTube invariant: NEVER route video streams through Cloudflare Worker.
-            val youtubeChoices = (nonWorkerTags + directTag).distinct()
+            val nonWorkerAutoTag = "non-worker-auto-out"
+            val hasNonWorkerAuto = nonWorkerTags.size >= 2
+            if (hasNonWorkerAuto) {
+                add(
+                    buildJsonObject {
+                        put("type", "urltest")
+                        put("tag", nonWorkerAutoTag)
+                        putJsonArray("outbounds") { nonWorkerTags.forEach { add(it) } }
+                        put("url", "https://detectportal.firefox.com/canonical.html")
+                        put("interval", "3m")
+                        put("tolerance", 150)
+                        put("interrupt_exist_connections", false)
+                    },
+                )
+            }
+
+            // Hugging Face route selector: prefer non-Worker fast nodes (Reality/Hy2/TUIC/WARP) to avoid
+            // saturating Worker daily request limits on large model/dataset transfers.
+            val hfChoices =
+                buildList {
+                    if (hasNonWorkerAuto) add(nonWorkerAutoTag)
+                    add(primaryTag)
+                    addAll(nonWorkerTags)
+                    addAll(workerTags)
+                    add(directTag)
+                }.distinct()
+            val hfDefault =
+                when {
+                    profile.huggingfaceChannel == OutboundChannel.DIRECT -> directTag
+                    preferredTag != null && preferredTag in hfChoices -> preferredTag
+                    hasNonWorkerAuto && profile.huggingfaceChannel == OutboundChannel.PRIMARY_AUTO -> nonWorkerAutoTag
+                    profile.huggingfaceChannel.outboundTag in hfChoices -> profile.huggingfaceChannel.outboundTag
+                    else -> primaryTag
+                }
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "huggingface-out")
+                    putJsonArray("outbounds") { hfChoices.forEach { add(it) } }
+                    put("default", hfDefault)
+                    put("interrupt_exist_connections", false)
+                },
+            )
+
+            // YouTube invariant: NEVER route video streams through Cloudflare Worker or primary-auto-out.
+            val youtubeChoices =
+                buildList {
+                    if (hasNonWorkerAuto) add(nonWorkerAutoTag)
+                    addAll(nonWorkerTags)
+                    add(directTag)
+                }.distinct()
             val youtubeDefault =
                 when {
                     !profile.youtubeEnabled -> directTag
                     profile.youtubeChannel == OutboundChannel.DIRECT -> directTag
                     preferredTag != null && preferredTag in nonWorkerTags -> preferredTag
+                    hasNonWorkerAuto -> nonWorkerAutoTag
                     hasWarp -> warpTag
                     customNonWgTags.isNotEmpty() -> customNonWgTags.first()
                     else -> directTag
@@ -331,13 +602,20 @@ class SingboxConfigGenerator(
                     put("server", node.server)
                     put("server_port", node.port)
                     put("uuid", node.uuidOrPassword)
-                    if (node.flow.isNotBlank()) put("flow", node.flow)
+                    if (node.grpcServiceName.isNotBlank()) {
+                        putJsonObject("transport") {
+                            put("type", "grpc")
+                            put("service_name", node.grpcServiceName)
+                        }
+                    } else if (node.flow.isNotBlank()) {
+                        put("flow", node.flow)
+                    }
                     putJsonObject("tls") {
                         put("enabled", true)
                         put("server_name", node.sni)
                         putJsonObject("utls") {
                             put("enabled", true)
-                            put("fingerprint", node.fingerprint.ifBlank { "chrome" })
+                            put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))
                         }
                         putJsonObject("reality") {
                             put("enabled", true)
@@ -359,7 +637,7 @@ class SingboxConfigGenerator(
                         put("server_name", sniHost)
                         putJsonObject("utls") {
                             put("enabled", true)
-                            put("fingerprint", node.fingerprint.ifBlank { "chrome" })
+                            put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))
                         }
                     }
                     putJsonObject("transport") {
@@ -388,6 +666,23 @@ class SingboxConfigGenerator(
                         put("server_name", node.sni.ifBlank { node.server })
                     }
                 }
+            ServerProtocol.TUIC -> {
+                val parts = node.uuidOrPassword.split(":", limit = 2)
+                buildJsonObject {
+                    put("type", "tuic")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("uuid", parts.getOrNull(0).orEmpty().trim())
+                    put("password", parts.getOrNull(1).orEmpty().trim())
+                    put("congestion_control", node.congestionControl.ifBlank { "bbr" })
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", node.sni.ifBlank { node.server })
+                        putJsonArray("alpn") { add("h3") }
+                    }
+                }
+            }
             ServerProtocol.TROJAN ->
                 buildJsonObject {
                     put("type", "trojan")
@@ -400,7 +695,7 @@ class SingboxConfigGenerator(
                         put("server_name", node.sni.ifBlank { node.server })
                         putJsonObject("utls") {
                             put("enabled", true)
-                            put("fingerprint", node.fingerprint.ifBlank { "chrome" })
+                            put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))
                         }
                     }
                     if (node.wsPath.isNotBlank()) {
