@@ -66,6 +66,8 @@ data class CustomServerNode(
     val verifiedYoutube: Boolean = false,
     val lastLatencyMs: Long = -1L,
     val sourceFeed: String = "",
+    val pinned: Boolean = false,
+    val lastVerifiedMs: Long = 0L,
 ) {
     val outboundTag: String
         get() = "custom-${sanitizeId(id)}"
@@ -300,6 +302,9 @@ object CleanServerCatalog {
             SmartDnsPreset("dns.google", "Google DoH", "Стабильный глобальный резерв"),
             SmartDnsPreset("dns.nextdns.io", "NextDNS", "Облачный DoH с низкой задержкой"),
             SmartDnsPreset("1.1.1.1", "Cloudflare (резерв)", "Резервный anycast DNS"),
+            SmartDnsPreset("tls://dns.quad9.net:853", "Quad9 DoT (TLS:853)", "Зашифрованный DNS-over-TLS через порт 853 (Швейцария)"),
+            SmartDnsPreset("quic://unfiltered.adguard-dns.com:853", "AdGuard DoQ (QUIC:853)", "Быстрый DNS-over-QUIC без фильтрации (через туннель)"),
+            SmartDnsPreset("tls://dns.mullvad.net:853", "Mullvad DoT (TLS:853)", "Шведский zero-log DNS-over-TLS (через туннель)"),
         )
 
     /** Curated anti-DPI subscription feeds (public HTTPS URLs only, zero hardcoded secrets). */

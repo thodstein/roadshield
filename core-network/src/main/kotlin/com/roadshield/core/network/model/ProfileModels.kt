@@ -164,18 +164,23 @@ data class SmartDnsConfig(
     val dohHost: String = "",
 ) {
     val dohUrl: String
-        get() =
-            if (dohHost.contains('/')) {
-                "https://$dohHost"
-            } else {
-                "https://$dohHost/dns-query"
+        get() {
+            val clean = dohHost.trim()
+            return when {
+                clean.startsWith("https://", ignoreCase = true) ||
+                    clean.startsWith("tls://", ignoreCase = true) ||
+                    clean.startsWith("quic://", ignoreCase = true) -> clean
+                clean.contains('/') -> "https://$clean"
+                else -> "https://$clean/dns-query"
             }
+        }
 
     fun validate(): List<String> {
         val problems = mutableListOf<String>()
-        if (dohHost.isBlank()) problems += "Smart DNS host is empty"
-        if (dohHost.any { it.isWhitespace() || it in "?#&" } || dohHost.startsWith('/')) {
-            problems += "Smart DNS host must be a hostname (optional /path) without query"
+        val clean = dohHost.trim()
+        if (clean.isBlank()) problems += "Smart DNS host is empty"
+        if (clean.any { it.isWhitespace() || it in "?#&" } || clean.startsWith('/')) {
+            problems += "Smart DNS host must be a hostname or https:// / tls:// / quic:// URL without query"
         }
         return problems
     }
@@ -249,6 +254,14 @@ data class RoadShieldProfile(
     val bypassProductivity: Boolean = true,
     val bypassSocialComm: Boolean = true,
     val bypassMediaTravel: Boolean = true,
+    /** Optional fallback DNS host/URL for resilience when primary DNS times out. */
+    val fallbackDnsHost: String = "freedns.controld.com",
+    /** Enables TLS ClientHello fragmentation on WS/Worker/Trojan outbounds (anti-TSPU). */
+    val tlsFragmentEnabled: Boolean = false,
+    /** Enables background watchdog autopilot to switch degraded nodes seamlessly. */
+    val watchdogEnabled: Boolean = true,
+    /** Auto-refresh interval in hours for curated/custom subscriptions (0 = off). */
+    val autoRefreshHours: Int = 12,
     /** UI theme preference (dark mode by default per TZ §8). */
     val darkTheme: Boolean = true,
 ) {

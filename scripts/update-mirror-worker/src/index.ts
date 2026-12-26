@@ -11,6 +11,7 @@ export interface Env {
 }
 
 const LATEST_KEY = "updates/latest.json";
+const DESKTOP_LATEST_KEY = "updates/desktop-latest.json";
 const APK_KEY = "updates/roadshield.apk";
 
 function parseRange(header: string | null, total: number): [number, number] | null {
@@ -47,6 +48,19 @@ export default {
         headers: {
           "content-type": "application/json; charset=utf-8",
           "cache-control": "public, max-age=60",
+        },
+      });
+    }
+    if (url.pathname === "/updates/desktop-latest.json") {
+      const manifest = await env.RELEASES.get(DESKTOP_LATEST_KEY, "text");
+      if (typeof manifest !== "string") {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(request.method === "HEAD" ? null : manifest, {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-cache",
         },
       });
     }

@@ -27,7 +27,50 @@ data class IpDnsAuditResult(
     val exitIp: ExitIpInfo?,
     val dnsResolver: String?,
     val error: String? = null,
-)
+) {
+    val leakStatus: String
+        get() {
+            if (directIp.isNullOrBlank() && exitIp == null && dnsResolver.isNullOrBlank()) {
+                return "WARNING"
+            }
+            if (!directIp.isNullOrBlank() && exitIp != null && directIp.trim() == exitIp.ip.trim()) {
+                return "LEAK"
+            }
+            val dnsLower = dnsResolver?.lowercase().orEmpty()
+            if (dnsLower.isNotBlank()) {
+                val matchesDirect = !directIp.isNullOrBlank() && dnsLower.startsWith(directIp.trim().lowercase())
+                if (matchesDirect || dnsLower.contains("russia") || dnsLower.contains("(ru)") || dnsLower.contains(" ru)")) {
+                    return "LEAK"
+                }
+            }
+            if (exitIp?.country?.equals("RU", ignoreCase = true) == true) {
+                return "WARNING"
+            }
+            if (exitIp != null && !dnsResolver.isNullOrBlank()) {
+                return "PROTECTED"
+            }
+            return "WARNING"
+        }
+
+    val leakSummary: String
+        get() =
+            when {
+                directIp.isNullOrBlank() && exitIp == null && dnsResolver.isNullOrBlank() ->
+                    "Нет ответа от диагностических сервисов"
+                !directIp.isNullOrBlank() && exitIp != null && directIp.trim() == exitIp.ip.trim() ->
+                    "IP выхода совпадает с реальным IP — трафик идёт напрямую"
+                leakStatus == "LEAK" ->
+                    "Обнаружена утечка DNS через локальный/RU-резолвер"
+                exitIp?.country?.equals("RU", ignoreCase = true) == true ->
+                    "IP выхода определяется как RU — смените узел перед AI"
+                leakStatus == "PROTECTED" ->
+                    "IP и DNS защищены туннелем"
+                exitIp != null ->
+                    "IP скрыт, но DNS-резолвер не ответил"
+                else ->
+                    "Проверка неполная — повторите при активном туннеле"
+            }
+}
 
 fun interface AuditHttpClient {
     fun get(
@@ -77,7 +120,7 @@ class OkHttpAuditHttpClient(
             Request
                 .Builder()
                 .url(url)
-                .header("User-Agent", "RoadShield/1.2.1 (ip-dns-audit)")
+                .header("User-Agent", "RoadShield/1.5.0 (ip-dns-audit)")
                 .build()
         return try {
             client.newCall(request).execute().use { response ->

@@ -888,7 +888,7 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                         return Err("dns.server.tag is invalid".into());
                     }
                     let kind = server.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if !matches!(kind, "https" | "udp") {
+                    if !matches!(kind, "https" | "tls" | "quic" | "udp") {
                         return Err("dns.server.type is not allowed".into());
                     }
                     let host = server.get("server").and_then(|v| v.as_str()).unwrap_or("");
@@ -957,6 +957,8 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                             .chars()
                             .all(|c| c.is_ascii_hexdigit() || c == '.' || c == ':');
                     if !(address.starts_with("https://")
+                        || address.starts_with("tls://")
+                        || address.starts_with("quic://")
                         || address.starts_with("rcode://")
                         || ip_like)
                     {
@@ -1695,5 +1697,29 @@ mod tests {
             None
         );
         assert_eq!(parse_allowed_sid(&[]), None);
+    }
+
+    #[test]
+    fn config_validator_accepts_dot_doq_and_tls_fragment() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let cfg = serde_json::json!({
+            "dns": {
+                "servers": [
+                    { "type": "tls", "tag": "dns-proxy", "server": "dns.quad9.net", "server_port": 853, "domain_resolver": "dns-bootstrap", "detour": "primary-auto-out" },
+                    { "type": "quic", "tag": "dns-proxy-fallback", "server": "unfiltered.adguard-dns.com", "server_port": 853, "domain_resolver": "dns-bootstrap", "detour": "primary-auto-out" },
+                    { "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8" }
+                ]
+            },
+            "inbounds": [
+                { "type": "mixed", "tag": "mixed-lan-in", "listen": "127.0.0.1", "listen_port": 10818, "users": [{ "username": "rsuser", "password": "pw" }], "set_system_proxy": false }
+            ],
+            "outbounds": [
+                { "type": "urltest", "tag": "primary-auto-out", "outbounds": ["test-ws"], "url": "https://detectportal.firefox.com/canonical.html" },
+                { "type": "vless", "tag": "test-ws", "server": "198.51.100.10", "server_port": 443, "uuid": test_id, "tls": { "enabled": true, "server_name": "example.com", "fragment": true, "fragment_fallback_delay": "500ms" }, "transport": { "type": "ws", "path": "/" } },
+                { "type": "direct", "tag": "direct-out" }
+            ],
+            "route": { "default_domain_resolver": "dns-bootstrap", "final": "direct-out", "rules": [] }
+        });
+        validate_config_text(&cfg.to_string()).expect("DoT/DoQ and tls.fragment must be accepted");
     }
 }

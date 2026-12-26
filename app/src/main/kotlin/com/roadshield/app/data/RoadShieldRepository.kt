@@ -1006,6 +1006,49 @@ class RoadShieldRepository(
         }
     }
 
+    fun togglePinServer(id: String) {
+        val current = _profile.value
+        val target = current.customServers.firstOrNull { it.id == id } ?: return
+        val nextPinned = !target.pinned
+        updateProfile(if (nextPinned) "Закреплён: ${target.name}" else "Откреплён: ${target.name}") { p ->
+            val updated =
+                p.customServers
+                    .map { node -> if (node.id == id) node.copy(pinned = nextPinned) else node }
+                    .sortedByDescending { it.pinned }
+            p.copy(customServers = updated)
+        }
+    }
+
+    fun setFallbackDns(hostInput: String) {
+        val host = hostInput.trim()
+        if (host.isNotEmpty() && (host.any { it.isWhitespace() || it in "?#&" } || host.startsWith('/'))) {
+            _message.value = "Некорректный резервный DNS"
+            return
+        }
+        updateProfile(if (host.isEmpty()) "Резервный DNS отключён" else "Резервный DNS: $host") {
+            it.copy(fallbackDnsHost = host)
+        }
+    }
+
+    fun setTlsFragmentEnabled(enabled: Boolean) {
+        updateProfile(if (enabled) "Анти-ТСПУ фрагментация TLS включена" else "Фрагментация TLS выключена") {
+            it.copy(tlsFragmentEnabled = enabled)
+        }
+    }
+
+    fun setWatchdogEnabled(enabled: Boolean) {
+        updateProfile(if (enabled) "Автопилот (Watchdog) включён" else "Автопилот выключен") {
+            it.copy(watchdogEnabled = enabled)
+        }
+    }
+
+    fun setAutoRefreshHours(hours: Int) {
+        val clamped = hours.coerceIn(0, 168)
+        updateProfile(if (clamped == 0) "Автообновление подписок выкл." else "Автообновление подписок: каждые $clamped ч") {
+            it.copy(autoRefreshHours = clamped)
+        }
+    }
+
     fun applyRecommendedExclusions(packages: List<String>) {
         if (packages.isEmpty()) {
             _message.value = "Рекомендуемые приложения не найдены"
@@ -1330,7 +1373,7 @@ class RoadShieldRepository(
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/1.4.2")
+                                .header("User-Agent", "RoadShield/1.5.0")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use
@@ -1416,15 +1459,25 @@ class RoadShieldRepository(
             _message.value = "Не найдено доступных DPI-стойких серверов"
             return emptyList()
         }
-        val newNodes = outcome.map { it.first }
+        val newNodes = outcome.map { it.first.copy(lastVerifiedMs = System.currentTimeMillis()) }
         val newPings = outcome.associate { it.first.outboundTag to it.second }
         _serverPings.value = _serverPings.value + newPings
         val best = outcome.first()
         updateProfile("Отобрано серверов: ${newNodes.size} (авто urltest, лучший: ${best.first.name}, ${best.second.latencyMs} мс)") { prev ->
-            val kept = prev.customServers.filterNot { old -> newNodes.any { it.server.equals(old.server, true) && it.port == old.port } }
+            val pinned = prev.customServers.filter { it.pinned }
+            val merged = mutableListOf<CustomServerNode>()
+            merged.addAll(pinned)
+            newNodes.forEach { n ->
+                if (merged.none { it.server.equals(n.server, true) && it.port == n.port }) merged += n
+            }
+            prev.customServers.filterNot { it.pinned }.forEach { old ->
+                if (merged.size < 32 && merged.none { it.server.equals(old.server, true) && it.port == old.port }) {
+                    merged += old
+                }
+            }
             prev.copy(
-                customServers = (newNodes + kept).take(32),
-                preferredServerTag = "auto",
+                customServers = merged,
+                preferredServerTag = if (prev.preferredServerTag.isBlank()) "auto" else prev.preferredServerTag,
             )
         }
         return newNodes

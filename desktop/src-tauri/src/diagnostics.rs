@@ -17,6 +17,12 @@ pub struct IpDnsAuditResult {
     pub direct_ip: Option<String>,
     pub exit_ip: Option<ExitIpInfo>,
     pub dns_resolver: Option<String>,
+    #[serde(default)]
+    pub exit_ipv6: Option<String>,
+    #[serde(default)]
+    pub leak_status: String,
+    #[serde(default)]
+    pub leak_detail: String,
     pub error: Option<String>,
 }
 
@@ -31,7 +37,7 @@ fn build_http_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Optio
     Ok(ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.3.1")
+        .user_agent("RoadShield-Desktop/1.5.0")
         .build())
 }
 
@@ -82,10 +88,90 @@ pub fn run_audit(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAud
     run_audit_on_port(10808, proxy_user, proxy_pass)
 }
 
+pub fn compute_leak_verdict(
+    direct_ip: Option<&str>,
+    exit_ip: Option<&ExitIpInfo>,
+    dns_resolver: Option<&str>,
+    exit_ipv6: Option<&str>,
+) -> (String, String) {
+    if direct_ip.is_none() && exit_ip.is_none() && dns_resolver.is_none() {
+        return (
+            "WARNING".into(),
+            "Нет ответа от диагностических сервисов".into(),
+        );
+    }
+    if let (Some(direct), Some(exit)) = (direct_ip, exit_ip) {
+        if !direct.trim().is_empty() && direct.trim() == exit.ip.trim() {
+            return (
+                "LEAK".into(),
+                "IP выхода совпадает с реальным IP — трафик идёт напрямую".into(),
+            );
+        }
+    }
+    if let Some(dns) = dns_resolver {
+        let lower = dns.to_ascii_lowercase();
+        let dns_matches_direct = direct_ip
+            .map(|d| !d.trim().is_empty() && lower.starts_with(&d.trim().to_ascii_lowercase()))
+            .unwrap_or(false);
+        if dns_matches_direct
+            || lower.contains("russia")
+            || lower.contains("(ru)")
+            || lower.contains(" ru)")
+            || lower.contains(" - ru")
+        {
+            return (
+                "LEAK".into(),
+                format!("Обнаружена утечка DNS через локальный/RU-резолвер: {dns}"),
+            );
+        }
+    }
+    if let Some(exit) = exit_ip {
+        if exit
+            .country
+            .as_deref()
+            .map(|c| c.eq_ignore_ascii_case("RU"))
+            .unwrap_or(false)
+        {
+            return (
+                "WARNING".into(),
+                "IP выхода определяется как RU — смените узел перед входом в AI".into(),
+            );
+        }
+        if let Some(ipv6) = exit_ipv6 {
+            if !ipv6.trim().is_empty() && ipv6.contains(':') {
+                if dns_resolver.is_some() {
+                    return (
+                        "PROTECTED".into(),
+                        "IPv4, IPv6 и DNS защищены туннелем".into(),
+                    );
+                }
+                return (
+                    "WARNING".into(),
+                    "IPv4/IPv6 скрыты, но DNS-резолвер не ответил".into(),
+                );
+            }
+        }
+        if dns_resolver.is_some() {
+            return (
+                "PROTECTED".into(),
+                "IP и DNS скрыты туннелем".into(),
+            );
+        }
+        return (
+            "WARNING".into(),
+            "IP скрыт, но проверка DNS-резолвера не ответила".into(),
+        );
+    }
+    (
+        "WARNING".into(),
+        "Проверка неполная — повторите аудит при активном туннеле".into(),
+    )
+}
+
 pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
     let direct_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.3.1")
+        .user_agent("RoadShield-Desktop/1.5.0")
         .build();
     let tunnel_agent = build_http_agent(proxy_port, proxy_user, proxy_pass);
 
@@ -96,11 +182,23 @@ pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: 
         .ok()
         .and_then(|agent| get_json(agent, "https://ipinfo.io/json"))
         .and_then(|v| parse_exit_ip(&v.to_string()));
+    let exit_ipv6 = tunnel_agent
+        .as_ref()
+        .ok()
+        .and_then(|agent| get_json(agent, "https://api6.ipify.org?format=json"))
+        .and_then(|v| v.get("ip").and_then(|ip| ip.as_str()).map(String::from))
+        .filter(|ip| ip.contains(':'));
     let dns_resolver = tunnel_agent
         .as_ref()
         .ok()
         .and_then(|agent| get_json(agent, "https://edns.ip-api.com/json"))
         .and_then(|v| parse_dns_resolver(&v.to_string()));
+    let (leak_status, leak_detail) = compute_leak_verdict(
+        direct_ip.as_deref(),
+        exit_ip.as_ref(),
+        dns_resolver.as_deref(),
+        exit_ipv6.as_deref(),
+    );
     let error = if direct_ip.is_none() && exit_ip.is_none() && dns_resolver.is_none() {
         Some("IP & DNS Audit недоступен: нет ответа от диагностических сервисов".into())
     } else {
@@ -110,6 +208,9 @@ pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: 
         direct_ip,
         exit_ip,
         dns_resolver,
+        exit_ipv6,
+        leak_status,
+        leak_detail,
         error,
     }
 }
@@ -407,6 +508,40 @@ mod tests {
         assert_eq!(parse_dns_resolver(r#"{"dns":{"ip":"1.1.1.1","geo":"Cloudflare"}}"#).as_deref(), Some("1.1.1.1 (Cloudflare)"));
         assert!(parse_direct_ip("{broken").is_none());
         assert!(parse_exit_ip("{\"country\":\"US\"}").is_none());
+    }
+
+    #[test]
+    fn leak_verdict_classifies_protected_warning_and_leak() {
+        let exit_nl = ExitIpInfo {
+            ip: "198.51.100.7".into(),
+            country: Some("NL".into()),
+            org: Some("AS12345 Example".into()),
+        };
+        let exit_ru = ExitIpInfo {
+            ip: "198.51.100.8".into(),
+            country: Some("RU".into()),
+            org: Some("AS12345 Local".into()),
+        };
+        assert_eq!(
+            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_nl), Some("1.1.1.1 (United States)"), None).0,
+            "PROTECTED"
+        );
+        assert_eq!(
+            compute_leak_verdict(Some("198.51.100.7"), Some(&exit_nl), Some("1.1.1.1 (US)"), None).0,
+            "LEAK"
+        );
+        assert_eq!(
+            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_nl), Some("77.88.8.8 (Russia)"), None).0,
+            "LEAK"
+        );
+        assert_eq!(
+            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_ru), Some("1.1.1.1 (US)"), None).0,
+            "WARNING"
+        );
+        assert_eq!(
+            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_nl), None, None).0,
+            "WARNING"
+        );
     }
 
     #[test]

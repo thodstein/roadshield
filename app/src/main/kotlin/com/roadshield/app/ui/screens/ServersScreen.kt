@@ -200,7 +200,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                         color = RoadShieldMuted,
                     )
                 }
-                profile.customServers.forEach { node ->
+                profile.customServers.sortedByDescending { it.pinned }.forEach { node ->
                     val ping = pings[node.outboundTag]
                     val latency = ping?.takeIf { it.reachable }?.latencyMs ?: node.lastLatencyMs
                     val score = if (node.qualityScore > 0) node.qualityScore else ServerQualityScorer.score(node, latency)
@@ -280,6 +280,14 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 if (node.verifiedClaude) MiniBadge("Claude")
                                 if (node.verifiedTelegram) MiniBadge("TG")
                                 if (node.verifiedYoutube) MiniBadge("YT")
+                                IconButton(onClick = { vm.togglePinServer(node.id) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(
+                                        Icons.Default.Star,
+                                        contentDescription = if (node.pinned) "Открепить" else "Закрепить",
+                                        tint = if (node.pinned) RoadShieldYellow else RoadShieldMuted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                                 if (isSelected) {
                                     Surface(
                                         color = RoadShieldGreen.copy(alpha = 0.22f),

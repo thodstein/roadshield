@@ -608,6 +608,31 @@ fun DashboardScreen(
                     OutlinedButton(onClick = { vm.runAudit() }, enabled = !busy) { Text("Запустить", fontSize = 12.sp) }
                 }
                 audit?.let { result ->
+                    val statusColor =
+                        when (result.leakStatus) {
+                            "PROTECTED" -> RoadShieldGreen
+                            "LEAK" -> RoadShieldRed
+                            else -> RoadShieldYellow
+                        }
+                    val statusLabel =
+                        when (result.leakStatus) {
+                            "PROTECTED" -> "ЗАЩИЩЕНО"
+                            "LEAK" -> "УТЕЧКА"
+                            else -> "ВНИМАНИЕ"
+                        }
+                    Surface(
+                        color = statusColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            "$statusLabel • ${result.leakSummary}",
+                            color = statusColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
                     AuditRow("Реальный IP (Direct)", result.directIp ?: "—")
                     AuditRow(
                         "Выход туннеля",

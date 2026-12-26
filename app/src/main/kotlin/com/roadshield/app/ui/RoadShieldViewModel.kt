@@ -142,6 +142,16 @@ class RoadShieldViewModel(
         enabled: Boolean,
     ) = repository.toggleCustomServer(id, enabled)
 
+    fun togglePinServer(id: String) = repository.togglePinServer(id)
+
+    fun setFallbackDns(host: String) = repository.setFallbackDns(host)
+
+    fun setTlsFragmentEnabled(enabled: Boolean) = repository.setTlsFragmentEnabled(enabled)
+
+    fun setWatchdogEnabled(enabled: Boolean) = repository.setWatchdogEnabled(enabled)
+
+    fun setAutoRefreshHours(hours: Int) = repository.setAutoRefreshHours(hours)
+
     fun scanCloudflareEdgeIps() = repository.scanCloudflareEdgeIps()
 
     fun pingAllServers() = repository.pingAllServers()

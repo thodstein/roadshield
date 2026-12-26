@@ -356,4 +356,51 @@ class ServerUriParserTest {
             },
         )
     }
+
+    @Test
+    fun `v150 supports DoT DoQ fallback DNS, tls fragment on WS-Trojan-Worker only, and pinned priority`() {
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val ws =
+            ServerUriParser
+                .parse("vless://$id@198.51.100.81:443?security=tls&type=ws&path=/ws&host=ws.example.com&sni=ws.example.com#WS")
+                .getOrThrow()
+        val pinnedReality =
+            ServerUriParser
+                .parse("vless://$id@198.51.100.82:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=KEYPIN&flow=xtls-rprx-vision#Pinned")
+                .getOrThrow()
+                .copy(pinned = true)
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker =
+                    WorkerConfig(
+                        server = "103.31.4.1",
+                        uuid = id,
+                        domain = "worker.example.com",
+                        proxyIp = "203.0.113.10",
+                    ),
+                smartDns = SmartDnsConfig(dohHost = "tls://dns.quad9.net:853"),
+                fallbackDnsHost = "quic://unfiltered.adguard-dns.com:853",
+                tlsFragmentEnabled = true,
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(ws, pinnedReality),
+            )
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray.map { it.jsonObject }
+        val dnsProxy = dnsServers.first { it["tag"]!!.jsonPrimitive.content == "dns-proxy" }
+        assertEquals("tls", dnsProxy["type"]!!.jsonPrimitive.content)
+        assertEquals("dns.quad9.net", dnsProxy["server"]!!.jsonPrimitive.content)
+        assertEquals("853", dnsProxy["server_port"]!!.jsonPrimitive.content)
+        val dnsFb = dnsServers.first { it["tag"]!!.jsonPrimitive.content == "dns-proxy-fallback" }
+        assertEquals("quic", dnsFb["type"]!!.jsonPrimitive.content)
+        assertEquals("unfiltered.adguard-dns.com", dnsFb["server"]!!.jsonPrimitive.content)
+
+        val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
+        assertEquals("true", byTag.getValue(ws.outboundTag)["tls"]!!.jsonObject["fragment"]!!.jsonPrimitive.content)
+        assertEquals("true", byTag.getValue("cf-worker-vless-out")["tls"]!!.jsonObject["fragment"]!!.jsonPrimitive.content)
+        assertFalse(byTag.getValue(pinnedReality.outboundTag)["tls"]!!.jsonObject.containsKey("fragment"))
+        assertEquals(pinnedReality.outboundTag, byTag.getValue("primary-auto-out")["outbounds"]!!.jsonArray[0].jsonPrimitive.content)
+    }
 }

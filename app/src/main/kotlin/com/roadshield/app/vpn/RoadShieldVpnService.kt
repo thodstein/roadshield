@@ -77,6 +77,7 @@ class RoadShieldVpnService :
     private val repository: RoadShieldRepository by inject()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statsJob: Job? = null
+    private var watchdogJob: Job? = null
 
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
@@ -185,6 +186,7 @@ class RoadShieldVpnService :
                 updateNotification("Подключено", "Активный канал: $statusLabel")
                 startPacServerIfNeeded(profile)
                 startStatsLoop(statusLabel)
+                startWatchdogLoop(profile)
             }
         }
     }
@@ -286,6 +288,66 @@ class RoadShieldVpnService :
             }
     }
 
+    private fun startWatchdogLoop(profile: RoadShieldProfile) {
+        watchdogJob?.cancel()
+        if (!profile.watchdogEnabled) return
+        val intervalMs = if (profile.dataSaverEnabled) 60_000L else 25_000L
+        val secret = profile.clashApiSecret
+        if (secret.isBlank()) return
+        watchdogJob =
+            scope.launch(Dispatchers.IO) {
+                val client =
+                    okhttp3.OkHttpClient
+                        .Builder()
+                        .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                        .build()
+                var failures = 0
+                var lastFullFixMs = 0L
+                while (true) {
+                    delay(intervalMs)
+                    if (VpnRuntime.state.value != ConnectionState.CONNECTED) continue
+                    val probeReq =
+                        okhttp3.Request
+                            .Builder()
+                            .url("http://127.0.0.1:9090/proxies/primary-auto-out/delay?timeout=4000&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
+                            .header("Authorization", "Bearer $secret")
+                            .build()
+                    val ok = runCatching { client.newCall(probeReq).execute().use { it.isSuccessful } }.getOrDefault(false)
+                    if (ok) {
+                        failures = 0
+                        continue
+                    }
+                    failures++
+                    if (failures >= 2) {
+                        VpnRuntime.appendLog("watchdog: degraded route, retesting urltest groups")
+                        listOf("primary-auto-out", "non-worker-auto-out").forEach { grp ->
+                            val req =
+                                okhttp3.Request
+                                    .Builder()
+                                    .url("http://127.0.0.1:9090/group/$grp/delay?timeout=4500&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
+                                    .header("Authorization", "Bearer $secret")
+                                    .build()
+                            runCatching { client.newCall(req).execute().use { } }
+                        }
+                        delay(4_000)
+                        val recovered = runCatching { client.newCall(probeReq).execute().use { it.isSuccessful } }.getOrDefault(false)
+                        if (recovered) {
+                            failures = 0
+                            VpnRuntime.appendLog("watchdog: recovered via seamless node switch")
+                        } else {
+                            val now = System.currentTimeMillis()
+                            if (now - lastFullFixMs >= 120_000L) {
+                                lastFullFixMs = now
+                                VpnRuntime.appendLog("watchdog: triggering heal connection")
+                                runCatching { repository.fixConnection() }
+                            }
+                        }
+                    }
+                }
+            }
+    }
+
     private fun handleFix() {
         scope.launch {
             val result = repository.fixConnection()
@@ -296,6 +358,8 @@ class RoadShieldVpnService :
     private fun handleDisconnect() {
         statsJob?.cancel()
         statsJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
         lastConfigJson = null
         val server = commandServer
         commandServer = null
@@ -329,6 +393,7 @@ class RoadShieldVpnService :
 
     override fun onDestroy() {
         statsJob?.cancel()
+        watchdogJob?.cancel()
         lastConfigJson = null
         val server = commandServer
         commandServer = null

@@ -534,6 +534,22 @@ pub struct ProfileInput {
     pub bypass_social_comm: bool,
     #[serde(default = "default_true")]
     pub bypass_media_travel: bool,
+    #[serde(default = "default_fallback_dns")]
+    pub fallback_dns_host: String,
+    #[serde(default)]
+    pub tls_fragment_enabled: bool,
+    #[serde(default = "default_true")]
+    pub watchdog_enabled: bool,
+    #[serde(default = "default_auto_refresh_hours")]
+    pub auto_refresh_hours: u16,
+}
+
+fn default_fallback_dns() -> String {
+    "freedns.controld.com".into()
+}
+
+fn default_auto_refresh_hours() -> u16 {
+    12
 }
 
 fn default_true() -> bool {
@@ -603,6 +619,10 @@ impl ProfileInput {
             bypass_productivity: true,
             bypass_social_comm: true,
             bypass_media_travel: true,
+            fallback_dns_host: default_fallback_dns(),
+            tls_fragment_enabled: false,
+            watchdog_enabled: true,
+            auto_refresh_hours: default_auto_refresh_hours(),
         }
     }
 
@@ -1042,6 +1062,26 @@ fn migrate_dns_server(
                 migrated.insert("detour".to_string(), Value::String(detour.to_string()));
             }
         }
+    } else if let Some(rest) = address.strip_prefix("tls://").or_else(|| address.strip_prefix("quic://")) {
+        let scheme = if address.starts_with("tls://") { "tls" } else { "quic" };
+        let (host, port_opt, _) = parse_https_dns_address(rest, address)?;
+        migrated.insert("type".to_string(), Value::String(scheme.to_string()));
+        migrated.insert("tag".to_string(), Value::String(tag.to_string()));
+        migrated.insert("server".to_string(), Value::String(host));
+        migrated.insert("server_port".to_string(), json!(port_opt.unwrap_or(853)));
+        if let Some(resolver) = server
+            .get("address_resolver")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            migrated.insert(
+                "domain_resolver".to_string(),
+                Value::String(resolver.to_string()),
+            );
+        }
+        if let Some(detour) = detour {
+            migrated.insert("detour".to_string(), Value::String(detour.to_string()));
+        }
     } else if address.contains("://") {
         return Err(format!("unsupported dns server address scheme: {address}"));
     } else {
@@ -1273,13 +1313,21 @@ fn build_worker_ws_path(primary_proxy_ip: &str, fallbacks: &[String]) -> String 
 }
 
 fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks: &[String]) -> Value {
+    let mut tls = Map::new();
+    tls.insert("enabled".into(), json!(true));
+    tls.insert("server_name".into(), json!(p.worker_domain));
+    tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": "chrome" }));
+    if p.tls_fragment_enabled {
+        tls.insert("fragment".into(), json!(true));
+        tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+    }
     json!({
         "type": "vless",
         "tag": tag,
         "server": p.worker_server,
         "server_port": 443,
         "uuid": p.worker_uuid,
-        "tls": { "enabled": true, "server_name": p.worker_domain, "utls": { "enabled": true, "fingerprint": "chrome" } },
+        "tls": Value::Object(tls),
         "transport": {
             "type": "ws",
             "path": build_worker_ws_path(proxy_ip, fallbacks),
@@ -1290,7 +1338,7 @@ fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks:
     })
 }
 
-fn build_custom_outbound(node: &CustomServerNode) -> Value {
+fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
     let tag = node.outbound_tag();
     let fp = servers::sanitize_utls_fingerprint(&node.fingerprint);
     match node.protocol {
@@ -1335,13 +1383,21 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             } else {
                 json!({ "type": "ws", "path": ws_path, "headers": { "Host": ws_host } })
             };
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), json!(true));
+            tls.insert("server_name".into(), json!(sni));
+            tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
+            if tls_fragment {
+                tls.insert("fragment".into(), json!(true));
+                tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+            }
             json!({
                 "type": "vless",
                 "tag": tag,
                 "server": node.server,
                 "server_port": node.port,
                 "uuid": node.uuid_or_password,
-                "tls": { "enabled": true, "server_name": sni, "utls": { "enabled": true, "fingerprint": fp } },
+                "tls": Value::Object(tls),
                 "transport": transport
             })
         }
@@ -1386,11 +1442,15 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             obj.insert("server".into(), json!(node.server));
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.uuid_or_password));
-            obj.insert("tls".into(), json!({
-                "enabled": true,
-                "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() },
-                "utls": { "enabled": true, "fingerprint": fp }
-            }));
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), json!(true));
+            tls.insert("server_name".into(), json!(if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() }));
+            tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
+            if tls_fragment {
+                tls.insert("fragment".into(), json!(true));
+                tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+            }
+            obj.insert("tls".into(), Value::Object(tls));
             if !node.ws_path.is_empty() {
                 let mut tr = Map::new();
                 tr.insert("type".into(), json!("ws"));
@@ -1492,10 +1552,12 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
 /// Generates the sing-box config and migrates it to the current sing-box 1.15 schema used at runtime.
 /// Supports partial profiles (at least one valid channel), curated regional ProxyIP relays, and
 /// custom servers (VLESS Reality/WS, Hysteria2, Trojan, Shadowsocks, WireGuard/AWG).
-fn format_doh_url(host: &str) -> String {
-    let clean = host
-        .trim()
-        .trim_start_matches("https://")
+fn format_dns_address(host: &str) -> String {
+    let raw = host.trim();
+    if raw.starts_with("https://") || raw.starts_with("tls://") || raw.starts_with("quic://") {
+        return raw.to_string();
+    }
+    let clean = raw
         .trim_start_matches("http://")
         .trim_end_matches('/');
     if clean.contains('/') {
@@ -1519,9 +1581,13 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         .cloned()
         .collect();
     custom_nodes.sort_by(|a, b| {
-        let a_v = a.verified_hf || a.verified_claude;
-        let b_v = b.verified_hf || b.verified_claude;
-        b_v.cmp(&a_v)
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| {
+                let a_v = a.verified_hf || a.verified_claude;
+                let b_v = b.verified_hf || b.verified_claude;
+                b_v.cmp(&a_v)
+            })
             .then_with(|| b.quality_score.cmp(&a.quality_score))
             .then_with(|| {
                 let la = if a.last_latency_ms > 0 { a.last_latency_ms } else { i64::MAX };
@@ -1796,15 +1862,15 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         }
     }
     for node in &custom_nodes {
-        outbounds.push(build_custom_outbound(node));
+        outbounds.push(build_custom_outbound(node, effective.tls_fragment_enabled));
     }
     outbounds.push(json!({ "type": "direct", "tag": direct_tag }));
     outbounds.push(json!({ "type": "block", "tag": block_tag }));
     value["outbounds"] = Value::Array(outbounds);
 
-    // Apply user-selected DoH resolver to both dns-proxy (tunneled) and dns-smart-ai (direct)
-    // so switching DNS actually changes runtime resolution instead of sticking to 1.1.1.1.
-    let selected_doh_url = format_doh_url(&effective.smart_dns_host);
+    // Apply user-selected DoH/DoT/DoQ resolver to both dns-proxy (tunneled) and dns-smart-ai (direct)
+    // and optionally add dns-proxy-fallback when configured.
+    let selected_dns_url = format_dns_address(&effective.smart_dns_host);
     if let Some(servers) = value
         .get_mut("dns")
         .and_then(|d| d.get_mut("servers"))
@@ -1813,7 +1879,20 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         for server in servers.iter_mut() {
             let tag = server.get("tag").and_then(Value::as_str).unwrap_or("");
             if tag == "dns-proxy" || tag == "dns-smart-ai" {
-                server["address"] = json!(selected_doh_url);
+                server["address"] = json!(selected_dns_url);
+            }
+        }
+        let fb = effective.fallback_dns_host.trim();
+        if !fb.is_empty() && !fb.contains('<') && !fb.eq_ignore_ascii_case(effective.smart_dns_host.trim()) {
+            let fb_addr = format_dns_address(fb);
+            if fb_addr != selected_dns_url && !servers.iter().any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-proxy-fallback")) {
+                servers.push(json!({
+                    "tag": "dns-proxy-fallback",
+                    "address": fb_addr,
+                    "address_resolver": "dns-bootstrap",
+                    "strategy": "prefer_ipv4",
+                    "detour": primary_tag
+                }));
             }
         }
     }
@@ -1985,6 +2064,10 @@ mod tests {
             bypass_productivity: true,
             bypass_social_comm: true,
             bypass_media_travel: true,
+            fallback_dns_host: default_fallback_dns(),
+            tls_fragment_enabled: false,
+            watchdog_enabled: true,
+            auto_refresh_hours: default_auto_refresh_hours(),
         }
     }
 
@@ -2228,7 +2311,8 @@ mod tests {
         assert_eq!(cfg["log"], legacy["log"]);
 
         let servers = cfg["dns"]["servers"].as_array().expect("dns servers");
-        assert_eq!(servers.len(), 4);
+        assert!(servers.iter().any(|s| s["tag"] == "dns-proxy-fallback"));
+        assert_eq!(servers.len(), 5);
         let server = |tag: &str| {
             servers
                 .iter()
@@ -2578,5 +2662,47 @@ mod tests {
                     .unwrap_or(false)
         }));
         crate::service::validate_config_text(&text).expect("service validator must accept v1.4.2");
+    }
+
+    #[test]
+    fn runtime_config_v150_dot_doq_fallback_tls_fragment_and_pinned() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let mut ws = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.81:443?security=tls&type=ws&path=/ws&host=ws.example.com&sni=ws.example.com#WS"
+        ))
+        .expect("ws");
+        ws.pinned = false;
+        let mut reality = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.82:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=KEYPIN&flow=xtls-rprx-vision#PinnedReality"
+        ))
+        .expect("reality");
+        reality.pinned = true;
+
+        let mut p = test_profile();
+        p.smart_dns_host = "tls://dns.quad9.net:853".into();
+        p.fallback_dns_host = "quic://unfiltered.adguard-dns.com:853".into();
+        p.tls_fragment_enabled = true;
+        p.custom_servers = vec![ws.clone(), reality.clone()];
+
+        let text = generate_runtime_config(&p).expect("runtime v1.5.0");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let dns_servers = cfg["dns"]["servers"].as_array().expect("dns servers");
+        let dns_proxy = dns_servers.iter().find(|s| s["tag"] == "dns-proxy").expect("dns-proxy");
+        assert_eq!(dns_proxy["type"], "tls");
+        assert_eq!(dns_proxy["server"], "dns.quad9.net");
+        assert_eq!(dns_proxy["server_port"], 853);
+        let dns_fb = dns_servers.iter().find(|s| s["tag"] == "dns-proxy-fallback").expect("dns-proxy-fallback");
+        assert_eq!(dns_fb["type"], "quic");
+        assert_eq!(dns_fb["server"], "unfiltered.adguard-dns.com");
+        assert_eq!(dns_fb["server_port"], 853);
+
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
+        assert_eq!(by_tag(&ws.outbound_tag())["tls"]["fragment"], true);
+        assert_eq!(by_tag("cf-worker-vless-out")["tls"]["fragment"], true);
+        assert!(by_tag(&reality.outbound_tag())["tls"].get("fragment").is_none());
+        let primary_members = by_tag("primary-auto-out")["outbounds"].as_array().expect("members");
+        assert_eq!(primary_members[0].as_str(), Some(reality.outbound_tag().as_str()));
+        crate::service::validate_config_text(&text).expect("service validator must accept v1.5.0");
     }
 }

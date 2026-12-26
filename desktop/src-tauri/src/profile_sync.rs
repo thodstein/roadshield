@@ -119,6 +119,8 @@ fn encode_custom_server_for_android(node: &crate::servers::CustomServerNode) -> 
         "verifiedYoutube": node.verified_youtube,
         "lastLatencyMs": node.last_latency_ms,
         "sourceFeed": node.source_feed,
+        "pinned": node.pinned,
+        "lastVerifiedMs": node.last_verified_ms,
     })
 }
 
@@ -205,6 +207,12 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         verified_claude: obj.get("verified_claude").or_else(|| obj.get("verifiedClaude")).and_then(Value::as_bool).unwrap_or(false),
         verified_telegram: obj.get("verified_telegram").or_else(|| obj.get("verifiedTelegram")).and_then(Value::as_bool).unwrap_or(false),
         verified_youtube: obj.get("verified_youtube").or_else(|| obj.get("verifiedYoutube")).and_then(Value::as_bool).unwrap_or(false),
+        pinned: obj.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+        last_verified_ms: obj
+            .get("last_verified_ms")
+            .or_else(|| obj.get("lastVerifiedMs"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         last_latency_ms: obj
             .get("last_latency_ms")
             .or_else(|| obj.get("lastLatencyMs"))
@@ -268,7 +276,13 @@ fn encode_values_with_networks(
         ));
     }
     if safe_host(&profile.smart_dns_host) {
-        values.push((KEY_SMART_DNS, json!({ "doh_host": profile.smart_dns_host })));
+        values.push((
+            KEY_SMART_DNS,
+            json!({
+                "doh_host": profile.smart_dns_host,
+                "fallback_dns_host": profile.fallback_dns_host,
+            }),
+        ));
     }
     if clean(&profile.hotspot_user) && clean(&profile.hotspot_password) {
         values.push((
@@ -312,6 +326,9 @@ fn encode_values_with_networks(
             "bypass_productivity": profile.bypass_productivity,
             "bypass_social_comm": profile.bypass_social_comm,
             "bypass_media_travel": profile.bypass_media_travel,
+            "tls_fragment_enabled": profile.tls_fragment_enabled,
+            "watchdog_enabled": profile.watchdog_enabled,
+            "auto_refresh_hours": profile.auto_refresh_hours,
             "process_proxy": profile.process_proxy,
             "process_direct": profile.process_direct,
         }),
@@ -453,6 +470,8 @@ fn apply_routing(
         "bypass_productivity",
         "bypass_social_comm",
         "bypass_media_travel",
+        "tls_fragment_enabled",
+        "watchdog_enabled",
     ] {
         if let Some(raw) = object.get(key) {
             let Some(flag) = raw.as_bool() else {
@@ -469,10 +488,19 @@ fn apply_routing(
                 "bypass_productivity" => candidate.bypass_productivity = flag,
                 "bypass_social_comm" => candidate.bypass_social_comm = flag,
                 "bypass_media_travel" => candidate.bypass_media_travel = flag,
+                "tls_fragment_enabled" => candidate.tls_fragment_enabled = flag,
+                "watchdog_enabled" => candidate.watchdog_enabled = flag,
                 _ => {}
             }
             provided += 1;
         }
+    }
+    if let Some(raw) = object.get("auto_refresh_hours") {
+        let Some(hours) = raw.as_u64().filter(|&h| h <= 168) else {
+            return false;
+        };
+        candidate.auto_refresh_hours = hours as u16;
+        provided += 1;
     }
     if let Some(raw) = object.get("huggingface_channel") {
         match raw.as_str() {
@@ -619,8 +647,13 @@ pub fn apply_records(
     }
     if let Some(value) = record_value(remote, KEY_SMART_DNS) {
         if let Some(doh_host) = value.get("doh_host").and_then(Value::as_str) {
-            if safe_host(doh_host) {
-                updated.smart_dns_host = doh_host.to_string();
+            if !doh_host.trim().is_empty() && !doh_host.contains('<') && !doh_host.chars().any(char::is_whitespace) {
+                updated.smart_dns_host = doh_host.trim().to_string();
+                if let Some(fb) = value.get("fallback_dns_host").and_then(Value::as_str) {
+                    if !fb.contains('<') && !fb.chars().any(char::is_whitespace) {
+                        updated.fallback_dns_host = fb.trim().to_string();
+                    }
+                }
                 applied.push(KEY_SMART_DNS.to_string());
             }
         }

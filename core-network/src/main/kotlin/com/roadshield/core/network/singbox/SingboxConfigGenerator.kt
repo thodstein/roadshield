@@ -127,6 +127,21 @@ class SingboxConfigGenerator(
                         put("detour", "direct-out")
                     },
                 )
+                val fbHost = profile.fallbackDnsHost.trim()
+                if (fbHost.isNotEmpty() && !fbHost.equals(profile.smartDns.dohHost.trim(), ignoreCase = true)) {
+                    val fbUrl = SmartDnsConfig(fbHost).dohUrl
+                    if (fbUrl != proxyDnsUrl) {
+                        add(
+                            buildJsonObject {
+                                put("tag", "dns-proxy-fallback")
+                                put("address", fbUrl)
+                                put("address_resolver", "dns-bootstrap")
+                                put("strategy", "prefer_ipv4")
+                                put("detour", "primary-auto-out")
+                            },
+                        )
+                    }
+                }
                 add(
                     buildJsonObject {
                         put("tag", "dns-bootstrap")
@@ -381,7 +396,8 @@ class SingboxConfigGenerator(
             val hasWorker = profile.hasValidWorker()
             val customServers =
                 profile.activeCustomServers().sortedWith(
-                    compareByDescending<CustomServerNode> { it.verifiedHf || it.verifiedClaude }
+                    compareByDescending<CustomServerNode> { it.pinned }
+                        .thenByDescending { it.verifiedHf || it.verifiedClaude }
                         .thenByDescending { it.qualityScore }
                         .thenBy { if (it.lastLatencyMs > 0) it.lastLatencyMs else Long.MAX_VALUE },
                 )
@@ -623,7 +639,7 @@ class SingboxConfigGenerator(
                         profile.worker.backupProxyIps +
                             relayPresets.map { it.proxyIp }
                     ).distinct().filterNot { it.equals(profile.worker.proxyIp, true) }
-                add(buildWorkerOutbound(workerTag, profile.worker.copy(backupProxyIps = backupList)))
+                add(buildWorkerOutbound(workerTag, profile.worker.copy(backupProxyIps = backupList), profile.tlsFragmentEnabled))
                 relayPresets.forEach { relay ->
                     val fallbacks =
                         (
@@ -631,11 +647,17 @@ class SingboxConfigGenerator(
                                 relayPresets.map { it.proxyIp } +
                                 profile.worker.backupProxyIps
                         ).distinct().filterNot { it.equals(relay.proxyIp, true) }
-                    add(buildWorkerOutbound(relay.outboundTag, profile.worker.withProxyOverride(relay.proxyIp, fallbacks)))
+                    add(
+                        buildWorkerOutbound(
+                            relay.outboundTag,
+                            profile.worker.withProxyOverride(relay.proxyIp, fallbacks),
+                            profile.tlsFragmentEnabled,
+                        ),
+                    )
                 }
             }
             customServers.forEach { node ->
-                add(buildCustomOutbound(node))
+                add(buildCustomOutbound(node, profile.tlsFragmentEnabled))
             }
             add(
                 buildJsonObject {
@@ -684,6 +706,7 @@ class SingboxConfigGenerator(
     private fun buildWorkerOutbound(
         tag: String,
         worker: WorkerConfig,
+        tlsFragment: Boolean = false,
     ): JsonObject =
         buildJsonObject {
             put("type", "vless")
@@ -694,6 +717,10 @@ class SingboxConfigGenerator(
             putJsonObject("tls") {
                 put("enabled", true)
                 put("server_name", worker.domain)
+                if (tlsFragment) {
+                    put("fragment", true)
+                    put("fragment_fallback_delay", "500ms")
+                }
                 putJsonObject("utls") {
                     put("enabled", true)
                     put("fingerprint", "chrome")
@@ -710,7 +737,10 @@ class SingboxConfigGenerator(
             }
         }
 
-    private fun buildCustomOutbound(node: CustomServerNode): JsonObject =
+    private fun buildCustomOutbound(
+        node: CustomServerNode,
+        tlsFragment: Boolean = false,
+    ): JsonObject =
         when (node.protocol) {
             ServerProtocol.VLESS_REALITY ->
                 buildJsonObject {
@@ -752,6 +782,10 @@ class SingboxConfigGenerator(
                     putJsonObject("tls") {
                         put("enabled", true)
                         put("server_name", sniHost)
+                        if (tlsFragment) {
+                            put("fragment", true)
+                            put("fragment_fallback_delay", "500ms")
+                        }
                         putJsonObject("utls") {
                             put("enabled", true)
                             put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))
@@ -818,6 +852,10 @@ class SingboxConfigGenerator(
                     putJsonObject("tls") {
                         put("enabled", true)
                         put("server_name", node.sni.ifBlank { node.server })
+                        if (tlsFragment) {
+                            put("fragment", true)
+                            put("fragment_fallback_delay", "500ms")
+                        }
                         putJsonObject("utls") {
                             put("enabled", true)
                             put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))

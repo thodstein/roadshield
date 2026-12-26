@@ -256,11 +256,54 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = smartDnsHost,
                     onValueChange = { smartDnsHost = it },
-                    label = { Text("DoH-хост (например dns.google)") },
+                    label = { Text("DoH / DoT / DoQ (https://, tls://, quic://)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
                 OutlinedButton(onClick = { vm.updateSmartDns(smartDnsHost) }) { Text("Сохранить Smart DNS") }
+                Text("Резервный DNS (Fallback)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.take(8).forEach { preset ->
+                        FilterChip(
+                            selected = profile.fallbackDnsHost.equals(preset.host, ignoreCase = true),
+                            onClick = { vm.setFallbackDns(preset.host) },
+                            label = { Text(preset.title.substringBefore(" "), fontSize = 10.sp) },
+                        )
+                    }
+                }
+            }
+        }
+
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Автопилот и обфускация", fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Watchdog (автопереключение)", fontSize = 13.sp)
+                        Text("Автоматически меняет деградировавший узел", fontSize = 10.sp, color = RoadShieldMuted)
+                    }
+                    Switch(checked = profile.watchdogEnabled, onCheckedChange = { vm.setWatchdogEnabled(it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("TLS Fragment (анти-ТСПУ)", fontSize = 13.sp)
+                        Text("Для VLESS WS / Worker / Trojan", fontSize = 10.sp, color = RoadShieldMuted)
+                    }
+                    Switch(checked = profile.tlsFragmentEnabled, onCheckedChange = { vm.setTlsFragmentEnabled(it) })
+                }
+                Text("Автообновление подписок", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0 to "Выкл", 6 to "6 ч", 12 to "12 ч", 24 to "24 ч").forEach { (hours, label) ->
+                        FilterChip(
+                            selected = profile.autoRefreshHours == hours,
+                            onClick = { vm.setAutoRefreshHours(hours) },
+                            label = { Text(label, fontSize = 11.sp) },
+                        )
+                    }
+                }
             }
         }
 

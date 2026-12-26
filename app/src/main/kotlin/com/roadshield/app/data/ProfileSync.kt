@@ -51,6 +51,9 @@ data class SyncRoutingSettings(
     val bypass_productivity: Boolean? = null,
     val bypass_social_comm: Boolean? = null,
     val bypass_media_travel: Boolean? = null,
+    val tls_fragment_enabled: Boolean? = null,
+    val watchdog_enabled: Boolean? = null,
+    val auto_refresh_hours: Int? = null,
 )
 
 @Serializable
@@ -108,7 +111,11 @@ object ProfileSyncCodec {
             records[KEY_WORKER] = workerValue(profile.worker)
         }
         if (profile.smartDns.validate().isEmpty()) {
-            records[KEY_SMART_DNS] = buildJsonObject { put("doh_host", profile.smartDns.dohHost) }
+            records[KEY_SMART_DNS] =
+                buildJsonObject {
+                    put("doh_host", profile.smartDns.dohHost)
+                    put("fallback_dns_host", profile.fallbackDnsHost)
+                }
         }
         if (profile.hotspot.validate().isEmpty()) {
             records[KEY_HOTSPOT] =
@@ -152,6 +159,9 @@ object ProfileSyncCodec {
                 put("bypass_productivity", profile.bypassProductivity)
                 put("bypass_social_comm", profile.bypassSocialComm)
                 put("bypass_media_travel", profile.bypassMediaTravel)
+                put("tls_fragment_enabled", profile.tlsFragmentEnabled)
+                put("watchdog_enabled", profile.watchdogEnabled)
+                put("auto_refresh_hours", profile.autoRefreshHours)
             }
         if (!networkProfilesJson.isNullOrBlank()) {
             records[KEY_NETWORK_PROFILES] = JsonPrimitive(networkProfilesJson)
@@ -249,15 +259,18 @@ object ProfileSyncCodec {
         }
         remote[KEY_SMART_DNS]?.let { value ->
             runCatching {
+                val obj = value.jsonObject
                 val dns =
                     SmartDnsConfig(
-                        dohHost =
-                            value.jsonObject
-                                .getValue("doh_host")
-                                .jsonPrimitive.content,
+                        dohHost = obj.getValue("doh_host").jsonPrimitive.content.trim(),
                     )
-                require(hostLike(dns.dohHost) && dns.validate().isEmpty())
-                updated = updated.copy(smartDns = dns)
+                require(dns.validate().isEmpty())
+                val fb = obj["fallback_dns_host"]?.jsonPrimitive?.contentOrNull?.trim()
+                updated =
+                    updated.copy(
+                        smartDns = dns,
+                        fallbackDnsHost = if (fb != null && fb.none { it.isWhitespace() || it in "?#&" }) fb else updated.fallbackDnsHost,
+                    )
                 applied += KEY_SMART_DNS
             }
         }
@@ -383,6 +396,19 @@ object ProfileSyncCodec {
                 }
                 settings.bypass_media_travel?.let {
                     candidate = candidate.copy(bypassMediaTravel = it)
+                    provided++
+                }
+                settings.tls_fragment_enabled?.let {
+                    candidate = candidate.copy(tlsFragmentEnabled = it)
+                    provided++
+                }
+                settings.watchdog_enabled?.let {
+                    candidate = candidate.copy(watchdogEnabled = it)
+                    provided++
+                }
+                settings.auto_refresh_hours?.let { hours ->
+                    require(hours in 0..168)
+                    candidate = candidate.copy(autoRefreshHours = hours)
                     provided++
                 }
                 require(provided > 0)

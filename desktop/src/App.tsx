@@ -19,7 +19,32 @@ type AuditResult = {
   direct_ip: string | null;
   exit_ip: { ip: string; country: string | null; org: string | null } | null;
   dns_resolver: string | null;
+  exit_ipv6?: string | null;
+  leak_status?: string;
+  leak_detail?: string;
   error: string | null;
+};
+type WatchdogStatus = {
+  enabled: boolean;
+  last_check_ms: number;
+  last_ok_ms: number;
+  consecutive_failures: number;
+  auto_switches: number;
+  last_event: string;
+  events: string[];
+};
+type DesktopUpdateManifest = {
+  version: string;
+  setupUrl: string;
+  sha256: string;
+  sizeBytes: number;
+  notes: string;
+  publishedAt: string;
+};
+type DesktopUpdateInfo = {
+  available: boolean;
+  current_version: string;
+  manifest?: DesktopUpdateManifest;
 };
 type Sniffed = { host: string; route: "Direct" | "Proxy" | "Blocked"; last_seen_ms: number };
 type ScanResult = {
@@ -71,6 +96,8 @@ type CustomServerNode = {
   verified_youtube?: boolean;
   last_latency_ms?: number;
   source_feed?: string;
+  pinned?: boolean;
+  last_verified_ms?: number;
 };
 
 type ProfileForm = {
@@ -88,6 +115,10 @@ type ProfileForm = {
   worker_domain: string;
   proxy_ip: string;
   smart_dns_host: string;
+  fallback_dns_host: string;
+  tls_fragment_enabled: boolean;
+  watchdog_enabled: boolean;
+  auto_refresh_hours: number;
   hotspot_user: string;
   hotspot_password: string;
   youtube_channel: string;
@@ -251,6 +282,10 @@ export default function App() {
     worker_domain: "",
     proxy_ip: "",
     smart_dns_host: "dns.google",
+    fallback_dns_host: "freedns.controld.com",
+    tls_fragment_enabled: false,
+    watchdog_enabled: true,
+    auto_refresh_hours: 12,
     hotspot_user: "rsuser",
     hotspot_password: "",
     youtube_channel: "warp-amnezia-out",
@@ -328,6 +363,8 @@ export default function App() {
   const [procFilter, setProcFilter] = useState("");
   const [smartDnsPings, setSmartDnsPings] = useState<Record<string, ServerPing>>({});
   const [showSyncQr, setShowSyncQr] = useState(false);
+  const [watchdog, setWatchdog] = useState<WatchdogStatus | null>(null);
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null);
 
   const parseLoadedProfile = useCallback((raw: string, prev: ProfileForm): ProfileForm => {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -349,6 +386,10 @@ export default function App() {
       worker_domain: String(parsed.worker_domain ?? prev.worker_domain),
       proxy_ip: String(parsed.proxy_ip ?? prev.proxy_ip),
       smart_dns_host: String(parsed.smart_dns_host ?? prev.smart_dns_host),
+      fallback_dns_host: String(parsed.fallback_dns_host ?? prev.fallback_dns_host),
+      tls_fragment_enabled: Boolean(parsed.tls_fragment_enabled ?? prev.tls_fragment_enabled),
+      watchdog_enabled: Boolean(parsed.watchdog_enabled ?? prev.watchdog_enabled),
+      auto_refresh_hours: Number(parsed.auto_refresh_hours ?? prev.auto_refresh_hours),
       hotspot_user: String(parsed.hotspot_user ?? prev.hotspot_user),
       hotspot_password: String(parsed.hotspot_password ?? prev.hotspot_password),
       youtube_channel: String(parsed.youtube_channel ?? prev.youtube_channel),
@@ -384,6 +425,7 @@ export default function App() {
       setStatus(await invoke<TunnelStatus>("get_status"));
       setProfileSaved(await invoke<boolean>("profile_configured"));
       setHelloLock(await invoke<boolean>("hello_lock_state"));
+      void invoke<WatchdogStatus>("get_watchdog_status").then(setWatchdog).catch(() => {});
       try {
         await invoke<string>("ping_service");
         setServiceOnline(true);
@@ -580,10 +622,20 @@ export default function App() {
         setMessage(`Проверено ${res.fetched}, доступных DPI-стойких серверов не найдено`);
         return;
       }
-      const merged = [
-        ...res.nodes,
-        ...profile.custom_servers.filter((old) => !res.nodes.some((n) => n.server === old.server && n.port === old.port)),
-      ].slice(0, 32);
+      const pinnedOld = profile.custom_servers.filter((old) => old.pinned);
+      const mergedMap = new Map<string, CustomServerNode>();
+      for (const node of [...pinnedOld, ...res.nodes, ...profile.custom_servers]) {
+        const key = `${node.server}:${node.port}`;
+        const existing = mergedMap.get(key);
+        if (!existing) {
+          mergedMap.set(key, node);
+        } else if (existing.pinned && !node.pinned) {
+          mergedMap.set(key, { ...node, pinned: true });
+        }
+      }
+      const merged = Array.from(mergedMap.values())
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+        .slice(0, 32);
       const next = { ...profile, custom_servers: merged };
       if (profileSaved) {
         await persistProfile(
@@ -662,6 +714,32 @@ export default function App() {
       };
       if (profileSaved) await persistProfile(next, "Сервер удалён");
       else setProfile(next);
+    });
+
+  const togglePin = (id: string) =>
+    run("Закрепление", async () => {
+      const msg = await invoke<string>("toggle_pin_server", { id });
+      const raw = await invoke<string>("load_profile");
+      setProfile((prev) => parseLoadedProfile(raw, prev));
+      setMessage(msg);
+    });
+
+  const checkDesktopUpdate = () =>
+    run("Проверка обновления", async () => {
+      const info = await invoke<DesktopUpdateInfo>("check_desktop_update");
+      setDesktopUpdate(info);
+      setMessage(
+        info.available && info.manifest
+          ? `Доступно обновление RoadShield v${info.manifest.version}`
+          : `Установлена актуальная версия v${info.current_version}`,
+      );
+    });
+
+  const installDesktopUpdate = () =>
+    run("Установка обновления", async () => {
+      if (!desktopUpdate?.manifest) return;
+      const msg = await invoke<string>("install_desktop_update", { manifest: desktopUpdate.manifest });
+      setMessage(msg);
     });
 
   const selectPreferred = (tag: string) =>
@@ -754,7 +832,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-slate-500"}`} />
             </div>
             <p className="text-[10px] text-slate-400">
-              v1.4.2 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v1.5.0 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -806,6 +884,17 @@ export default function App() {
             className="rs-btn shrink-0 py-0.5 text-[9px]"
           >
             Обновить (UAC)
+          </button>
+        </div>
+      )}
+
+      {desktopUpdate?.available && desktopUpdate.manifest && (
+        <div className="flex items-center gap-2 rounded-xl border border-rs-green/40 bg-rs-green/10 px-2.5 py-1.5 text-[10px] text-emerald-200">
+          <span className="flex-1">
+            Доступна версия <strong>v{desktopUpdate.manifest.version}</strong> (проверка SHA-256).
+          </span>
+          <button type="button" disabled={busy} onClick={() => void installDesktopUpdate()} className="rs-btn-primary shrink-0 py-0.5 text-[9px]">
+            Установить
           </button>
         </div>
       )}
@@ -873,6 +962,15 @@ export default function App() {
                   {(clashProxies.primary_now || clashProxies.non_worker_now) && (
                     <p className="truncate font-mono text-[9px] text-slate-400">
                       Основной: {clashProxies.primary_now || "—"} • HF: {clashProxies.non_worker_now || clashProxies.huggingface_now || "—"}
+                    </p>
+                  )}
+                  {watchdog && (
+                    <p className="truncate text-[9px] text-slate-400">
+                      Watchdog:{" "}
+                      <span className={watchdog.enabled ? (watchdog.consecutive_failures > 0 ? "text-rs-yellow" : "text-rs-green") : "text-slate-500"}>
+                        {watchdog.enabled ? (watchdog.consecutive_failures > 0 ? `сбой (${watchdog.consecutive_failures})` : "OK") : "выкл"}
+                      </span>
+                      {watchdog.auto_switches > 0 ? ` • автопереключ.: ${watchdog.auto_switches}` : ""}
                     </p>
                   )}
                 </div>
@@ -1110,12 +1208,31 @@ export default function App() {
 
           {audit && (
             <section className="rs-card space-y-1 text-[11px]">
-              <h2 className="text-xs font-semibold text-white">IP &amp; DNS Audit</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-white">IP &amp; DNS Audit</h2>
+                {audit.leak_status && (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[9px] font-bold ${
+                      audit.leak_status === "PROTECTED"
+                        ? "bg-rs-green/15 text-rs-green"
+                        : audit.leak_status === "LEAK"
+                          ? "bg-rs-red/20 text-rs-red"
+                          : "bg-rs-yellow/15 text-rs-yellow"
+                    }`}
+                  >
+                    {audit.leak_status === "PROTECTED" ? "ЗАЩИЩЕНО" : audit.leak_status === "LEAK" ? "УТЕЧКА" : "ВНИМАНИЕ"}
+                  </span>
+                )}
+              </div>
+              {audit.leak_detail && <p className="text-[10px] text-slate-300">{audit.leak_detail}</p>}
               <p className="flex justify-between"><span className="text-slate-400">Direct IP</span><span className="font-mono">{audit.direct_ip ?? "—"}</span></p>
               <p className="flex justify-between">
                 <span className="text-slate-400">Выход</span>
                 <span className="font-mono">{audit.exit_ip ? `${audit.exit_ip.ip} (${audit.exit_ip.country ?? "?"})` : "—"}</span>
               </p>
+              {audit.exit_ipv6 && (
+                <p className="flex justify-between"><span className="text-slate-400">IPv6 выход</span><span className="font-mono text-[10px]">{audit.exit_ipv6}</span></p>
+              )}
               <p className="flex justify-between"><span className="text-slate-400">DNS</span><span className="font-mono">{audit.dns_resolver ?? "—"}</span></p>
               {audit.error && <p className="text-[10px] text-rs-yellow">{audit.error}</p>}
             </section>
@@ -1246,6 +1363,17 @@ export default function App() {
                       {node.verified_claude && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">Claude</span>}
                       {node.verified_telegram && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">TG</span>}
                       {node.verified_youtube && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">YT</span>}
+                      <button
+                        type="button"
+                        onClick={() => void togglePin(node.id)}
+                        disabled={busy}
+                        className={`rounded px-1 py-0.5 text-[10px] transition ${
+                          node.pinned ? "bg-rs-yellow/25 text-rs-yellow" : "bg-slate-700/50 text-slate-400 hover:text-rs-yellow"
+                        }`}
+                        title={node.pinned ? "Открепить узел" : "Закрепить (не удалится при автообновлении)"}
+                      >
+                        {node.pinned ? "★" : "☆"}
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -1585,11 +1713,20 @@ export default function App() {
               return currentDns ? <p className="text-[9px] text-slate-400">{currentDns.description}</p> : null;
             })()}
             <div className="flex gap-1">
-              <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="Свой DoH host (например dns.comss.one)" className="rs-input flex-1" />
+              <input value={profile.smart_dns_host} onChange={(e) => setField("smart_dns_host", e.target.value)} placeholder="Свой DoH/DoT/DoQ (https://, tls://, quic://)" className="rs-input flex-1" />
               <button type="button" onClick={() => void selectSmartDns(profile.smart_dns_host)} disabled={busy} className="rs-btn-primary">
                 Применить
               </button>
             </div>
+            <label className="flex items-center justify-between gap-2 pt-0.5 text-[10px] text-slate-300">
+              <span>Резервный DNS (Fallback)</span>
+              <input
+                value={profile.fallback_dns_host}
+                onChange={(e) => setField("fallback_dns_host", e.target.value)}
+                placeholder="freedns.controld.com"
+                className="rs-input w-44 text-[10px]"
+              />
+            </label>
             <input type={showSecrets ? "text" : "password"} value={profile.clash_secret} onChange={(e) => setField("clash_secret", e.target.value)} placeholder="Clash API secret" className="rs-input font-mono" />
             <div className="flex gap-1">
               <input value={profile.hotspot_user} onChange={(e) => setField("hotspot_user", e.target.value)} placeholder="Proxy user" className="rs-input" />
@@ -1636,6 +1773,45 @@ export default function App() {
                 className="accent-sky-400"
               />
             </label>
+            <div className="space-y-1.5 rounded-xl border border-rs-border bg-slate-950/40 p-2 pt-1.5">
+              <p className="text-[10px] font-semibold text-slate-200">Автопилот, обфускация и обновления (v1.5.0)</p>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>Watchdog (автопереключение при деградации)</span>
+                <input type="checkbox" checked={profile.watchdog_enabled} onChange={(e) => setField("watchdog_enabled", e.target.checked)} className="accent-sky-400" />
+              </label>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>TLS Fragment (анти-ТСПУ для WS/Worker/Trojan)</span>
+                <input type="checkbox" checked={profile.tls_fragment_enabled} onChange={(e) => setField("tls_fragment_enabled", e.target.checked)} className="accent-sky-400" />
+              </label>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>Автообновление подписок</span>
+                <select
+                  value={profile.auto_refresh_hours}
+                  onChange={(e) => setField("auto_refresh_hours", Number(e.target.value))}
+                  className="rs-input w-24 py-0.5 text-[10px]"
+                >
+                  <option value={0}>Выкл</option>
+                  <option value={6}>6 ч</option>
+                  <option value={12}>12 ч</option>
+                  <option value={24}>24 ч</option>
+                </select>
+              </label>
+              <div className="flex gap-1.5 pt-0.5">
+                <button type="button" disabled={busy} onClick={() => void checkDesktopUpdate()} className="rs-btn flex-1 text-[10px]">
+                  Проверить обновление
+                </button>
+                {desktopUpdate?.available && desktopUpdate.manifest && (
+                  <button type="button" disabled={busy} onClick={() => void installDesktopUpdate()} className="rs-btn-primary flex-1 text-[10px]">
+                    Установить v{desktopUpdate.manifest.version}
+                  </button>
+                )}
+              </div>
+              {watchdog?.events && watchdog.events.length > 0 && (
+                <p className="truncate font-mono text-[9px] text-slate-400">
+                  Последнее событие: {watchdog.events[watchdog.events.length - 1]}
+                </p>
+              )}
+            </div>
           </section>
 
           <section className="rs-card space-y-1.5">

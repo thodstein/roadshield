@@ -12,6 +12,7 @@ pub mod servers;
 pub mod sync;
 pub mod sync_state;
 pub mod tls;
+pub mod updater;
 pub mod warp;
 
 use config::ProfileInput;
@@ -34,6 +35,17 @@ const MAX_LOCAL_LOGS: usize = 250;
 static HELLO_UNLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static ACTIVE_MIXED_PORT: AtomicU16 = AtomicU16::new(10808);
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WatchdogStatus {
+    pub enabled: bool,
+    pub last_check_ms: i64,
+    pub last_ok_ms: i64,
+    pub consecutive_failures: u32,
+    pub auto_switches: u32,
+    pub last_event: String,
+    pub events: VecDeque<String>,
+}
+
 pub struct SidecarState {
     child: Mutex<Option<Child>>,
     active_channel: Mutex<String>,
@@ -43,6 +55,7 @@ pub struct SidecarState {
     clash_port: AtomicU16,
     logs: Arc<Mutex<VecDeque<String>>>,
     tray: Mutex<Option<tauri::tray::TrayIcon>>,
+    watchdog: Arc<Mutex<WatchdogStatus>>,
 }
 
 impl Default for SidecarState {
@@ -56,6 +69,11 @@ impl Default for SidecarState {
             clash_port: AtomicU16::new(9090),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOCAL_LOGS))),
             tray: Mutex::new(None),
+            watchdog: Arc::new(Mutex::new(WatchdogStatus {
+                enabled: true,
+                last_event: "Ожидание подключения".into(),
+                ..WatchdogStatus::default()
+            })),
         }
     }
 }
@@ -1160,10 +1178,66 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
     Ok(format!("Туннель запущен: {active_label}"))
 }
 
-fn auto_refresh_pool_if_low() -> Option<usize> {
+fn node_reliability_file() -> PathBuf {
+    app_data_dir().join("node-reliability.json")
+}
+
+fn sub_refresh_file() -> PathBuf {
+    app_data_dir().join("sub-refresh.json")
+}
+
+fn record_node_outcome(tag: &str, ok: bool) {
+    if tag.trim().is_empty() {
+        return;
+    }
+    let path = node_reliability_file();
+    let mut map: std::collections::BTreeMap<String, (u32, u32)> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let entry = map.entry(tag.to_string()).or_insert((0, 0));
+    if ok {
+        entry.0 = entry.0.saturating_add(1);
+    } else {
+        entry.1 = entry.1.saturating_add(1);
+    }
+    let _ = std::fs::create_dir_all(app_data_dir());
+    if let Ok(text) = serde_json::to_string(&map) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn merge_preserving_pinned(mut fresh: Vec<servers::CustomServerNode>, existing: Vec<servers::CustomServerNode>, max_total: usize) -> Vec<servers::CustomServerNode> {
+    let mut pinned: Vec<servers::CustomServerNode> = Vec::new();
+    let mut rest_old: Vec<servers::CustomServerNode> = Vec::new();
+    for old in existing {
+        if old.pinned {
+            pinned.push(old);
+        } else {
+            rest_old.push(old);
+        }
+    }
+    let mut merged: Vec<servers::CustomServerNode> = pinned;
+    for node in fresh.drain(..) {
+        if !merged.iter().any(|m| m.server.eq_ignore_ascii_case(&node.server) && m.port == node.port) {
+            merged.push(node);
+        }
+    }
+    for old in rest_old {
+        if merged.len() >= max_total {
+            break;
+        }
+        if !merged.iter().any(|m| m.server.eq_ignore_ascii_case(&old.server) && m.port == old.port) {
+            merged.push(old);
+        }
+    }
+    merged
+}
+
+fn refresh_subscription_pool(force_even_if_populated: bool, extra_urls: &[String]) -> Option<usize> {
     let raw = load_profile_raw().ok()?;
     let mut profile: ProfileInput = serde_json::from_str(&raw).ok()?;
-    if profile.active_custom_servers().len() >= 2 {
+    if !force_even_if_populated && profile.active_custom_servers().len() >= 2 {
         return None;
     }
     let quarantined: std::collections::HashSet<String> = load_quarantine()
@@ -1172,27 +1246,44 @@ fn auto_refresh_pool_if_low() -> Option<usize> {
         .map(|q| q.address.split(':').next().unwrap_or("").to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let sources: Vec<(&str, &str)> = servers::SUBSCRIPTION_SOURCES
+    let mut owned_sources: Vec<(String, String)> = Vec::new();
+    for (idx, u) in extra_urls.iter().enumerate() {
+        let trimmed = u.trim();
+        if trimmed.starts_with("https://") && !trimmed.contains(' ') {
+            owned_sources.push((format!("sub-{idx}"), trimmed.to_string()));
+        }
+    }
+    for s in servers::SUBSCRIPTION_SOURCES {
+        owned_sources.push((s.id.to_string(), s.url.to_string()));
+    }
+    let sources: Vec<(&str, &str)> = owned_sources
         .iter()
-        .map(|s| (s.id, s.url))
+        .map(|(id, url)| (id.as_str(), url.as_str()))
         .collect();
     let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 12);
     if alive.is_empty() {
         return None;
     }
-    let final_nodes = if let Some(sb) = find_sidecar() {
+    let now_ms = SystemClock.now_ms() as i64;
+    let final_nodes: Vec<servers::CustomServerNode> = if let Some(sb) = find_sidecar() {
         let wd = sb.parent().map(|p| p.to_path_buf()).unwrap_or_else(app_data_dir);
         match servers::deep_vet_with_singbox(&sb, &wd, &alive) {
             Ok((vetted, dirty)) => {
                 if !dirty.is_empty() {
                     let mut q = load_quarantine();
-                    let now = SystemClock.now_ms() as i64;
                     for h in &dirty {
-                        q.quarantine(h, warp::QuarantineReason::Http403, now);
+                        q.quarantine(h, warp::QuarantineReason::Http403, now_ms);
                     }
                     save_quarantine(&q);
                 }
-                vetted.into_iter().filter(|n| n.verified_hf || n.verified_claude).collect::<Vec<_>>()
+                vetted
+                    .into_iter()
+                    .filter(|n| n.verified_hf || n.verified_claude)
+                    .map(|mut n| {
+                        n.last_verified_ms = now_ms;
+                        n
+                    })
+                    .collect()
             }
             Err(_) => alive,
         }
@@ -1203,19 +1294,188 @@ fn auto_refresh_pool_if_low() -> Option<usize> {
         return None;
     }
     let count = final_nodes.len();
-    let mut merged = final_nodes;
-    for old in profile.custom_servers.drain(..) {
-        if !merged.iter().any(|n| n.server.eq_ignore_ascii_case(&old.server) && n.port == old.port) {
-            merged.push(old);
-        }
+    profile.custom_servers = merge_preserving_pinned(final_nodes, profile.custom_servers, 32);
+    if profile.preferred_server_tag.trim().is_empty() {
+        profile.preferred_server_tag = "auto".into();
     }
-    merged.truncate(24);
-    profile.custom_servers = merged;
-    profile.preferred_server_tag = "auto".into();
     if let Ok(json) = serde_json::to_string(&profile) {
         let _ = save_profile_raw(json);
     }
+    let _ = std::fs::create_dir_all(app_data_dir());
+    let _ = std::fs::write(sub_refresh_file(), serde_json::json!({ "last_refresh_ms": now_ms }).to_string());
     Some(count)
+}
+
+fn auto_refresh_pool_if_low() -> Option<usize> {
+    refresh_subscription_pool(false, &[])
+}
+
+fn push_watchdog_event(wd: &Arc<Mutex<WatchdogStatus>>, msg: String) {
+    if let Ok(mut g) = wd.lock() {
+        g.last_event = msg.clone();
+        g.events.push_back(msg);
+        while g.events.len() > 20 {
+            g.events.pop_front();
+        }
+    }
+}
+
+fn spawn_watchdog(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut last_switch = Instant::now() - Duration::from_secs(120);
+        let mut last_full_fix = Instant::now() - Duration::from_secs(300);
+        let mut last_sub_check = Instant::now() - Duration::from_secs(700);
+        loop {
+            std::thread::sleep(Duration::from_secs(20));
+            let state = handle.state::<SidecarState>();
+            let profile = load_profile_raw()
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok());
+            let Some(profile) = profile else {
+                continue;
+            };
+            if let Ok(mut g) = state.watchdog.lock() {
+                g.enabled = profile.watchdog_enabled;
+            }
+            if last_sub_check.elapsed() >= Duration::from_secs(600) {
+                last_sub_check = Instant::now();
+                if profile.auto_refresh_hours > 0 && !profile.data_saver_enabled {
+                    let last_ms = std::fs::read_to_string(sub_refresh_file())
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("last_refresh_ms").and_then(|x| x.as_i64()))
+                        .unwrap_or(0);
+                    let now_ms = SystemClock.now_ms() as i64;
+                    let interval_ms = (profile.auto_refresh_hours as i64) * 3_600_000;
+                    if now_ms - last_ms >= interval_ms {
+                        let urls = profile.subscription_urls.clone();
+                        if let Some(n) = refresh_subscription_pool(true, &urls) {
+                            push_watchdog_event(&state.watchdog, format!("Подписки обновлены (+{n} живых узлов)"));
+                        }
+                    }
+                }
+            }
+            if !profile.watchdog_enabled || !is_tunnel_running_now(state.inner()) {
+                continue;
+            }
+            let proxy_port = state.mixed_port.load(Ordering::Relaxed);
+            let clash_port = state.clash_port.load(Ordering::Relaxed);
+            let (u, p) = resolve_proxy_credentials(None, None);
+            let now_ms = SystemClock.now_ms() as i64;
+            let ok = diagnostics::fetch_srs_through_tunnel_on_port(
+                proxy_port,
+                u.as_deref(),
+                p.as_deref(),
+                "https://detectportal.firefox.com/canonical.html",
+            )
+            .is_ok();
+            let active_tag = state.active_channel.lock().map(|s| s.clone()).unwrap_or_default();
+            record_node_outcome(&active_tag, ok);
+            if ok {
+                if let Ok(mut g) = state.watchdog.lock() {
+                    g.last_check_ms = now_ms;
+                    g.last_ok_ms = now_ms;
+                    g.consecutive_failures = 0;
+                }
+                continue;
+            }
+            let failures = if let Ok(mut g) = state.watchdog.lock() {
+                g.last_check_ms = now_ms;
+                g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+                g.consecutive_failures
+            } else {
+                0
+            };
+            if failures >= 2 && last_switch.elapsed() >= Duration::from_secs(60) {
+                last_switch = Instant::now();
+                let secret = profile.clash_secret.clone();
+                if !secret.is_empty() {
+                    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
+                    for group in ["primary-auto-out", "non-worker-auto-out"] {
+                        let url = format!(
+                            "http://127.0.0.1:{clash_port}/group/{group}/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=4500"
+                        );
+                        let _ = agent.get(&url).set("Authorization", &format!("Bearer {secret}")).call();
+                    }
+                }
+                if let Ok(mut g) = state.watchdog.lock() {
+                    g.auto_switches = g.auto_switches.saturating_add(1);
+                }
+                push_watchdog_event(&state.watchdog, "Автопилот: переключение на следующий живой узел".into());
+                std::thread::sleep(Duration::from_secs(4));
+                let recovered = diagnostics::fetch_srs_through_tunnel_on_port(
+                    proxy_port,
+                    u.as_deref(),
+                    p.as_deref(),
+                    "https://detectportal.firefox.com/canonical.html",
+                )
+                .is_ok();
+                if !recovered && last_full_fix.elapsed() >= Duration::from_secs(120) {
+                    last_full_fix = Instant::now();
+                    push_watchdog_event(&state.watchdog, "Автопилот: перезапуск и обновление пула".into());
+                    let _ = do_fix(state.inner());
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn get_watchdog_status(state: State<'_, SidecarState>) -> WatchdogStatus {
+    state.watchdog.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn toggle_pin_server(id: String) -> Result<String, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut found_state = None;
+    let mut name = String::new();
+    for node in &mut profile.custom_servers {
+        if node.id == id {
+            node.pinned = !node.pinned;
+            found_state = Some(node.pinned);
+            name = node.name.clone();
+            break;
+        }
+    }
+    let Some(is_pinned) = found_state else {
+        return Err("Сервер не найден".into());
+    };
+    profile.custom_servers.sort_by(|a, b| b.pinned.cmp(&a.pinned));
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+    Ok(if is_pinned {
+        format!("Закреплён: {name}")
+    } else {
+        format!("Откреплён: {name}")
+    })
+}
+
+#[tauri::command]
+async fn check_desktop_update() -> Result<serde_json::Value, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        match updater::check_update(&current)? {
+            Some(manifest) => Ok(serde_json::json!({
+                "available": true,
+                "current_version": current,
+                "manifest": manifest,
+            })),
+            None => Ok(serde_json::json!({
+                "available": false,
+                "current_version": current,
+            })),
+        }
+    })
+    .await
+    .map_err(|e| format!("update check failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_desktop_update(manifest: updater::DesktopUpdateManifest) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::download_and_launch_installer(&manifest))
+        .await
+        .map_err(|e| format!("update install failed: {e}"))?
 }
 
 fn do_fix(state: &SidecarState) -> Result<String, String> {
@@ -2755,6 +3015,7 @@ pub fn run() {
                 eprintln!("PAC server bind failed: {err}");
             }
             spawn_resume_watcher(app.handle().clone());
+            spawn_watchdog(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2819,6 +3080,10 @@ pub fn run() {
             select_smart_dns,
             probe_smart_dns_presets,
             select_active_server,
+            get_watchdog_status,
+            toggle_pin_server,
+            check_desktop_update,
+            install_desktop_update,
             get_autostart_enabled,
             set_autostart_enabled,
             install_or_update_core_service

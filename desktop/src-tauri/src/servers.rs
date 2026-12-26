@@ -122,6 +122,10 @@ pub struct CustomServerNode {
     pub last_latency_ms: i64,
     #[serde(default)]
     pub source_feed: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_verified_ms: i64,
 }
 
 fn default_latency() -> i64 {
@@ -408,6 +412,21 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
         host: "1.1.1.1",
         title: "Cloudflare (резерв)",
         description: "Резервный anycast DNS",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.quad9.net:853",
+        title: "Quad9 DoT (TLS:853)",
+        description: "Зашифрованный DNS-over-TLS через порт 853 (Швейцария)",
+    },
+    SmartDnsPreset {
+        host: "quic://unfiltered.adguard-dns.com:853",
+        title: "AdGuard DoQ (QUIC:853)",
+        description: "Быстрый DNS-over-QUIC без фильтрации (через туннель)",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.mullvad.net:853",
+        title: "Mullvad DoT (TLS:853)",
+        description: "Шведский zero-log DNS-over-TLS (через туннель)",
     },
 ];
 
@@ -1091,6 +1110,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     verified_youtube: false,
                     last_latency_ms: -1,
                     source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
                 }
             } else {
                 let transport_type = params.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
@@ -1143,6 +1164,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     verified_youtube: false,
                     last_latency_ms: -1,
                     source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
                 }
             }
         }
@@ -1190,6 +1213,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "tuic" => {
@@ -1246,6 +1271,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "trojan" => {
@@ -1304,6 +1331,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "ss" => {
@@ -1361,6 +1390,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "wireguard" | "wg" => {
@@ -1416,6 +1447,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "socks5" | "socks" => {
@@ -1472,6 +1505,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "http-proxy" | "https-proxy" | "http" | "https" => {
@@ -1531,6 +1566,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         "ssh" => {
@@ -1580,6 +1617,8 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 verified_youtube: false,
                 last_latency_ms: -1,
                 source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
             }
         }
         other => return Err(format!("unsupported URI scheme: {other}")),
@@ -1635,7 +1674,7 @@ pub fn fetch_subscription_nodes(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
-        .user_agent("RoadShield-Desktop/1.4.2")
+        .user_agent("RoadShield-Desktop/1.5.0")
         .build();
     let resp = agent
         .get(url)
