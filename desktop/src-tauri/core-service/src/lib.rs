@@ -1045,7 +1045,7 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
         .get("outbounds")
         .and_then(|v| v.as_array())
         .ok_or("outbounds must be an array")?;
-    if outbounds.is_empty() || outbounds.len() > 96 {
+    if outbounds.is_empty() || outbounds.len() > 128 {
         return Err("outbounds count invalid".into());
     }
     for outbound in outbounds {
@@ -1053,7 +1053,7 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
         let kind = outbound.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if !matches!(
             kind,
-            "urltest" | "selector" | "wireguard" | "vless" | "hysteria2" | "trojan" | "shadowsocks" | "tuic" | "direct" | "block"
+            "urltest" | "selector" | "wireguard" | "vless" | "hysteria2" | "trojan" | "shadowsocks" | "tuic" | "socks" | "http" | "ssh" | "direct" | "block"
         ) {
             return Err(format!("outbound type not allowed: {kind}"));
         }

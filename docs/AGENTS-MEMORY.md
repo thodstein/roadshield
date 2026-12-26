@@ -376,4 +376,40 @@
   - Android: **160/160 JUnit-тестов** (0 fail/error); signed `app-release.apk` **18 173 725 Б** (17.33 МиБ, sha256 `b613c9bd6650bb7e27df527a892ce3c4ec8277875e4b61b429060b7285d5fc4e`).
   - Desktop Rust: **79/79 тестов** (`core-service` 7 + `desktop_lib` 72); `roadshield-core-service.exe` sha256 `c563fe9e3096151fc93269b4df3ab248efd5c96027c008ae47483cf4f1e1d9a0`; NSIS `RoadShield_1.3.1_x64-setup.exe` **22 907 281 Б** (21.85 МиБ, sha256 `822bd7d86132af662dffce8939a39391846aa2c8b9be491020e86a9ac43e9512`); установлен в `C:\Users\thods\AppData\Local\RoadShield\roadshield-desktop.exe` (`FileVersion=1.3.1`, sha256 `36e66024797b43a3458e901513dfd306de40986ca51d23beec5f3a4f960c634a`).
   - **Живой KV mirror (`4a92ef96c7224dbdbe23fc08038f5c6b`):** загружены APK v1.3.1 (`18 173 725` Б) и `updates/latest.json` (`versionCode: 11`, `versionName: "1.3.1"`); `/updates/latest.json` → `HTTP 200`, `Range: bytes=0-15` → **`HTTP 206 Partial Content`** (`Content-Range: bytes 0-15/18173725`, `Accept-Ranges: bytes`).
-  - Git push выполняется через сохранённые учётные данные Git credential manager (даже если `gh auth status` показывает устаревший токен).
+  - Git push выполняется через сохранённые учётные данные Git credential manager (даже если `gh auth status` показывает устаревший токен). Запушено в `origin/main` коммитом `286e037`.
+
+## 2026-12-26 (дополнение 7) — RoadShield 1.4.0: независимость от Cloudflare, «Режим поезда», максимум сервисов
+
+- **Что внедрено:**
+  - **5 расширенных пакетов сервисов в обход** (`AI_EXTENDED_DOMAINS`, `DEV_CLOUD_DOMAINS`, `PRODUCTIVITY_DOMAINS`, `SOCIAL_COMM_DOMAINS`, `MEDIA_TRAVEL_DOMAINS`) — только в runtime-генераторах (`SingboxConfigGenerator.buildRuntime*`, `config::generate_runtime_config`), Windows `process_name` и динамическом PAC (`PacGenerator.fromProfile`, `append_enabled_pac_domains`). Базовые Google и `.ru/.рф/.su/.by` остаются напрямую; `youtube-out` и `media-travel-out` строго без Cloudflare Worker.
+  - **«Режим поезда» (`transitMode = true`)**: `urltest` `interval = "45s"`, `tolerance = 100` (обычный `3m` / `150`).
+  - **«Без Cloudflare» (`cloudflareFreeMode`)**: при наличии своих/публичных узлов исключает WARP и `cf-worker-*` из автопулов `urltest` и дефолта `claude-out`.
+  - **Новые не-Cloudflare протоколы**: `SOCKS5`, `HTTP/HTTPS Proxy`, `SSH` (`ssh://`) и `VLESS httpupgrade` (Android/Desktop парсеры, `deep_vet_with_singbox`, `buildShareUri`, синхронизация). `core-service` whitelist расширен (`socks`, `http`, `ssh`), лимит outbounds `96 → 128`.
+  - **Проверенные источники:** +3 живых фида (`igareck-white-cidr` для поездов/белых списков, `igareck-multi-all`, `barry-far-trojan`), +2 RFC 8484 DoH Smart DNS (`dns.comss.one`, `unfiltered.adguard-dns.com`).
+  - **Светофор 8 сервисов** (+ Perplexity, + Discord) и комплект автономного деплоя без Cloudflare `scripts/deploy-independent-relay/` (`deno-vless.ts`, `vps-reality-setup.sh`, `README.md`, без захардкоженных UUID).
+- **Грабли:**
+  - `libbox.aar` собран без `with_xhttp`, поэтому используем встроенные в ядро `sing-box` `httpupgrade`, `socks`, `http`, `ssh`.
+  - `edit_file` с `Target` на блок `youtube-out` в `SingboxConfigGenerator.kt` совпал и с legacy `buildConfig()` — сразу откатили, legacy `generate()` оставлен эталонным.
+- **Проверки и артефакты v1.4.0:**
+  - `vpn-gates` PASS (181 файл, 0 errors/warnings), `check-android-platform-apis` PASS (51 файл, minSdk 29), toolkit 51/51, `worker` typecheck + 35/35, `desktop npm run build` PASS (`202.12 kB` JS).
+  - Desktop Rust: **81/81 passed** (`core-service` 7 + `desktop_lib` 74); `sing-box.exe check` на полном v1.4.0 конфиге — **exit 0** (только штатный WARN про `tun.stack`); `roadshield-core-service.exe` `850 432` Б (sha256 `2aa6ce8d380148a3519bb923c0404af8103d6fc4f6fc72c651cf133cb9d4eb48`); NSIS `RoadShield_1.4.0_x64-setup.exe` **`22 916 880` Б** (sha256 `67f492df1fb1fcd1d6a4925b66ba3862157683828c96c9ec2fd57338a6b1c62d`); установлен `%LOCALAPPDATA%\RoadShield\roadshield-desktop.exe` (`FileVersion=1.4.0`, sha256 `11f570a828dc11603a093346040e4298504f546d0fdd5b61d91fd51fb3d5a760`).
+  - Android: **161/161 JUnit-тестов** (0 fail/error); signed `app-release.apk` **`18 199 733` Б** (17.36 МиБ, sha256 `ae335b6c5bba612b5c032fbfd1eb45b535e9e1c2ce704aefb77b363342a80a58`).
+  - Живой KV mirror (`4a92ef96c7224dbdbe23fc08038f5c6b`): `/updates/latest.json` → `HTTP 200` (`versionCode: 12`, `versionName: "1.4.0"`), `Range: bytes=0-15` → **`HTTP 206 Partial Content`** (`Content-Range: bytes 0-15/18199733`).
+  - Для активации нового whitelist (`socks`/`http`/`ssh`, лимит 128) в установленной службе Windows нужно нажать **«Обновить (UAC)»** в Desktop UI. `git commit`/`git push` не выполнялись.
+
+## 2026-12-26 (дополнение 8) — RoadShield 1.4.1: аудит, квоты фидов, QUIC-проба, апгрейд службы и живой пул 12 серверов
+
+- **Что исправлено после аудита v1.4.0:**
+  - Устранено «голодание фидов» в `servers.rs` и `RoadShieldRepository.kt`: введена квота на каждый фид (всего до `96` кандидатов) и отбор с приоритетом разнообразия по `(source_feed, protocol)` (`max_keep = 12`).
+  - Добавлена настоящая RFC 9000 §14.1 QUIC Version Negotiation проба (1200 Б) для `Hysteria2`/`TUIC` вместо WireGuard Type-1 (`probe_udp_quic` / `probeUdpQuic`).
+  - Android `runConnectFailover` и Desktop `select_connect_channel` теперь уважают `cloudflareFreeMode` и перебирают многоузловой пул; `auto_refresh_pool_if_low()` берёт все 8 фидов; `get_clash_proxies`/`switch_clash_proxy` поддерживают `dev-cloud-out` и `media-travel-out`.
+  - В Desktop UI добавлены кнопка **«Вставить из буфера»**, бейджи `REALITY gRPC`/`HTTPUPGRADE` и 5 разнопротокольных фидов по умолчанию.
+- **Важное наблюдение по фидам:**
+  - `WHITE-CIDR-RU-checked.txt` (`igareck-white-cidr`) содержит `vless://` с `security=tls&type=ws`, поэтому при включённом фильтре `dpiResistantOnly = true` он не отдаёт узлы; при снятии галочки узлы парсятся и работают (часть из них даёт быстрый отклик в мобильных сетях/поездах).
+  - Установленная вживую `RoadShieldCoreService` v1.4.1 (`84f95fe0…`) потребовала повторного прогона `install-core-service.ps1` после остановки/удаления старой службы v1.3.0 (первый вызов вернул `exit 1`, второй — `exit 0`, `Running`/`Automatic`, pipe `PING`/`TUNNEL_STATUS` OK).
+- **Проверки и артефакты v1.4.1:**
+  - `vpn-gates` PASS (181 файл, 0 errors/warnings), `check-android-platform-apis` PASS (51 файл), toolkit 51/51, `worker` typecheck + 35/35, `desktop npm run build` PASS (`202.62 kB` JS).
+  - Desktop Rust: **82/82 passed** (`core-service` 7 + `desktop_lib` 75); `roadshield-core-service.exe` `850 432` Б (sha256 `84f95fe0d47095d42dfa3c2e25ff25fa03c7a291fe28e8684ddf9fb433a3e653`, **установлена в системе**); NSIS `RoadShield_1.4.1_x64-setup.exe` **`22 913 580` Б** (sha256 `fc21e30ae7f467c4edba75194691a2d97214a5ee8f5330fa9fda64a31231ac9c`); установлен `%LOCALAPPDATA%\RoadShield\roadshield-desktop.exe` (`FileVersion=1.4.1`, sha256 `fe2b2acfc6d9ff2d009c6bcf03e0d4c2a9c20ba7c13a6cd3fbc3759079795679`).
+  - Android: **161/161 JUnit-тестов** (0 fail/error); signed `app-release.apk` **`18 201 889` Б** (17.36 МиБ, sha256 `b39ea9615ee8dc177c0f67632aeb04ce796b89bdd54a33bad0bc85172638f50e`).
+  - **Живой KV mirror (`4a92ef96…`):** `/updates/latest.json` → `HTTP 200` (`versionCode: 13`, `versionName: "1.4.1"`), `Range: bytes=0-15` → **`HTTP 206 Partial Content`** (`Content-Range: bytes 0-15/18201889`).
+  - **Живой `%APPDATA%\RoadShield\profile.dpapi`:** 12 проверенных серверов (4 × `VLESS Reality` + 8 × `VLESS WS+TLS`, `LT`/`EE`/`DE`/`CH`/`SG`/global, `igareck-black` + `barry-far-sub1`; 12/12 HF/Claude/TG, 7/12 YT/Discord за `1.78–3.73 с`), `preferred_server_tag = "auto"`, `transit_mode = true`, `cloudflare_free_mode = true`, `smart_dns_host = "dns.comss.one"`. `git commit`/`git push` не выполнялись.

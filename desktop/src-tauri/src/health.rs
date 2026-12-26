@@ -17,13 +17,15 @@ pub struct HealthItem {
     pub detail: String,
 }
 
-pub const TARGETS: [(&str, &str); 6] = [
+pub const TARGETS: [(&str, &str); 8] = [
     ("Telegram", "https://telegram.org/"),
     ("Gemini", "https://gemini.google.com/"),
     ("Antigravity", "https://antigravity.google/"),
     ("ChatGPT", "https://chatgpt.com/"),
     ("Claude", "https://claude.ai/"),
     ("Hugging Face", "https://huggingface.co/"),
+    ("Perplexity", "https://www.perplexity.ai/"),
+    ("Discord", "https://discord.com/"),
 ];
 
 pub const SLOW_LATENCY_MS: i64 = 1500;
@@ -82,7 +84,7 @@ fn build_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&st
         .proxy(proxy)
         .timeout_connect(Duration::from_secs(3))
         .timeout(Duration::from_secs(8))
-        .user_agent("RoadShield-Desktop/1.3.1")
+        .user_agent("RoadShield-Desktop/1.4.1")
         .build())
 }
 
@@ -169,7 +171,7 @@ mod tests {
     #[test]
     fn unreachable_proxy_reports_red_for_all_services() {
         let results = check_services(Some("rsuser"), Some("wrong-password"));
-        assert_eq!(results.len(), 6);
+        assert_eq!(results.len(), 8);
         assert!(results.iter().all(|item| item.status == "RED"));
     }
 }

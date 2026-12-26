@@ -317,6 +317,23 @@ fun DashboardScreen(
                         Text("Серверы", fontSize = 11.sp)
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = profile.transitMode,
+                        onClick = { vm.setTransitMode(!profile.transitMode) },
+                        label = { Text("Поезд (45с)", fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    FilterChip(
+                        selected = profile.cloudflareFreeMode,
+                        onClick = { vm.setCloudflareFreeMode(!profile.cloudflareFreeMode) },
+                        label = { Text("Без Cloudflare", fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 lastHeal?.let { heal ->
                     Text(
                         heal.message,

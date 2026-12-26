@@ -40,7 +40,7 @@ type NetworkProfile = { key: string; best_channel: string; udp_blocked: boolean;
 type CustomServerNode = {
   id: string;
   name: string;
-  protocol: "vless_reality" | "vless_ws" | "hysteria2" | "tuic" | "trojan" | "shadowsocks" | "wireguard";
+  protocol: "vless_reality" | "vless_ws" | "hysteria2" | "tuic" | "trojan" | "shadowsocks" | "wireguard" | "socks5" | "http_proxy" | "ssh";
   server: string;
   port: number;
   enabled: boolean;
@@ -56,6 +56,7 @@ type CustomServerNode = {
   obfs_type?: string;
   obfs_password?: string;
   grpc_service_name?: string;
+  http_upgrade?: boolean;
   congestion_control?: string;
   ss_method?: string;
   wg_private_key?: string;
@@ -107,6 +108,13 @@ type ProfileForm = {
   custom_servers: CustomServerNode[];
   subscription_urls: string[];
   preferred_server_tag: string;
+  transit_mode: boolean;
+  cloudflare_free_mode: boolean;
+  bypass_ai_extended: boolean;
+  bypass_dev_cloud: boolean;
+  bypass_productivity: boolean;
+  bypass_social_comm: boolean;
+  bypass_media_travel: boolean;
 };
 
 const initialStatus: TunnelStatus = {
@@ -129,6 +137,9 @@ const protocolBadge = (proto: CustomServerNode["protocol"]) => {
     case "trojan": return "TROJAN";
     case "shadowsocks": return "SS";
     case "wireguard": return "WG";
+    case "socks5": return "SOCKS5";
+    case "http_proxy": return "HTTP";
+    case "ssh": return "SSH";
   }
 };
 
@@ -164,6 +175,28 @@ const buildShareUri = (node: CustomServerNode): string => {
       return `tuic://${node.uuid_or_password || ""}@${node.server}:${node.port}?sni=${encodeURIComponent(node.sni || node.server)}&congestion_control=${node.congestion_control || "bbr"}#${name}`;
     case "trojan":
       return `trojan://${encodeURIComponent(node.uuid_or_password || "")}@${node.server}:${node.port}?sni=${encodeURIComponent(node.sni || node.server)}#${name}`;
+    case "vless_ws": {
+      const q = new URLSearchParams({
+        security: "tls",
+        sni: node.sni || node.ws_host || node.server,
+        type: node.http_upgrade ? "httpupgrade" : "ws",
+        path: node.ws_path || "/",
+        host: node.ws_host || node.sni || node.server,
+        fp: node.fingerprint || "chrome",
+      });
+      return `vless://${encodeURIComponent(node.uuid_or_password || "")}@${node.server}:${node.port}?${q.toString()}#${name}`;
+    }
+    case "socks5": {
+      const auth = node.uuid_or_password ? `${node.uuid_or_password}@` : "";
+      return `socks5://${auth}${node.server}:${node.port}#${name}`;
+    }
+    case "http_proxy": {
+      const scheme = node.sni ? "https-proxy" : "http-proxy";
+      const auth = node.uuid_or_password ? `${node.uuid_or_password}@` : "";
+      return `${scheme}://${auth}${node.server}:${node.port}#${name}`;
+    }
+    case "ssh":
+      return `ssh://${node.uuid_or_password || ""}@${node.server}:${node.port}#${name}`;
     default:
       return `${node.server}:${node.port}`;
   }
@@ -238,6 +271,13 @@ export default function App() {
     custom_servers: [],
     subscription_urls: [],
     preferred_server_tag: "",
+    transit_mode: true,
+    cloudflare_free_mode: false,
+    bypass_ai_extended: true,
+    bypass_dev_cloud: true,
+    bypass_productivity: true,
+    bypass_social_comm: true,
+    bypass_media_travel: true,
   });
   const [profileSaved, setProfileSaved] = useState(false);
   const [status, setStatus] = useState<TunnelStatus>(initialStatus);
@@ -252,7 +292,7 @@ export default function App() {
   const [edgePings, setEdgePings] = useState<ServerPing[]>([]);
   const [pings, setPings] = useState<Record<string, ServerPing>>({});
   const [catalog, setCatalog] = useState<CleanCatalog>({ relays: [], edge_ips: [], smart_dns: [], subscriptions: [] });
-  const [selectedFeeds, setSelectedFeeds] = useState<string[]>(["igareck-black", "igareck-mobile", "zieng-universal"]);
+  const [selectedFeeds, setSelectedFeeds] = useState<string[]>(["igareck-white-cidr", "igareck-black", "igareck-mobile", "zieng-lite", "barry-far-trojan"]);
   const [customSubUrl, setCustomSubUrl] = useState("");
   const [dpiOnly, setDpiOnly] = useState(true);
   const [showWorkerDrawer, setShowWorkerDrawer] = useState(false);
@@ -328,6 +368,13 @@ export default function App() {
       custom_servers: Array.isArray(parsed.custom_servers) ? (parsed.custom_servers as CustomServerNode[]) : [],
       subscription_urls: Array.isArray(parsed.subscription_urls) ? (parsed.subscription_urls as string[]) : [],
       preferred_server_tag: String(parsed.preferred_server_tag ?? ""),
+      transit_mode: Boolean(parsed.transit_mode ?? prev.transit_mode),
+      cloudflare_free_mode: Boolean(parsed.cloudflare_free_mode ?? prev.cloudflare_free_mode),
+      bypass_ai_extended: Boolean(parsed.bypass_ai_extended ?? prev.bypass_ai_extended),
+      bypass_dev_cloud: Boolean(parsed.bypass_dev_cloud ?? prev.bypass_dev_cloud),
+      bypass_productivity: Boolean(parsed.bypass_productivity ?? prev.bypass_productivity),
+      bypass_social_comm: Boolean(parsed.bypass_social_comm ?? prev.bypass_social_comm),
+      bypass_media_travel: Boolean(parsed.bypass_media_travel ?? prev.bypass_media_travel),
     };
   }, []);
 
@@ -585,9 +632,11 @@ export default function App() {
       }
     });
 
-  const importUris = () =>
+  const importUris = (overrideText?: string) =>
     run("Импорт серверов", async () => {
-      const res = await invoke<{ nodes: CustomServerNode[]; errors: string[] }>("import_server_uris", { rawText: uriInput });
+      const payload = (overrideText ?? uriInput).trim();
+      if (!payload) return;
+      const res = await invoke<{ nodes: CustomServerNode[]; errors: string[] }>("import_server_uris", { rawText: payload });
       const merged = [
         ...profile.custom_servers.filter((old) => !res.nodes.some((n) => n.id === old.id)),
         ...res.nodes,
@@ -680,7 +729,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-slate-500"}`} />
             </div>
             <p className="text-[10px] text-slate-400">
-              v1.3.1 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v1.4.1 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -865,19 +914,39 @@ export default function App() {
                 className="accent-sky-400"
               />
             </label>
+            <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => void persistProfile({ ...profile, transit_mode: !profile.transit_mode }, !profile.transit_mode ? "Режим поезда: 45 с" : "Обычный режим: 3 мин").catch((e) => setMessage(String(e)))}
+                className={`rounded-lg border px-2 py-1 text-[10px] font-medium transition ${
+                  profile.transit_mode ? "border-rs-green/50 bg-rs-green/15 text-rs-green" : "border-rs-border bg-rs-elevated text-slate-400"
+                }`}
+              >
+                Режим поезда (45с)
+              </button>
+              <button
+                type="button"
+                onClick={() => void persistProfile({ ...profile, cloudflare_free_mode: !profile.cloudflare_free_mode }, !profile.cloudflare_free_mode ? "Режим «Без Cloudflare» вкл." : "Cloudflare/WARP в автопуле").catch((e) => setMessage(String(e)))}
+                className={`rounded-lg border px-2 py-1 text-[10px] font-medium transition ${
+                  profile.cloudflare_free_mode ? "border-rs-accent/60 bg-rs-accent/20 text-sky-100" : "border-rs-border bg-rs-elevated text-slate-400"
+                }`}
+              >
+                Без Cloudflare
+              </button>
+            </div>
           </section>
 
           <section className="rs-card flex flex-col gap-1.5">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold text-white">Светофор сервисов</h2>
               {health.length > 0 && (
-                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${greenCount >= 4 ? "bg-rs-green/15 text-rs-green" : "bg-rs-yellow/15 text-rs-yellow"}`}>
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${greenCount >= 5 ? "bg-rs-green/15 text-rs-green" : "bg-rs-yellow/15 text-rs-yellow"}`}>
                   {greenCount}/{health.length}
                 </span>
               )}
             </div>
             {health.length === 0 ? (
-              <p className="text-[11px] text-slate-500">Нажмите «Светофор» для проверки Telegram, Gemini, Antigravity, ChatGPT, Claude и Hugging Face.</p>
+              <p className="text-[11px] text-slate-500">Нажмите «Светофор» для проверки Telegram, Gemini, Antigravity, ChatGPT, Claude, Hugging Face, Perplexity и Discord.</p>
             ) : (
               <div className="grid grid-cols-2 gap-1.5">
                 {health.map((item) => {
@@ -930,7 +999,7 @@ export default function App() {
               </label>
             </div>
             <p className="text-[10px] text-slate-400">
-              Реальный тест через <span className="font-mono text-slate-300">sing-box</span>: Hugging Face, Claude (без 403/Challenge), Telegram и YouTube.
+              Реальный тест через <span className="font-mono text-slate-300">sing-box</span>: Hugging Face, Claude (без 403/Challenge), Telegram и YouTube. Свои релеи без Cloudflare: <span className="font-mono text-slate-300">scripts/deploy-independent-relay/</span> (Deno / VPS Reality / SSH).
             </p>
             <div className="flex flex-wrap gap-1">
               {catalog.subscriptions.map((sub) => {
@@ -1025,7 +1094,7 @@ export default function App() {
                     <div className="flex items-center gap-1.5">
                       <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${tierStyle(tier)}`}>{tier}</span>
                       <span className="rounded bg-blue-500/20 px-1.5 py-0.5 text-[8px] font-bold text-blue-300">
-                        {protocolBadge(node.protocol)}
+                        {node.grpc_service_name ? "REALITY gRPC" : node.http_upgrade ? "HTTPUPGRADE" : protocolBadge(node.protocol)}
                       </span>
                       {node.region && <span className="text-[9px] font-semibold text-slate-400">{node.region}</span>}
                       <p className="min-w-0 flex-1 truncate text-[11px] font-semibold">{node.name}</p>
@@ -1067,12 +1136,35 @@ export default function App() {
               value={uriInput}
               onChange={(e) => setUriInput(e.target.value)}
               rows={2}
-              placeholder="vless:// (Reality TCP/gRPC, WS), hy2://, tuic://, trojan://, ss://, wireguard:// или base64"
+              placeholder="vless:// (Reality TCP/gRPC, WS, httpupgrade), hy2://, tuic://, trojan://, ss://, wg://, socks5://, ssh://"
               className="rs-input font-mono text-[10px]"
             />
-            <button type="button" onClick={() => void importUris()} disabled={busy || !uriInput.trim()} className="rs-btn-primary w-full">
-              Импортировать
-            </button>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.readText()
+                    .then((txt) => {
+                      const clean = txt.trim();
+                      if (!clean) {
+                        setMessage("Буфер обмена пуст");
+                        return;
+                      }
+                      setUriInput(clean);
+                      void importUris(clean);
+                    })
+                    .catch(() => setMessage("Нет доступа к буферу обмена"));
+                }}
+                disabled={busy}
+                className="rs-btn flex-1"
+              >
+                Вставить из буфера
+              </button>
+              <button type="button" onClick={() => void importUris()} disabled={busy || !uriInput.trim()} className="rs-btn-primary flex-1">
+                Импортировать
+              </button>
+            </div>
           </section>
 
           <section className="rs-card space-y-1.5">
@@ -1167,6 +1259,29 @@ export default function App() {
             <div className="flex gap-3 pt-1">
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={profile.ai_guard_openai} onChange={(e) => setField("ai_guard_openai", e.target.checked)} className="accent-sky-400" /> AI Guard OpenAI</label>
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={profile.ai_guard_gemini} onChange={(e) => setField("ai_guard_gemini", e.target.checked)} className="accent-sky-400" /> Gemini</label>
+            </div>
+            <div className="space-y-1 rounded-xl border border-rs-border bg-slate-950/40 p-2">
+              <p className="text-[10px] font-semibold text-slate-200">Пакеты сервисов в обход (Максимум)</p>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>AI-инструменты (Perplexity, Grok, Cursor, DeepSeek, Midjourney)</span>
+                <input type="checkbox" checked={profile.bypass_ai_extended} onChange={(e) => setField("bypass_ai_extended", e.target.checked)} className="accent-sky-400" />
+              </label>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>Разработка и облака (GitHub, JetBrains, Docker, Vercel, AWS)</span>
+                <input type="checkbox" checked={profile.bypass_dev_cloud} onChange={(e) => setField("bypass_dev_cloud", e.target.checked)} className="accent-sky-400" />
+              </label>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>Работа и дизайн (Notion, Figma, Slack, Canva, Proton)</span>
+                <input type="checkbox" checked={profile.bypass_productivity} onChange={(e) => setField("bypass_productivity", e.target.checked)} className="accent-sky-400" />
+              </label>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>Соцсети и звонки (Discord, Instagram, X, WhatsApp, LinkedIn)</span>
+                <input type="checkbox" checked={profile.bypass_social_comm} onChange={(e) => setField("bypass_social_comm", e.target.checked)} className="accent-sky-400" />
+              </label>
+              <label className="flex items-center justify-between text-[10px] text-slate-300">
+                <span>Медиа и поездки (Spotify, Netflix, Booking, без Worker)</span>
+                <input type="checkbox" checked={profile.bypass_media_travel} onChange={(e) => setField("bypass_media_travel", e.target.checked)} className="accent-sky-400" />
+              </label>
             </div>
             <button type="button" onClick={() => void saveProfile()} disabled={busy} className="rs-btn-primary w-full">
               Сохранить маршруты

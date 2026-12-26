@@ -114,11 +114,17 @@ class PacGenerator(
                     .filter { it.route == DomainRoute.PROXY }
                     .map { it.domain }
             val merged =
-                if (profile.huggingfaceChannel != com.roadshield.core.network.model.OutboundChannel.DIRECT) {
-                    (baseCustom + com.roadshield.core.network.model.ServiceDomains.HUGGINGFACE_DOMAINS).distinct()
-                } else {
-                    baseCustom
-                }
+                buildList {
+                    addAll(baseCustom)
+                    if (profile.huggingfaceChannel != com.roadshield.core.network.model.OutboundChannel.DIRECT) {
+                        addAll(com.roadshield.core.network.model.ServiceDomains.HUGGINGFACE_DOMAINS)
+                    }
+                    if (profile.bypassAiExtended) addAll(com.roadshield.core.network.model.ServiceDomains.AI_EXTENDED_DOMAINS)
+                    if (profile.bypassDevCloud) addAll(com.roadshield.core.network.model.ServiceDomains.DEV_CLOUD_DOMAINS)
+                    if (profile.bypassProductivity) addAll(com.roadshield.core.network.model.ServiceDomains.PRODUCTIVITY_DOMAINS)
+                    if (profile.bypassSocialComm) addAll(com.roadshield.core.network.model.ServiceDomains.SOCIAL_COMM_DOMAINS)
+                    if (profile.bypassMediaTravel) addAll(com.roadshield.core.network.model.ServiceDomains.MEDIA_TRAVEL_DOMAINS)
+                }.distinct()
             return PacConfig(
                 phoneIp = profile.hotspot.phoneIp,
                 proxyPort = profile.hotspot.proxyPort,

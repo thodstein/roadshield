@@ -116,9 +116,27 @@ class PacGeneratorTest {
         assertTrue(pacConfig.fullTunnelMode)
         assertTrue(pacConfig.aiGeoLeakGuard)
         assertFalse(pacConfig.youtubeProxyEnabled)
+        assertTrue(pacConfig.customProxyDomains.contains("proxy.example.org"))
+        assertTrue(pacConfig.customProxyDomains.containsAll(listOf("huggingface.co", "hf.co", "hf.space", "huggingface.cloud")))
+        assertTrue(pacConfig.customProxyDomains.contains("perplexity.ai"))
+        assertTrue(pacConfig.customProxyDomains.contains("github.com"))
+        assertTrue(pacConfig.customProxyDomains.contains("notion.so"))
+        assertTrue(pacConfig.customProxyDomains.contains("discord.com"))
+        assertTrue(pacConfig.customProxyDomains.contains("spotify.com"))
+
+        val minimal =
+            PacGenerator.fromProfile(
+                profile.copy(
+                    bypassAiExtended = false,
+                    bypassDevCloud = false,
+                    bypassProductivity = false,
+                    bypassSocialComm = false,
+                    bypassMediaTravel = false,
+                ),
+            )
         assertEquals(
             listOf("proxy.example.org", "huggingface.co", "hf.co", "hf.space", "huggingface.cloud"),
-            pacConfig.customProxyDomains,
+            minimal.customProxyDomains,
         )
     }
 

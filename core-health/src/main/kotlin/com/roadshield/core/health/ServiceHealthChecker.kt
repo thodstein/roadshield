@@ -30,6 +30,8 @@ enum class TargetService(
     CHATGPT("chatgpt", "ChatGPT", "https://chatgpt.com/", "openai"),
     CLAUDE("claude", "Claude", "https://claude.ai/", "anthropic"),
     HUGGINGFACE("huggingface", "Hugging Face", "https://huggingface.co/", "huggingface"),
+    PERPLEXITY("perplexity", "Perplexity", "https://www.perplexity.ai/", "ai-extended"),
+    DISCORD("discord", "Discord", "https://discord.com/", "social"),
 }
 
 data class ServiceCheckResult(

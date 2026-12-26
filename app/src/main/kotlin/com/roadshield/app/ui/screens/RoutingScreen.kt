@@ -271,6 +271,33 @@ private fun DomainsTab(
 
         RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Пакеты сервисов в обход (Максимум)", fontWeight = FontWeight.Bold)
+                Text("Базовые Google (Поиск, Gmail, Диск, Карты) и .ru/.рф остаются напрямую.", fontSize = 11.sp, color = RoadShieldMuted)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("AI-инструменты (Perplexity, Grok, Cursor, DeepSeek)", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    Switch(checked = profile.bypassAiExtended, onCheckedChange = { vm.setBypassPack("ai_extended", it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Разработка и облака (GitHub, JetBrains, Docker)", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    Switch(checked = profile.bypassDevCloud, onCheckedChange = { vm.setBypassPack("dev_cloud", it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Работа и дизайн (Notion, Figma, Slack, Proton)", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    Switch(checked = profile.bypassProductivity, onCheckedChange = { vm.setBypassPack("productivity", it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Соцсети и звонки (Discord, X, Instagram, WhatsApp)", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    Switch(checked = profile.bypassSocialComm, onCheckedChange = { vm.setBypassPack("social_comm", it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Медиа и поездки (Spotify, Netflix, без Worker)", modifier = Modifier.weight(1f), fontSize = 12.sp)
+                    Switch(checked = profile.bypassMediaTravel, onCheckedChange = { vm.setBypassPack("media_travel", it) })
+                }
+            }
+        }
+
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("AI Geo-Leak Guard", fontWeight = FontWeight.Bold)
                 Text("Claude / Anthropic защищается всегда (fail-closed).", fontSize = 11.sp, color = RoadShieldMuted)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -304,6 +331,11 @@ private fun DomainsTab(
                     PresetGroup("OpenAI / ChatGPT", ServiceDomains.OPENAI)
                     PresetGroup("Google AI / Flow / Antigravity", ServiceDomains.GOOGLE_AI)
                     PresetGroup("Hugging Face / AI Hub", ServiceDomains.HUGGINGFACE_DOMAINS)
+                    PresetGroup("AI Расширенный (Perplexity/Grok/Cursor/...)", ServiceDomains.AI_EXTENDED_DOMAINS)
+                    PresetGroup("Разработка и облака", ServiceDomains.DEV_CLOUD_DOMAINS)
+                    PresetGroup("Работа и дизайн", ServiceDomains.PRODUCTIVITY_DOMAINS)
+                    PresetGroup("Соцсети и звонки", ServiceDomains.SOCIAL_COMM_DOMAINS)
+                    PresetGroup("Медиа и поездки (без Worker)", ServiceDomains.MEDIA_TRAVEL_DOMAINS)
                     PresetGroup("YouTube (без Worker)", ServiceDomains.YOUTUBE)
                     PresetGroup("Напрямую (Direct)", ServiceDomains.DIRECT_TLDS)
                 }

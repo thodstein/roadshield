@@ -231,7 +231,11 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 Spacer(Modifier.width(6.dp))
                                 Surface(color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp)) {
                                     Text(
-                                        if (node.grpcServiceName.isNotBlank()) "REALITY gRPC" else node.protocol.badge,
+                                        when {
+                                            node.grpcServiceName.isNotBlank() -> "REALITY gRPC"
+                                            node.httpUpgrade -> "HTTPUPGRADE"
+                                            else -> node.protocol.badge
+                                        },
                                         fontSize = 9.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.secondary,
@@ -301,7 +305,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                 OutlinedTextField(
                     value = uriInput,
                     onValueChange = { uriInput = it },
-                    label = { Text("vless://, hy2://, trojan://, ss://, wireguard:// или base64") },
+                    label = { Text("vless://, hy2://, tuic://, trojan://, ss://, wg://, socks5://, ssh://") },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     maxLines = 4,

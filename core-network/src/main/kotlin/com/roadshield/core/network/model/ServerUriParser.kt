@@ -24,6 +24,9 @@ object ServerUriParser {
                 "trojan" -> parseTrojan(trimmed)
                 "ss" -> parseShadowsocks(trimmed)
                 "wireguard", "wg" -> parseWireGuard(trimmed)
+                "socks5", "socks" -> parseSocks5(trimmed)
+                "http-proxy", "https-proxy", "http", "https" -> parseHttpProxy(trimmed, scheme)
+                "ssh" -> parseSsh(trimmed)
                 else -> throw IllegalArgumentException("Unsupported URI scheme: ${scheme.ifBlank { "unknown" }}")
             }
         }
@@ -106,7 +109,8 @@ object ServerUriParser {
                 grpcServiceName = grpcService,
             )
         } else {
-            require(transportType.isEmpty() || transportType == "ws" || transportType == "tcp") {
+            val isHttpUpgrade = transportType == "httpupgrade"
+            require(transportType.isEmpty() || transportType == "ws" || transportType == "tcp" || isHttpUpgrade) {
                 "Unsupported VLESS transport: $transportType"
             }
             val wsHost = params["host"].orEmpty().ifBlank { sni }
@@ -123,6 +127,7 @@ object ServerUriParser {
                 fingerprint = fp,
                 wsPath = if (wsPath.startsWith("/")) wsPath else "/$wsPath",
                 wsHost = wsHost,
+                httpUpgrade = isHttpUpgrade,
             )
         }
     }
@@ -317,6 +322,83 @@ object ServerUriParser {
             wgAddressV6 = v6,
             wgReserved = if (reserved.size == 3) reserved else emptyList(),
             wgPreset = preset,
+        )
+    }
+
+    private fun parseSocks5(raw: String): CustomServerNode {
+        val uri = parseGenericUri(raw)
+        val host = stripBrackets(requireHost(uri))
+        val port = if (uri.port > 0) uri.port else 1080
+        val rawUser = uri.rawUserInfo.orEmpty()
+        val creds =
+            if (rawUser.isBlank()) {
+                ""
+            } else {
+                val decoded = decode(rawUser).trim()
+                if (decoded.contains(':')) {
+                    decoded
+                } else {
+                    decodeBase64Flexible(decoded)?.takeIf { it.contains(':') } ?: decoded
+                }
+            }
+        val name = fragmentName(uri, "SOCKS5 $host")
+        val id = stableId("socks", "$host:$port:$name")
+        return CustomServerNode(
+            id = id,
+            name = name,
+            protocol = ServerProtocol.SOCKS5,
+            server = host,
+            port = port,
+            region = inferRegion("$name $host"),
+            uuidOrPassword = creds,
+        )
+    }
+
+    private fun parseHttpProxy(
+        raw: String,
+        scheme: String,
+    ): CustomServerNode {
+        val uri = parseGenericUri(raw)
+        val isExplicitProxy = scheme == "http-proxy" || scheme == "https-proxy"
+        val isTls = scheme == "https" || scheme == "https-proxy"
+        val rawUser = uri.rawUserInfo.orEmpty()
+        if (!isExplicitProxy && rawUser.isBlank()) {
+            throw IllegalArgumentException("Plain web URL rejected; use http-proxy://, https-proxy:// or include user:pass@")
+        }
+        val host = stripBrackets(requireHost(uri))
+        val port = if (uri.port > 0) uri.port else if (isTls) 443 else 8080
+        val creds = if (rawUser.isBlank()) "" else decode(rawUser).trim()
+        val name = fragmentName(uri, "${if (isTls) "HTTPS" else "HTTP"} $host")
+        val id = stableId("http", "$host:$port:$name")
+        return CustomServerNode(
+            id = id,
+            name = name,
+            protocol = ServerProtocol.HTTP_PROXY,
+            server = host,
+            port = port,
+            region = inferRegion("$name $host"),
+            uuidOrPassword = creds,
+            sni = if (isTls) host else "",
+        )
+    }
+
+    private fun parseSsh(raw: String): CustomServerNode {
+        val uri = parseGenericUri(raw)
+        val creds = decode(uri.rawUserInfo.orEmpty()).trim()
+        val sep = creds.indexOf(':')
+        require(sep > 0 && sep < creds.length - 1) { "SSH credentials must be user:password" }
+        val host = stripBrackets(requireHost(uri))
+        val port = if (uri.port > 0) uri.port else 22
+        val name = fragmentName(uri, "SSH $host")
+        val id = stableId("ssh", "$host:$port:$name")
+        return CustomServerNode(
+            id = id,
+            name = name,
+            protocol = ServerProtocol.SSH,
+            server = host,
+            port = port,
+            region = inferRegion("$name $host"),
+            uuidOrPassword = creds,
         )
     }
 

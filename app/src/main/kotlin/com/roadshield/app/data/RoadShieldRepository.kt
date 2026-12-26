@@ -609,6 +609,43 @@ class RoadShieldRepository(
             }
         }
 
+        // Multi-node auto pool: prefer verified custom nodes (and respect cloudflareFreeMode).
+        val activeNodes =
+            profile
+                .activeCustomServers()
+                .filterNot { node -> quarantined.any { it.startsWith(node.server, ignoreCase = true) } }
+                .sortedWith(
+                    compareByDescending<CustomServerNode> { it.verifiedHf || it.verifiedClaude }
+                        .thenByDescending { it.qualityScore }
+                        .thenBy { if (it.lastLatencyMs > 0) it.lastLatencyMs else Long.MAX_VALUE },
+                )
+        val useCustomPool =
+            activeNodes.isNotEmpty() &&
+                (profile.cloudflareFreeMode || profile.preferredServerTag.isBlank() || profile.preferredServerTag == "auto")
+        if (useCustomPool) {
+            for (node in activeNodes.take(5)) {
+                val st = probeCustomServer(node, 1600)
+                if (st.reachable) {
+                    val label =
+                        if (activeNodes.size > 1) {
+                            "Авто (${activeNodes.size} узлов) • ${node.name} (${node.protocol.badge})"
+                        } else {
+                            "${node.name} (${node.protocol.badge})"
+                        }
+                    return ConnectSelection(label, OutboundChannel.PRIMARY_AUTO, "", st.latencyMs, false)
+                }
+            }
+            if (profile.cloudflareFreeMode) {
+                return ConnectSelection(
+                    label = "Без Cloudflare • Авто (${activeNodes.size} узлов)",
+                    channel = OutboundChannel.PRIMARY_AUTO,
+                    preferredTag = "",
+                    latencyMs = null,
+                    udpBlocked = false,
+                )
+            }
+        }
+
         val probe =
             ChannelProbe { endpoint, timeoutMs ->
                 val result =
@@ -936,6 +973,37 @@ class RoadShieldRepository(
         updateProfile { it.copy(darkTheme = enabled) }
     }
 
+    fun setTransitMode(enabled: Boolean) {
+        updateProfile { it.copy(transitMode = enabled) }
+        _message.value = if (enabled) "Режим поезда включён (переключение 45 с)" else "Режим поезда выключен (3 мин)"
+    }
+
+    fun setCloudflareFreeMode(enabled: Boolean) {
+        updateProfile { it.copy(cloudflareFreeMode = enabled) }
+        _message.value =
+            if (enabled) {
+                "Режим «Без Cloudflare» включён (только независимые узлы)"
+            } else {
+                "Cloudflare/WARP возвращены в автопул"
+            }
+    }
+
+    fun setBypassPack(
+        pack: String,
+        enabled: Boolean,
+    ) {
+        updateProfile { p ->
+            when (pack) {
+                "ai_extended" -> p.copy(bypassAiExtended = enabled)
+                "dev_cloud" -> p.copy(bypassDevCloud = enabled)
+                "productivity" -> p.copy(bypassProductivity = enabled)
+                "social_comm" -> p.copy(bypassSocialComm = enabled)
+                "media_travel" -> p.copy(bypassMediaTravel = enabled)
+                else -> p
+            }
+        }
+    }
+
     fun applyRecommendedExclusions(packages: List<String>) {
         if (packages.isEmpty()) {
             _message.value = "Рекомендуемые приложения не найдены"
@@ -1120,7 +1188,7 @@ class RoadShieldRepository(
         feedIds: List<String>,
         customSubUrl: String = "",
         dpiResistantOnly: Boolean = true,
-        maxKeep: Int = 10,
+        maxKeep: Int = 12,
     ) {
         scope.launch {
             _busy.value = true
@@ -1168,13 +1236,16 @@ class RoadShieldRepository(
                         .build()
                 val candidates = mutableListOf<CustomServerNode>()
                 val seenHostPort = mutableSetOf<String>()
+                val perFeedCap = (80 / sources.size.coerceAtLeast(1)).coerceIn(8, 20)
                 for ((feedId, url) in sources) {
+                    if (candidates.size >= 96) break
+                    var addedForFeed = 0
                     runCatching {
                         val req =
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/1.3.0")
+                                .header("User-Agent", "RoadShield/1.4.1")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use
@@ -1194,8 +1265,9 @@ class RoadShieldRepository(
                                             sourceFeed = feedId,
                                             fingerprint = com.roadshield.core.network.model.sanitizeUtlsFingerprint(node.fingerprint),
                                         )
+                                    addedForFeed++
                                 }
-                                if (candidates.size >= 64) break
+                                if (addedForFeed >= perFeedCap || candidates.size >= 96) break
                             }
                         }
                     }.onFailure { log("feed fetch failed ($feedId: ${it.javaClass.simpleName})") }
@@ -1203,31 +1275,50 @@ class RoadShieldRepository(
                 if (candidates.isEmpty()) return@withContext emptyList<Pair<CustomServerNode, ServerProbeStatus>>()
                 val sem = kotlinx.coroutines.sync.Semaphore(16)
                 coroutineScope {
-                    candidates
-                        .take(64)
-                        .map { node ->
-                            async {
-                                sem.acquire()
-                                try {
-                                    val st = probeCustomServer(node, 1800)
-                                    if (st.reachable) {
-                                        val scored =
-                                            node.copy(
-                                                qualityScore = ServerQualityScorer.score(node, st.latencyMs),
-                                                lastLatencyMs = st.latencyMs,
-                                            )
-                                        scored to st
-                                    } else {
-                                        null
+                    val alive =
+                        candidates
+                            .take(96)
+                            .map { node ->
+                                async {
+                                    sem.acquire()
+                                    try {
+                                        val st = probeCustomServer(node, 1800)
+                                        if (st.reachable) {
+                                            val scored =
+                                                node.copy(
+                                                    qualityScore = ServerQualityScorer.score(node, st.latencyMs),
+                                                    lastLatencyMs = st.latencyMs,
+                                                )
+                                            scored to st
+                                        } else {
+                                            null
+                                        }
+                                    } finally {
+                                        sem.release()
                                     }
-                                } finally {
-                                    sem.release()
                                 }
-                            }
-                        }.awaitAll()
-                        .filterNotNull()
-                        .sortedWith(compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> { it.first.qualityScore }.thenBy { it.second.latencyMs })
-                        .take(maxKeep.coerceIn(1, 20))
+                            }.awaitAll()
+                            .filterNotNull()
+                            .sortedWith(compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> { it.first.qualityScore }.thenBy { it.second.latencyMs })
+                    val limit = maxKeep.coerceIn(1, 20)
+                    val selected = mutableListOf<Pair<CustomServerNode, ServerProbeStatus>>()
+                    val bucketCounts = mutableMapOf<String, Int>()
+                    val overflow = mutableListOf<Pair<CustomServerNode, ServerProbeStatus>>()
+                    for (pair in alive) {
+                        val key = "${pair.first.sourceFeed}:${pair.first.protocol.badge}"
+                        val cnt = bucketCounts.getOrDefault(key, 0)
+                        if (cnt < 2 && selected.size < limit) {
+                            bucketCounts[key] = cnt + 1
+                            selected += pair
+                        } else {
+                            overflow += pair
+                        }
+                    }
+                    for (pair in overflow) {
+                        if (selected.size >= limit) break
+                        selected += pair
+                    }
+                    selected.sortedWith(compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> { it.first.qualityScore }.thenBy { it.second.latencyMs })
                 }
             }
 
@@ -1329,10 +1420,41 @@ class RoadShieldRepository(
         timeoutMs: Int,
     ): ServerProbeStatus =
         when (node.protocol) {
-            ServerProtocol.HYSTERIA2, ServerProtocol.TUIC, ServerProtocol.WIREGUARD ->
+            ServerProtocol.WIREGUARD ->
                 probeUdpWarp(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
+            ServerProtocol.HYSTERIA2, ServerProtocol.TUIC ->
+                probeUdpQuic(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
             else -> probeTcpHost(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
         }
+
+    private fun probeUdpQuic(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+    ): ServerProbeStatus {
+        val started = System.nanoTime()
+        return try {
+            java.net.DatagramSocket().use { socket ->
+                socket.soTimeout = timeoutMs.coerceIn(300, 3000)
+                val addr = java.net.InetAddress.getByName(host)
+                val packet = ByteArray(1200)
+                // RFC 9000 §14.1 Long Header with Version 0 to trigger Version Negotiation.
+                packet[0] = 0xC0.toByte()
+                packet[5] = 8
+                byteArrayOf(0x52, 0x53, 0x31, 0x34, 0x01, 0x02, 0x03, 0x04).copyInto(packet, 6)
+                packet[14] = 8
+                byteArrayOf(0x04, 0x03, 0x02, 0x01, 0x34, 0x31, 0x53, 0x52).copyInto(packet, 15)
+                socket.send(java.net.DatagramPacket(packet, packet.size, addr, port))
+                val respBuf = ByteArray(2048)
+                val resp = java.net.DatagramPacket(respBuf, respBuf.size)
+                socket.receive(resp)
+                val latency = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                ServerProbeStatus(tag = "$host:$port", reachable = resp.length > 0, latencyMs = latency, detail = "$latency мс (QUIC)")
+            }
+        } catch (_: Exception) {
+            ServerProbeStatus(tag = "$host:$port", reachable = false, latencyMs = -1L, detail = "QUIC/UDP недоступен")
+        }
+    }
 
     private fun probeTcpHost(
         host: String,

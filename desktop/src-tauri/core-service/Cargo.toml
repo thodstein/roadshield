@@ -1,6 +1,6 @@
 [package]
 name = "roadshield-core-service"
-version = "1.3.1"
+version = "1.4.1"
 description = "RoadShieldCoreService - Windows SCM service hosting local Named Pipe IPC and sing-box TUN"
 authors = ["RoadShield"]
 edition = "2021"

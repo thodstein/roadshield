@@ -242,4 +242,76 @@ class ServerUriParserTest {
         assertEquals("non-worker-auto-out", byTag.getValue("youtube-out")["default"]!!.jsonPrimitive.content)
         assertEquals("non-worker-auto-out", byTag.getValue("huggingface-out")["default"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun `parses socks5 http ssh httpupgrade and enforces transit cloudflare-free and extended packs`() {
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val socks = ServerUriParser.parse("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS").getOrThrow()
+        assertEquals(ServerProtocol.SOCKS5, socks.protocol)
+        assertEquals("FI", socks.region)
+
+        val httpsProxy = ServerUriParser.parse("https-proxy://bob:pass1@198.51.100.52:443#NL%20HTTPS").getOrThrow()
+        assertEquals(ServerProtocol.HTTP_PROXY, httpsProxy.protocol)
+        assertEquals("198.51.100.52", httpsProxy.sni)
+        assertTrue(ServerUriParser.parse("https://example.com/page").isFailure)
+
+        val ssh = ServerUriParser.parse("ssh://tunnel:pw99@198.51.100.53:22#DE%20SSH").getOrThrow()
+        assertEquals(ServerProtocol.SSH, ssh.protocol)
+        assertTrue(ServerQualityScorer.isDpiResistant(ServerProtocol.SSH))
+
+        val hu =
+            ServerUriParser
+                .parse("vless://$id@198.51.100.54:443?security=tls&type=httpupgrade&path=/up&host=cdn.example.com&sni=cdn.example.com#HU")
+                .getOrThrow()
+        assertEquals(ServerProtocol.VLESS_WS, hu.protocol)
+        assertTrue(hu.httpUpgrade)
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "${"A".repeat(43)}=", ipv6Address = "2606:4700:110:8a36:df92:102a:9602:fa18"),
+                worker =
+                    WorkerConfig(
+                        server = "103.31.4.1",
+                        uuid = id,
+                        domain = "worker.example.com",
+                        proxyIp = "203.0.113.10",
+                    ),
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(socks, httpsProxy, ssh, hu),
+                transitMode = true,
+                cloudflareFreeMode = true,
+            )
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
+
+        val primary = byTag.getValue("primary-auto-out")
+        assertEquals("45s", primary["interval"]!!.jsonPrimitive.content)
+        val primaryMembers = primary["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(primaryMembers.none { it == "warp-amnezia-out" || it.startsWith("cf-worker-") })
+
+        val huOb = byTag.getValue(hu.outboundTag)
+        assertEquals("httpupgrade", huOb["transport"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("socks", byTag.getValue(socks.outboundTag)["type"]!!.jsonPrimitive.content)
+        assertEquals("http", byTag.getValue(httpsProxy.outboundTag)["type"]!!.jsonPrimitive.content)
+        assertEquals("ssh", byTag.getValue(ssh.outboundTag)["type"]!!.jsonPrimitive.content)
+
+        // media-travel-out invariant: never uses Cloudflare Worker or primary-auto-out.
+        val mediaMembers = byTag.getValue("media-travel-out")["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue(mediaMembers.none { it.startsWith("cf-worker-") || it == "primary-auto-out" })
+
+        val rules = root["route"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(rules.any { it["outbound"]?.jsonPrimitive?.content == "dev-cloud-out" })
+        assertTrue(rules.any { it["outbound"]?.jsonPrimitive?.content == "media-travel-out" })
+        assertTrue(
+            rules.any {
+                it["domain_suffix"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "perplexity.ai" } == true &&
+                    it["outbound"]?.jsonPrimitive?.content == "ai-general-out"
+            },
+        )
+        // Base Google services stay direct in smart mode.
+        assertTrue(rules.none { it["domain_suffix"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "google.com" } == true })
+        assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.any { it.id == "igareck-white-cidr" })
+        assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.any { it.host == "dns.comss.one" })
+    }
 }

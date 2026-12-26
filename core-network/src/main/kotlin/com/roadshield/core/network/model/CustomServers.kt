@@ -14,6 +14,9 @@ enum class ServerProtocol(
     TROJAN("Trojan", "TROJAN"),
     SHADOWSOCKS("Shadowsocks", "SS"),
     WIREGUARD("WireGuard / AWG", "WG"),
+    SOCKS5("SOCKS5 Proxy", "SOCKS5"),
+    HTTP_PROXY("HTTPS / HTTP Proxy", "HTTP"),
+    SSH("SSH Tunnel", "SSH"),
 }
 
 /**
@@ -47,6 +50,7 @@ data class CustomServerNode(
     val obfsType: String = "",
     val obfsPassword: String = "",
     val grpcServiceName: String = "",
+    val httpUpgrade: Boolean = false,
     val congestionControl: String = "bbr",
     val ssMethod: String = "",
     val wgPrivateKey: String = "",
@@ -126,6 +130,17 @@ data class CustomServerNode(
                 }
                 wgPreset?.let { problems += it.validate() }
             }
+            ServerProtocol.SOCKS5, ServerProtocol.HTTP_PROXY -> {
+                if (uuidOrPassword.isNotBlank() && !uuidOrPassword.contains(':')) {
+                    problems += "${protocol.badge} credentials must be user:password or empty"
+                }
+            }
+            ServerProtocol.SSH -> {
+                val parts = uuidOrPassword.split(":", limit = 2)
+                if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+                    problems += "SSH credentials must be user:password"
+                }
+            }
         }
         return problems
     }
@@ -180,6 +195,7 @@ object ServerQualityScorer {
                 ServerProtocol.TUIC,
                 ServerProtocol.WIREGUARD,
                 ServerProtocol.TROJAN,
+                ServerProtocol.SSH,
             )
 
     fun score(
@@ -192,8 +208,11 @@ object ServerQualityScorer {
                 ServerProtocol.HYSTERIA2 -> 42
                 ServerProtocol.TUIC -> 42
                 ServerProtocol.WIREGUARD -> 40
+                ServerProtocol.SSH -> 38
                 ServerProtocol.TROJAN -> 34
+                ServerProtocol.HTTP_PROXY -> 28
                 ServerProtocol.VLESS_WS -> 26
+                ServerProtocol.SOCKS5 -> 24
                 ServerProtocol.SHADOWSOCKS -> 18
             }
         if (node.protocol == ServerProtocol.VLESS_REALITY && node.flow.contains("vision", ignoreCase = true)) {
@@ -262,6 +281,8 @@ object CleanServerCatalog {
 
     val CLEAN_SMART_DNS_PRESETS: List<SmartDnsPreset> =
         listOf(
+            SmartDnsPreset("dns.comss.one", "Comss Smart DNS (AI Unblock)", "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare"),
+            SmartDnsPreset("unfiltered.adguard-dns.com", "AdGuard Unfiltered DoH", "Чистый независимый резолвер без фильтрации"),
             SmartDnsPreset("dns.google", "Google DoH", "Стабильный глобальный DoH"),
             SmartDnsPreset("1.1.1.1", "Cloudflare DoH", "Быстрый anycast DNS"),
             SmartDnsPreset("dns.quad9.net", "Quad9 DoH", "Фильтрация вредоносных доменов"),
@@ -272,6 +293,14 @@ object CleanServerCatalog {
     /** Curated anti-DPI subscription feeds (public HTTPS URLs only, zero hardcoded secrets). */
     val SUBSCRIPTION_SOURCES: List<SubscriptionSourcePreset> =
         listOf(
+            SubscriptionSourcePreset(
+                id = "igareck-white-cidr",
+                name = "Белые списки RU (Поезда/Моб.)",
+                region = "RU-TRAIN",
+                url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-checked.txt",
+                description = "Проверенные узлы под белые списки мобильных сетей и поездов",
+                protocols = "REALITY / WHITE-LIST",
+            ),
             SubscriptionSourcePreset(
                 id = "igareck-black",
                 name = "Anti-DPI Reality (RU)",
@@ -287,6 +316,14 @@ object CleanServerCatalog {
                 url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
                 description = "Мобильный обход белых списков (Reality + Hysteria2)",
                 protocols = "REALITY / HY2",
+            ),
+            SubscriptionSourcePreset(
+                id = "igareck-multi-all",
+                name = "Мульти-протокол Anti-DPI",
+                region = "EU/GLOBAL",
+                url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_SS+All_RUS.txt",
+                description = "Резервный микс Reality, Hysteria2 и Trojan без Cloudflare",
+                protocols = "REALITY / HY2 / TROJAN",
             ),
             SubscriptionSourcePreset(
                 id = "zieng-universal",
@@ -311,6 +348,14 @@ object CleanServerCatalog {
                 url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
                 description = "Сборник VLESS Reality (TCP/gRPC) и Hysteria2",
                 protocols = "REALITY / HY2",
+            ),
+            SubscriptionSourcePreset(
+                id = "barry-far-trojan",
+                name = "Trojan TLS (без Cloudflare)",
+                region = "GLOBAL",
+                url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+                description = "Большой пул Trojan TLS напрямую без Workers",
+                protocols = "TROJAN TLS",
             ),
         )
 

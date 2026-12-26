@@ -160,9 +160,15 @@ class SingboxConfigGenerator(
                 add(
                     buildJsonObject {
                         putJsonArray("domain_suffix") {
-                            (ServiceDomains.DNS_PROXY_DOMAINS + ServiceDomains.HUGGINGFACE_DOMAINS)
-                                .distinct()
-                                .forEach { add(it) }
+                            buildList {
+                                addAll(ServiceDomains.DNS_PROXY_DOMAINS)
+                                addAll(ServiceDomains.HUGGINGFACE_DOMAINS)
+                                if (profile.bypassAiExtended) addAll(ServiceDomains.AI_EXTENDED_DOMAINS)
+                                if (profile.bypassDevCloud) addAll(ServiceDomains.DEV_CLOUD_DOMAINS)
+                                if (profile.bypassProductivity) addAll(ServiceDomains.PRODUCTIVITY_DOMAINS)
+                                if (profile.bypassSocialComm) addAll(ServiceDomains.SOCIAL_COMM_DOMAINS)
+                                if (profile.bypassMediaTravel) addAll(ServiceDomains.MEDIA_TRAVEL_DOMAINS)
+                            }.distinct().forEach { add(it) }
                         }
                         put("server", "dns-proxy")
                     },
@@ -269,6 +275,58 @@ class SingboxConfigGenerator(
                             ),
                     ),
                 )
+                val hasNonWorkerAutoForRoute =
+                    run {
+                        val customCount = profile.activeCustomServers().size
+                        val nonWorkerCount =
+                            if (profile.cloudflareFreeMode && customCount > 0) {
+                                customCount
+                            } else {
+                                customCount + if (profile.hasValidWarp()) 1 else 0
+                            }
+                        nonWorkerCount >= 2
+                    }
+                val nonWorkerPreferredTag = if (hasNonWorkerAutoForRoute) "non-worker-auto-out" else "primary-auto-out"
+                if (profile.bypassAiExtended) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { ServiceDomains.AI_EXTENDED_DOMAINS.forEach { add(it) } }
+                            put("outbound", "ai-general-out")
+                        },
+                    )
+                }
+                if (profile.bypassDevCloud) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { ServiceDomains.DEV_CLOUD_DOMAINS.forEach { add(it) } }
+                            put("outbound", "dev-cloud-out")
+                        },
+                    )
+                }
+                if (profile.bypassProductivity) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { ServiceDomains.PRODUCTIVITY_DOMAINS.forEach { add(it) } }
+                            put("outbound", "primary-auto-out")
+                        },
+                    )
+                }
+                if (profile.bypassSocialComm) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { ServiceDomains.SOCIAL_COMM_DOMAINS.forEach { add(it) } }
+                            put("outbound", nonWorkerPreferredTag)
+                        },
+                    )
+                }
+                if (profile.bypassMediaTravel) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") { ServiceDomains.MEDIA_TRAVEL_DOMAINS.forEach { add(it) } }
+                            put("outbound", "media-travel-out")
+                        },
+                    )
+                }
 
                 val customProxy = profile.customDomains.filter { it.route == DomainRoute.PROXY }.map { it.domain }
                 if (customProxy.isNotEmpty()) {
@@ -335,11 +393,16 @@ class SingboxConfigGenerator(
                     if (hasWarp) add(warpTag)
                     addAll(workerTags)
                 }
+            val cfFreeActive = profile.cloudflareFreeMode && customNonWgTags.isNotEmpty()
+            val urltestBaseTags = if (cfFreeActive) customNonWgTags else allProxyTags
             val nonWorkerTags =
                 buildList {
                     addAll(customNonWgTags)
-                    if (hasWarp) add(warpTag)
+                    if (!cfFreeActive && hasWarp) add(warpTag)
                 }
+
+            val urltestInterval = if (profile.transitMode) "45s" else "3m"
+            val urltestTolerance = if (profile.transitMode) 100 else 150
 
             val preferredTag =
                 profile.preferredServerTag
@@ -347,10 +410,10 @@ class SingboxConfigGenerator(
             val autoDefaultTag = preferredTag ?: primaryTag
 
             val urltestCandidates =
-                if (preferredTag != null) {
-                    listOf(preferredTag) + allProxyTags.filterNot { it == preferredTag }
+                if (preferredTag != null && preferredTag in urltestBaseTags) {
+                    listOf(preferredTag) + urltestBaseTags.filterNot { it == preferredTag }
                 } else {
-                    allProxyTags
+                    urltestBaseTags
                 }
 
             add(
@@ -359,8 +422,8 @@ class SingboxConfigGenerator(
                     put("tag", primaryTag)
                     putJsonArray("outbounds") { urltestCandidates.forEach { add(it) } }
                     put("url", "https://detectportal.firefox.com/canonical.html")
-                    put("interval", "3m")
-                    put("tolerance", 150)
+                    put("interval", urltestInterval)
+                    put("tolerance", urltestTolerance)
                     put("interrupt_exist_connections", false)
                 },
             )
@@ -387,6 +450,7 @@ class SingboxConfigGenerator(
             val claudeDefault =
                 when {
                     preferredTag != null && preferredTag in allProxyTags -> preferredTag
+                    cfFreeActive -> primaryTag
                     profile.claudeChannel != OutboundChannel.WORKER && profile.claudeChannel.outboundTag in allProxyTags ->
                         profile.claudeChannel.outboundTag
                     customServers.isNotEmpty() || allProxyTags.size >= 2 -> primaryTag
@@ -435,8 +499,8 @@ class SingboxConfigGenerator(
                         put("tag", nonWorkerAutoTag)
                         putJsonArray("outbounds") { nonWorkerTags.forEach { add(it) } }
                         put("url", "https://detectportal.firefox.com/canonical.html")
-                        put("interval", "3m")
-                        put("tolerance", 150)
+                        put("interval", urltestInterval)
+                        put("tolerance", urltestTolerance)
                         put("interrupt_exist_connections", false)
                     },
                 )
@@ -494,6 +558,49 @@ class SingboxConfigGenerator(
                     putJsonArray("outbounds") { youtubeChoices.forEach { add(it) } }
                     put("default", youtubeDefault)
                     put("interrupt_exist_connections", true)
+                },
+            )
+
+            // Dev/Cloud selector: prefer non-Worker nodes for large git/docker/IDE downloads.
+            val devChoices =
+                buildList {
+                    if (hasNonWorkerAuto) add(nonWorkerAutoTag)
+                    add(primaryTag)
+                    addAll(nonWorkerTags)
+                    addAll(workerTags)
+                    add(directTag)
+                }.distinct()
+            val devDefault = if (hasNonWorkerAuto) nonWorkerAutoTag else primaryTag
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "dev-cloud-out")
+                    putJsonArray("outbounds") { devChoices.forEach { add(it) } }
+                    put("default", devDefault)
+                    put("interrupt_exist_connections", false)
+                },
+            )
+
+            // Media/Travel invariant: NEVER route streaming/travel/gaming through Cloudflare Worker.
+            val mediaChoices =
+                buildList {
+                    if (hasNonWorkerAuto) add(nonWorkerAutoTag)
+                    addAll(nonWorkerTags)
+                    add(directTag)
+                }.distinct()
+            val mediaDefault =
+                when {
+                    hasNonWorkerAuto -> nonWorkerAutoTag
+                    nonWorkerTags.isNotEmpty() -> nonWorkerTags.first()
+                    else -> directTag
+                }
+            add(
+                buildJsonObject {
+                    put("type", "selector")
+                    put("tag", "media-travel-out")
+                    putJsonArray("outbounds") { mediaChoices.forEach { add(it) } }
+                    put("default", mediaDefault)
+                    put("interrupt_exist_connections", false)
                 },
             )
 
@@ -640,11 +747,19 @@ class SingboxConfigGenerator(
                             put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))
                         }
                     }
-                    putJsonObject("transport") {
-                        put("type", "ws")
-                        put("path", node.wsPath.ifBlank { "/" })
-                        putJsonObject("headers") {
-                            put("Host", node.wsHost.ifBlank { sniHost })
+                    if (node.httpUpgrade) {
+                        putJsonObject("transport") {
+                            put("type", "httpupgrade")
+                            put("path", node.wsPath.ifBlank { "/" })
+                            put("host", node.wsHost.ifBlank { sniHost })
+                        }
+                    } else {
+                        putJsonObject("transport") {
+                            put("type", "ws")
+                            put("path", node.wsPath.ifBlank { "/" })
+                            putJsonObject("headers") {
+                                put("Host", node.wsHost.ifBlank { sniHost })
+                            }
                         }
                     }
                 }
@@ -747,6 +862,50 @@ class SingboxConfigGenerator(
                         put("h4", preset.h4)
                     }
                 }
+            ServerProtocol.SOCKS5 -> {
+                val parts = node.uuidOrPassword.split(":", limit = 2)
+                buildJsonObject {
+                    put("type", "socks")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("version", "5")
+                    if (parts.size == 2 && parts[0].isNotBlank()) {
+                        put("username", parts[0].trim())
+                        put("password", parts[1])
+                    }
+                }
+            }
+            ServerProtocol.HTTP_PROXY -> {
+                val parts = node.uuidOrPassword.split(":", limit = 2)
+                buildJsonObject {
+                    put("type", "http")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    if (parts.size == 2 && parts[0].isNotBlank()) {
+                        put("username", parts[0].trim())
+                        put("password", parts[1])
+                    }
+                    if (node.sni.isNotBlank()) {
+                        putJsonObject("tls") {
+                            put("enabled", true)
+                            put("server_name", node.sni)
+                        }
+                    }
+                }
+            }
+            ServerProtocol.SSH -> {
+                val parts = node.uuidOrPassword.split(":", limit = 2)
+                buildJsonObject {
+                    put("type", "ssh")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("user", parts.getOrNull(0).orEmpty().trim())
+                    put("password", parts.getOrNull(1).orEmpty().trim())
+                }
+            }
         }
 
     private fun buildConfig(profile: RoadShieldProfile): JsonObject =

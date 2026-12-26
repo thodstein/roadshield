@@ -80,9 +80,9 @@ class ServiceHealthCheckerTest {
                 response(200, 90)
             }
         val results = checker.checkAll()
-        assertEquals(6, results.size)
+        assertEquals(8, results.size)
         assertEquals(TargetService.entries.toSet(), results.map { it.service }.toSet())
-        assertEquals(6, requested.size)
+        assertEquals(8, requested.size)
         assertTrue(results.all { it.status == HealthStatus.GREEN })
     }
 

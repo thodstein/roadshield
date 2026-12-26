@@ -22,6 +22,9 @@ pub enum ServerProtocol {
     Trojan,
     Shadowsocks,
     Wireguard,
+    Socks5,
+    HttpProxy,
+    Ssh,
 }
 
 impl ServerProtocol {
@@ -34,6 +37,9 @@ impl ServerProtocol {
             Self::Trojan => "TROJAN",
             Self::Shadowsocks => "SS",
             Self::Wireguard => "WG",
+            Self::Socks5 => "SOCKS5",
+            Self::HttpProxy => "HTTP",
+            Self::Ssh => "SSH",
         }
     }
 }
@@ -80,6 +86,8 @@ pub struct CustomServerNode {
     pub obfs_password: String,
     #[serde(default)]
     pub grpc_service_name: String,
+    #[serde(default)]
+    pub http_upgrade: bool,
     #[serde(default)]
     pub congestion_control: String,
     #[serde(default)]
@@ -204,6 +212,19 @@ impl CustomServerNode {
                     return Err("WireGuard local address is empty".into());
                 }
             }
+            ServerProtocol::Socks5 | ServerProtocol::HttpProxy => {
+                if !self.uuid_or_password.is_empty() && !self.uuid_or_password.contains(':') {
+                    return Err(format!("{} credentials must be user:password or empty", self.protocol.badge()));
+                }
+            }
+            ServerProtocol::Ssh => {
+                let Some((user, pass)) = self.uuid_or_password.split_once(':') else {
+                    return Err("SSH credentials must be user:password".into());
+                };
+                if user.trim().is_empty() || pass.trim().is_empty() {
+                    return Err("SSH user/password is empty".into());
+                }
+            }
         }
         Ok(())
     }
@@ -324,6 +345,16 @@ pub const CLEAN_CLOUDFLARE_EDGE_IPS: &[&str] = &[
 
 pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
     SmartDnsPreset {
+        host: "dns.comss.one",
+        title: "Comss Smart DNS (AI Unblock)",
+        description: "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare",
+    },
+    SmartDnsPreset {
+        host: "unfiltered.adguard-dns.com",
+        title: "AdGuard Unfiltered DoH",
+        description: "Чистый независимый резолвер без фильтрации",
+    },
+    SmartDnsPreset {
         host: "dns.google",
         title: "Google DoH",
         description: "Стабильный глобальный DoH",
@@ -352,6 +383,14 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
 
 pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
     SubscriptionSourcePreset {
+        id: "igareck-white-cidr",
+        name: "Белые списки RU (Поезда/Моб.)",
+        region: "RU-TRAIN",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-checked.txt",
+        description: "Проверенные узлы под белые списки мобильных сетей и поездов",
+        protocols: "REALITY / WHITE-LIST",
+    },
+    SubscriptionSourcePreset {
         id: "igareck-black",
         name: "Anti-DPI Reality (RU)",
         region: "EU/GLOBAL",
@@ -366,6 +405,14 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
         description: "Мобильный обход белых списков (Reality + Hysteria2)",
         protocols: "REALITY / HY2",
+    },
+    SubscriptionSourcePreset {
+        id: "igareck-multi-all",
+        name: "Мульти-протокол Anti-DPI",
+        region: "EU/GLOBAL",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_SS+All_RUS.txt",
+        description: "Резервный микс Reality, Hysteria2 и Trojan без Cloudflare",
+        protocols: "REALITY / HY2 / TROJAN",
     },
     SubscriptionSourcePreset {
         id: "zieng-universal",
@@ -391,6 +438,14 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         description: "Сборник VLESS Reality (TCP/gRPC) и Hysteria2",
         protocols: "REALITY / HY2",
     },
+    SubscriptionSourcePreset {
+        id: "barry-far-trojan",
+        name: "Trojan TLS (без Cloudflare)",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+        description: "Большой пул Trojan TLS напрямую без Workers",
+        protocols: "TROJAN TLS",
+    },
 ];
 
 pub fn find_relay(id: &str) -> Option<&'static CleanRelayPreset> {
@@ -409,6 +464,7 @@ pub fn is_dpi_resistant(protocol: &ServerProtocol) -> bool {
             | ServerProtocol::Tuic
             | ServerProtocol::Wireguard
             | ServerProtocol::Trojan
+            | ServerProtocol::Ssh
     )
 }
 
@@ -418,8 +474,11 @@ pub fn score_node(node: &CustomServerNode, rtt_ms: i64) -> u8 {
         ServerProtocol::Hysteria2 => 42,
         ServerProtocol::Tuic => 42,
         ServerProtocol::Wireguard => 40,
+        ServerProtocol::Ssh => 38,
         ServerProtocol::Trojan => 34,
+        ServerProtocol::HttpProxy => 28,
         ServerProtocol::VlessWs => 26,
+        ServerProtocol::Socks5 => 24,
         ServerProtocol::Shadowsocks => 18,
     };
     if node.protocol == ServerProtocol::VlessReality
@@ -629,6 +688,66 @@ pub fn probe_udp_wg(host: &str, port: u16, timeout_ms: u64) -> ServerPing {
     }
 }
 
+pub fn build_quic_probe_packet() -> [u8; 1200] {
+    let mut packet = [0u8; 1200];
+    // RFC 9000 §14.1 Long Header with Version 0 to elicit a Version Negotiation response.
+    packet[0] = 0xC0;
+    packet[5] = 8; // DCID length
+    packet[6..14].copy_from_slice(&[0x52, 0x53, 0x31, 0x34, 0x01, 0x02, 0x03, 0x04]);
+    packet[14] = 8; // SCID length
+    packet[15..23].copy_from_slice(&[0x04, 0x03, 0x02, 0x01, 0x34, 0x31, 0x53, 0x52]);
+    packet
+}
+
+pub fn probe_udp_quic(host: &str, port: u16, timeout_ms: u64) -> ServerPing {
+    let target = format!("{host}:{port}");
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return ServerPing {
+            tag: target,
+            reachable: false,
+            latency_ms: -1,
+            detail: "UDP bind failed".into(),
+        };
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(timeout_ms.clamp(300, 3000))));
+    if socket.connect((host, port)).is_err() {
+        return ServerPing {
+            tag: target,
+            reachable: false,
+            latency_ms: -1,
+            detail: "UDP connect failed".into(),
+        };
+    }
+    let packet = build_quic_probe_packet();
+    let started = Instant::now();
+    if socket.send(&packet).is_err() {
+        return ServerPing {
+            tag: target,
+            reachable: false,
+            latency_ms: -1,
+            detail: "UDP send failed".into(),
+        };
+    }
+    let mut buf = [0u8; 2048];
+    match socket.recv(&mut buf) {
+        Ok(len) if len > 0 => {
+            let rtt = started.elapsed().as_millis() as i64;
+            ServerPing {
+                tag: target,
+                reachable: true,
+                latency_ms: rtt,
+                detail: format!("{rtt} мс (QUIC)"),
+            }
+        }
+        _ => ServerPing {
+            tag: target,
+            reachable: false,
+            latency_ms: -1,
+            detail: "QUIC/UDP недоступен".into(),
+        },
+    }
+}
+
 pub fn scan_edge_ips() -> Vec<ServerPing> {
     let mut results = Vec::new();
     std::thread::scope(|scope| {
@@ -659,31 +778,35 @@ pub fn ping_all(
     worker_server: &str,
     custom_servers: &[CustomServerNode],
 ) -> Vec<ServerPing> {
-    let mut tasks: Vec<(String, String, u16, bool)> = Vec::new();
+    let mut tasks: Vec<(String, String, u16, u8)> = Vec::new();
     if !warp_server.trim().is_empty() && !warp_server.contains('<') {
-        tasks.push(("warp-amnezia-out".into(), warp_server.to_string(), warp_port.max(1), true));
+        tasks.push(("warp-amnezia-out".into(), warp_server.to_string(), warp_port.max(1), 1));
     }
     if !worker_server.trim().is_empty() && !worker_server.contains('<') {
-        tasks.push(("cf-worker-vless-out".into(), worker_server.to_string(), 443, false));
+        tasks.push(("cf-worker-vless-out".into(), worker_server.to_string(), 443, 0));
     }
     for relay in CLEAN_RELAYS {
         let (host, port) = split_host_port_default(relay.proxy_ip, 443);
-        tasks.push((relay.outbound_tag.into(), host, port, false));
+        tasks.push((relay.outbound_tag.into(), host, port, 0));
     }
     for node in custom_servers {
-        let is_udp = matches!(node.protocol, ServerProtocol::Hysteria2 | ServerProtocol::Wireguard);
-        tasks.push((node.outbound_tag(), node.server.clone(), node.port, is_udp));
+        let kind = match node.protocol {
+            ServerProtocol::Wireguard => 1,
+            ServerProtocol::Hysteria2 | ServerProtocol::Tuic => 2,
+            _ => 0,
+        };
+        tasks.push((node.outbound_tag(), node.server.clone(), node.port, kind));
     }
     let mut results = Vec::new();
     std::thread::scope(|scope| {
         let handles: Vec<_> = tasks
             .into_iter()
-            .map(|(tag, host, port, is_udp)| {
+            .map(|(tag, host, port, kind)| {
                 scope.spawn(move || {
-                    let mut ping = if is_udp {
-                        probe_udp_wg(&host, port, 1800)
-                    } else {
-                        probe_tcp(&host, port, 2000)
+                    let mut ping = match kind {
+                        1 => probe_udp_wg(&host, port, 1800),
+                        2 => probe_udp_quic(&host, port, 1800),
+                        _ => probe_tcp(&host, port, 2000),
                     };
                     ping.tag = tag;
                     ping
@@ -886,6 +1009,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     obfs_type: String::new(),
                     obfs_password: String::new(),
                     grpc_service_name,
+                    http_upgrade: false,
                     congestion_control: String::new(),
                     ss_method: String::new(),
                     wg_private_key: String::new(),
@@ -905,6 +1029,15 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     source_feed: String::new(),
                 }
             } else {
+                let transport_type = params.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let is_http_upgrade = transport_type == "httpupgrade";
+                if !transport_type.is_empty()
+                    && transport_type != "ws"
+                    && transport_type != "tcp"
+                    && !is_http_upgrade
+                {
+                    return Err(format!("unsupported VLESS transport: {transport_type}"));
+                }
                 let raw_path = params.get("path").cloned().unwrap_or_else(|| "/".into());
                 let ws_path = if raw_path.starts_with('/') { raw_path } else { format!("/{raw_path}") };
                 let ws_host = params.get("host").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| sni.clone());
@@ -928,6 +1061,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     obfs_type: String::new(),
                     obfs_password: String::new(),
                     grpc_service_name: String::new(),
+                    http_upgrade: is_http_upgrade,
                     congestion_control: String::new(),
                     ss_method: String::new(),
                     wg_private_key: String::new(),
@@ -974,6 +1108,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 obfs_type: params.get("obfs").cloned().unwrap_or_default(),
                 obfs_password: params.get("obfs-password").cloned().unwrap_or_default(),
                 grpc_service_name: String::new(),
+                http_upgrade: false,
                 congestion_control: String::new(),
                 ss_method: String::new(),
                 wg_private_key: String::new(),
@@ -1029,6 +1164,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 obfs_type: String::new(),
                 obfs_password: String::new(),
                 grpc_service_name: String::new(),
+                http_upgrade: false,
                 congestion_control: cc,
                 ss_method: String::new(),
                 wg_private_key: String::new(),
@@ -1086,6 +1222,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 obfs_type: String::new(),
                 obfs_password: String::new(),
                 grpc_service_name: String::new(),
+                http_upgrade: false,
                 congestion_control: String::new(),
                 ss_method: String::new(),
                 wg_private_key: String::new(),
@@ -1142,6 +1279,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 obfs_type: String::new(),
                 obfs_password: String::new(),
                 grpc_service_name: String::new(),
+                http_upgrade: false,
                 congestion_control: String::new(),
                 ss_method: method,
                 wg_private_key: String::new(),
@@ -1196,6 +1334,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 obfs_type: String::new(),
                 obfs_password: String::new(),
                 grpc_service_name: String::new(),
+                http_upgrade: false,
                 congestion_control: String::new(),
                 ss_method: String::new(),
                 wg_private_key: private_key,
@@ -1206,6 +1345,170 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 jc: params.get("jc").and_then(|s| s.parse().ok()),
                 jmin: params.get("jmin").and_then(|s| s.parse().ok()),
                 jmax: params.get("jmax").and_then(|s| s.parse().ok()),
+                quality_score: 0,
+                verified_hf: false,
+                verified_claude: false,
+                verified_telegram: false,
+                verified_youtube: false,
+                last_latency_ms: -1,
+                source_feed: String::new(),
+            }
+        }
+        "socks5" | "socks" => {
+            let (creds, host_port) = if let Some((user, hp)) = main.split_once('@') {
+                let decoded = url_decode(user).trim().to_string();
+                let normalized = if decoded.contains(':') {
+                    decoded
+                } else {
+                    decode_base64_flex(&decoded)
+                        .filter(|s| s.contains(':'))
+                        .unwrap_or(decoded)
+                };
+                (normalized, hp)
+            } else {
+                (String::new(), main)
+            };
+            let (host, port) = split_host_port_default(host_port, 1080);
+            let name = if frag.is_empty() { format!("SOCKS5 {host}") } else { frag };
+            let region = infer_region(&format!("{name} {host}"));
+            CustomServerNode {
+                id: stable_id("socks", &format!("{host}:{port}:{name}")),
+                name,
+                protocol: ServerProtocol::Socks5,
+                server: host,
+                port,
+                enabled: true,
+                region,
+                uuid_or_password: creds,
+                sni: String::new(),
+                flow: String::new(),
+                public_key: String::new(),
+                short_id: String::new(),
+                fingerprint: default_fp(),
+                ws_path: String::new(),
+                ws_host: String::new(),
+                obfs_type: String::new(),
+                obfs_password: String::new(),
+                grpc_service_name: String::new(),
+                http_upgrade: false,
+                congestion_control: String::new(),
+                ss_method: String::new(),
+                wg_private_key: String::new(),
+                wg_peer_public_key: String::new(),
+                wg_address_v4: String::new(),
+                wg_address_v6: String::new(),
+                wg_reserved: Vec::new(),
+                jc: None,
+                jmin: None,
+                jmax: None,
+                quality_score: 0,
+                verified_hf: false,
+                verified_claude: false,
+                verified_telegram: false,
+                verified_youtube: false,
+                last_latency_ms: -1,
+                source_feed: String::new(),
+            }
+        }
+        "http-proxy" | "https-proxy" | "http" | "https" => {
+            let is_explicit = scheme == "http-proxy" || scheme == "https-proxy";
+            let is_tls = scheme == "https" || scheme == "https-proxy";
+            let (creds, host_port) = if let Some((user, hp)) = main.split_once('@') {
+                (url_decode(user).trim().to_string(), hp)
+            } else {
+                if !is_explicit {
+                    return Err("plain web URL rejected; use http-proxy://, https-proxy:// or user:pass@".into());
+                }
+                (String::new(), main)
+            };
+            let default_port = if is_tls { 443 } else { 8080 };
+            let (host, port) = split_host_port_default(host_port, default_port);
+            let name = if frag.is_empty() {
+                format!("{} {host}", if is_tls { "HTTPS" } else { "HTTP" })
+            } else {
+                frag
+            };
+            let region = infer_region(&format!("{name} {host}"));
+            let sni = if is_tls { host.clone() } else { String::new() };
+            CustomServerNode {
+                id: stable_id("http", &format!("{host}:{port}:{name}")),
+                name,
+                protocol: ServerProtocol::HttpProxy,
+                server: host,
+                port,
+                enabled: true,
+                region,
+                uuid_or_password: creds,
+                sni,
+                flow: String::new(),
+                public_key: String::new(),
+                short_id: String::new(),
+                fingerprint: default_fp(),
+                ws_path: String::new(),
+                ws_host: String::new(),
+                obfs_type: String::new(),
+                obfs_password: String::new(),
+                grpc_service_name: String::new(),
+                http_upgrade: false,
+                congestion_control: String::new(),
+                ss_method: String::new(),
+                wg_private_key: String::new(),
+                wg_peer_public_key: String::new(),
+                wg_address_v4: String::new(),
+                wg_address_v6: String::new(),
+                wg_reserved: Vec::new(),
+                jc: None,
+                jmin: None,
+                jmax: None,
+                quality_score: 0,
+                verified_hf: false,
+                verified_claude: false,
+                verified_telegram: false,
+                verified_youtube: false,
+                last_latency_ms: -1,
+                source_feed: String::new(),
+            }
+        }
+        "ssh" => {
+            let (user, host_port) = main.split_once('@').ok_or("SSH missing user:password@host")?;
+            let creds = url_decode(user).trim().to_string();
+            let (u, p) = creds.split_once(':').ok_or("SSH credentials must be user:password")?;
+            if u.trim().is_empty() || p.trim().is_empty() {
+                return Err("SSH user/password is empty".into());
+            }
+            let (host, port) = split_host_port_default(host_port, 22);
+            let name = if frag.is_empty() { format!("SSH {host}") } else { frag };
+            let region = infer_region(&format!("{name} {host}"));
+            CustomServerNode {
+                id: stable_id("ssh", &format!("{host}:{port}:{name}")),
+                name,
+                protocol: ServerProtocol::Ssh,
+                server: host,
+                port,
+                enabled: true,
+                region,
+                uuid_or_password: format!("{}:{}", u.trim(), p.trim()),
+                sni: String::new(),
+                flow: String::new(),
+                public_key: String::new(),
+                short_id: String::new(),
+                fingerprint: default_fp(),
+                ws_path: String::new(),
+                ws_host: String::new(),
+                obfs_type: String::new(),
+                obfs_password: String::new(),
+                grpc_service_name: String::new(),
+                http_upgrade: false,
+                congestion_control: String::new(),
+                ss_method: String::new(),
+                wg_private_key: String::new(),
+                wg_peer_public_key: String::new(),
+                wg_address_v4: String::new(),
+                wg_address_v6: String::new(),
+                wg_reserved: Vec::new(),
+                jc: None,
+                jmin: None,
+                jmax: None,
                 quality_score: 0,
                 verified_hf: false,
                 verified_claude: false,
@@ -1268,7 +1571,7 @@ pub fn fetch_subscription_nodes(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
-        .user_agent("RoadShield-Desktop/1.2.9")
+        .user_agent("RoadShield-Desktop/1.4.1")
         .build();
     let resp = agent
         .get(url)
@@ -1302,7 +1605,12 @@ pub fn discover_and_vet_candidates(
     let mut candidates: Vec<CustomServerNode> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut fetched_total = 0usize;
+    let per_feed_cap = (80 / sources.len().max(1)).clamp(8, 20);
     for (id, url) in sources {
+        if candidates.len() >= 96 {
+            break;
+        }
+        let mut added_for_feed = 0usize;
         if let Ok(nodes) = fetch_subscription_nodes(url, id, dpi_resistant_only) {
             fetched_total += nodes.len();
             for node in nodes {
@@ -1313,14 +1621,12 @@ pub fn discover_and_vet_candidates(
                 let key = format!("{host_lc}:{}", node.port);
                 if seen.insert(key) {
                     candidates.push(node);
+                    added_for_feed += 1;
                 }
-                if candidates.len() >= 48 {
+                if added_for_feed >= per_feed_cap || candidates.len() >= 96 {
                     break;
                 }
             }
-        }
-        if candidates.len() >= 48 {
-            break;
         }
     }
     if candidates.is_empty() {
@@ -1334,8 +1640,9 @@ pub fn discover_and_vet_candidates(
             .map(|mut node| {
                 scope.spawn(move || {
                     let ping = match node.protocol {
-                        ServerProtocol::Hysteria2 | ServerProtocol::Tuic | ServerProtocol::Wireguard => {
-                            probe_udp_wg(&node.server, node.port, 1800)
+                        ServerProtocol::Wireguard => probe_udp_wg(&node.server, node.port, 1800),
+                        ServerProtocol::Hysteria2 | ServerProtocol::Tuic => {
+                            probe_udp_quic(&node.server, node.port, 1800)
                         }
                         _ => probe_tcp(&node.server, node.port, 1800),
                     };
@@ -1361,8 +1668,32 @@ pub fn discover_and_vet_candidates(
             .cmp(&a.quality_score)
             .then_with(|| a.last_latency_ms.cmp(&b.last_latency_ms))
     });
-    alive.truncate(max_keep.clamp(1, 20));
-    (alive, fetched_total)
+    let limit = max_keep.clamp(1, 20);
+    let mut selected: Vec<CustomServerNode> = Vec::new();
+    let mut bucket_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut overflow: Vec<CustomServerNode> = Vec::new();
+    for node in alive {
+        let bucket = (node.source_feed.clone(), node.protocol.badge().to_string());
+        let count = bucket_counts.entry(bucket).or_insert(0);
+        if *count < 2 && selected.len() < limit {
+            *count += 1;
+            selected.push(node);
+        } else {
+            overflow.push(node);
+        }
+    }
+    for node in overflow {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(node);
+    }
+    selected.sort_by(|a, b| {
+        b.quality_score
+            .cmp(&a.quality_score)
+            .then_with(|| a.last_latency_ms.cmp(&b.last_latency_ms))
+    });
+    (selected, fetched_total)
 }
 
 fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<serde_json::Value> {
@@ -1404,6 +1735,11 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
             let sni = if node.sni.is_empty() { node.ws_host.as_str() } else { node.sni.as_str() };
             let ws_host = if node.ws_host.is_empty() { sni } else { node.ws_host.as_str() };
             let ws_path = if node.ws_path.is_empty() { "/" } else { node.ws_path.as_str() };
+            let transport = if node.http_upgrade {
+                json!({ "type": "httpupgrade", "path": ws_path, "host": ws_host })
+            } else {
+                json!({ "type": "ws", "path": ws_path, "headers": { "Host": ws_host } })
+            };
             Some(json!({
                 "type": "vless",
                 "tag": tag,
@@ -1411,7 +1747,7 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
                 "server_port": node.port,
                 "uuid": node.uuid_or_password,
                 "tls": { "enabled": true, "server_name": sni, "utls": { "enabled": true, "fingerprint": sanitize_utls_fingerprint(&node.fingerprint) } },
-                "transport": { "type": "ws", "path": ws_path, "headers": { "Host": ws_host } }
+                "transport": transport
             }))
         }
         ServerProtocol::Hysteria2 => {
@@ -1477,6 +1813,49 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
             "password": node.uuid_or_password,
         })),
         ServerProtocol::Wireguard => None,
+        ServerProtocol::Socks5 => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("socks"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("version".into(), json!("5"));
+            if let Some((user, pass)) = node.uuid_or_password.split_once(':') {
+                if !user.is_empty() {
+                    obj.insert("username".into(), json!(user));
+                    obj.insert("password".into(), json!(pass));
+                }
+            }
+            Some(Value::Object(obj))
+        }
+        ServerProtocol::HttpProxy => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("http"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            if let Some((user, pass)) = node.uuid_or_password.split_once(':') {
+                if !user.is_empty() {
+                    obj.insert("username".into(), json!(user));
+                    obj.insert("password".into(), json!(pass));
+                }
+            }
+            if !node.sni.is_empty() {
+                obj.insert("tls".into(), json!({ "enabled": true, "server_name": node.sni }));
+            }
+            Some(Value::Object(obj))
+        }
+        ServerProtocol::Ssh => {
+            let (user, pass) = node.uuid_or_password.split_once(':')?;
+            Some(json!({
+                "type": "ssh",
+                "tag": tag,
+                "server": node.server,
+                "server_port": node.port,
+                "user": user.trim(),
+                "password": pass.trim(),
+            }))
+        }
     }
 }
 
@@ -1489,7 +1868,7 @@ fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64)
         .timeout_connect(Duration::from_secs(4))
         .timeout(Duration::from_secs(7))
         .redirects(0)
-        .user_agent("RoadShield-Desktop/1.2.9")
+        .user_agent("RoadShield-Desktop/1.4.0")
         .build();
     let started = Instant::now();
     match agent.get(url).call() {
@@ -1732,5 +2111,43 @@ mod tests {
         assert_eq!(tuic.region, "NL");
         assert_eq!(tuic.congestion_control, "bbr");
         assert!(is_dpi_resistant(&ServerProtocol::Tuic));
+    }
+
+    #[test]
+    fn parses_socks_http_ssh_and_httpupgrade_and_catalog_has_train_feeds() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let socks = parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS").expect("socks");
+        assert_eq!(socks.protocol, ServerProtocol::Socks5);
+        assert_eq!(socks.region, "FI");
+
+        let https_p = parse_server_uri("https-proxy://bob:pw1@198.51.100.52:443#NL%20HTTPS").expect("https proxy");
+        assert_eq!(https_p.protocol, ServerProtocol::HttpProxy);
+        assert_eq!(https_p.sni, "198.51.100.52");
+        assert!(parse_server_uri("https://example.com/page").is_err());
+
+        let ssh = parse_server_uri("ssh://tunnel:pw99@198.51.100.53:22#DE%20SSH").expect("ssh");
+        assert_eq!(ssh.protocol, ServerProtocol::Ssh);
+        assert!(is_dpi_resistant(&ServerProtocol::Ssh));
+
+        let hu = parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.54:443?security=tls&type=httpupgrade&path=/up&host=cdn.example.com&sni=cdn.example.com#HU"
+        ))
+        .expect("httpupgrade");
+        assert_eq!(hu.protocol, ServerProtocol::VlessWs);
+        assert!(hu.http_upgrade);
+
+        let cat = clean_catalog();
+        assert!(cat.subscriptions.iter().any(|s| s.id == "igareck-white-cidr"));
+        assert!(cat.smart_dns.iter().any(|d| d.host == "dns.comss.one"));
+    }
+
+    #[test]
+    fn quic_probe_packet_matches_rfc9000_version_negotiation_trigger() {
+        let pkt = build_quic_probe_packet();
+        assert_eq!(pkt.len(), 1200);
+        assert_eq!(pkt[0], 0xC0);
+        assert_eq!(&pkt[1..5], &[0, 0, 0, 0]);
+        assert_eq!(pkt[5], 8);
+        assert_eq!(pkt[14], 8);
     }
 }

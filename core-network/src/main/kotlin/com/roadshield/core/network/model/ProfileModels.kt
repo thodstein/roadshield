@@ -232,6 +232,16 @@ data class RoadShieldProfile(
     val subscriptionUrls: List<String> = emptyList(),
     /** Empty string means automatic urltest (`primary-auto-out`); otherwise preferred outbound tag. */
     val preferredServerTag: String = "",
+    /** Fast urltest interval (45s / tolerance 100ms) for trains and unstable mobile networks. */
+    val transitMode: Boolean = true,
+    /** When true and custom servers exist, keep WARP/Worker out of automatic urltest pools. */
+    val cloudflareFreeMode: Boolean = false,
+    /** Extended runtime bypass packs (never alter legacy generate()). */
+    val bypassAiExtended: Boolean = true,
+    val bypassDevCloud: Boolean = true,
+    val bypassProductivity: Boolean = true,
+    val bypassSocialComm: Boolean = true,
+    val bypassMediaTravel: Boolean = true,
     /** UI theme preference (dark mode by default per TZ §8). */
     val darkTheme: Boolean = true,
 ) {

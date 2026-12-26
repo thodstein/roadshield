@@ -422,10 +422,12 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
             .iter()
             .find(|n| n.enabled && n.outbound_tag() == effective.preferred_server_tag)
         {
-            let ping = if matches!(node.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic | servers::ServerProtocol::Wireguard) {
-                servers::probe_udp_wg(&node.server, node.port, 1800)
-            } else {
-                servers::probe_tcp(&node.server, node.port, 1800)
+            let ping = match node.protocol {
+                servers::ServerProtocol::Wireguard => servers::probe_udp_wg(&node.server, node.port, 1800),
+                servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic => {
+                    servers::probe_udp_quic(&node.server, node.port, 1800)
+                }
+                _ => servers::probe_tcp(&node.server, node.port, 1800),
             };
             if ping.reachable {
                 let label = format!("{} ({}) • {} мс", node.name, node.protocol.badge(), ping.latency_ms);
@@ -469,10 +471,12 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
             if quarantined.iter().any(|q| q.to_ascii_lowercase().starts_with(&host_lower)) {
                 continue;
             }
-            let ping = if matches!(node.protocol, servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic | servers::ServerProtocol::Wireguard) {
-                servers::probe_udp_wg(&node.server, node.port, 1600)
-            } else {
-                servers::probe_tcp(&node.server, node.port, 1600)
+            let ping = match node.protocol {
+                servers::ServerProtocol::Wireguard => servers::probe_udp_wg(&node.server, node.port, 1600),
+                servers::ServerProtocol::Hysteria2 | servers::ServerProtocol::Tuic => {
+                    servers::probe_udp_quic(&node.server, node.port, 1600)
+                }
+                _ => servers::probe_tcp(&node.server, node.port, 1600),
             };
             if ping.reachable {
                 let label = if active_nodes.len() > 1 {
@@ -482,6 +486,12 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
                 };
                 return (effective, label);
             }
+        }
+        if effective.cloudflare_free_mode {
+            return (
+                effective,
+                format!("Без Cloudflare • Авто ({} узлов)", active_nodes.len()),
+            );
         }
     }
 
@@ -731,20 +741,52 @@ fn profile_configured() -> bool {
 const FAIL_CLOSED_PAC: &str =
     "function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:10808; SOCKS5 127.0.0.1:10808\"; }\n";
 
+fn append_enabled_pac_domains(profile: &ProfileInput, domains: &mut Vec<String>) {
+    let mut push_slice = |slice: &[&str]| {
+        for domain in slice {
+            if !domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+                domains.push((*domain).to_string());
+            }
+        }
+    };
+    if profile.huggingface_channel != "direct-out" {
+        push_slice(config::HUGGINGFACE_DOMAINS);
+    }
+    if profile.bypass_ai_extended {
+        push_slice(config::AI_EXTENDED_DOMAINS);
+    }
+    if profile.bypass_dev_cloud {
+        push_slice(config::DEV_CLOUD_DOMAINS);
+    }
+    if profile.bypass_productivity {
+        push_slice(config::PRODUCTIVITY_DOMAINS);
+    }
+    if profile.bypass_social_comm {
+        push_slice(config::SOCIAL_COMM_DOMAINS);
+    }
+    if profile.bypass_media_travel {
+        push_slice(config::MEDIA_TRAVEL_DOMAINS);
+    }
+}
+
 fn pac_body() -> String {
     let profile = load_profile_raw()
         .ok()
         .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok());
     let active_port = ACTIVE_MIXED_PORT.load(Ordering::Relaxed);
     let config = match profile {
-        Some(profile) => PacConfig {
-            phone_ip: "127.0.0.1".into(),
-            proxy_port: active_port,
-            full_tunnel_mode: profile.full_tunnel_mode,
-            ai_geo_leak_guard: true,
-            youtube_proxy_enabled: profile.youtube_channel != "direct-out",
-            custom_proxy_domains: profile.custom_proxy_domains,
-        },
+        Some(profile) => {
+            let mut domains = profile.custom_proxy_domains.clone();
+            append_enabled_pac_domains(&profile, &mut domains);
+            PacConfig {
+                phone_ip: "127.0.0.1".into(),
+                proxy_port: active_port,
+                full_tunnel_mode: profile.full_tunnel_mode,
+                ai_geo_leak_guard: true,
+                youtube_proxy_enabled: profile.youtube_channel != "direct-out",
+                custom_proxy_domains: domains,
+            }
+        }
         None => PacConfig {
             phone_ip: "127.0.0.1".into(),
             proxy_port: active_port,
@@ -1132,10 +1174,9 @@ fn auto_refresh_pool_if_low() -> Option<usize> {
         .collect();
     let sources: Vec<(&str, &str)> = servers::SUBSCRIPTION_SOURCES
         .iter()
-        .take(4)
         .map(|s| (s.id, s.url))
         .collect();
-    let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 10);
+    let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 12);
     if alive.is_empty() {
         return None;
     }
@@ -1225,13 +1266,7 @@ fn get_pac_preview(pac_config: Option<PacConfig>) -> Result<String, String> {
     let mut cfg = pac_config.unwrap_or_default();
     if let Ok(raw) = load_profile_raw() {
         if let Ok(p) = serde_json::from_str::<ProfileInput>(&raw) {
-            if p.huggingface_channel != "direct-out" {
-                for domain in config::HUGGINGFACE_DOMAINS {
-                    if !cfg.custom_proxy_domains.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
-                        cfg.custom_proxy_domains.push((*domain).to_string());
-                    }
-                }
-            }
+            append_enabled_pac_domains(&p, &mut cfg.custom_proxy_domains);
         }
     }
     pac::generate_pac(&cfg)
@@ -1462,7 +1497,7 @@ async fn discover_quality_servers(
             .map(|(id, url)| (id.as_str(), url.as_str()))
             .collect();
         let (alive_nodes, fetched_count) =
-            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 10);
+            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 12);
         let alive_count = alive_nodes.len();
         let (final_nodes, dirty_hosts) = if do_deep && !alive_nodes.is_empty() {
             if let Some(sb) = sidecar {
@@ -1649,6 +1684,8 @@ async fn get_clash_proxies(state: State<'_, SidecarState>) -> Result<serde_json:
             "non_worker_now": now_of("non-worker-auto-out"),
             "huggingface_now": now_of("huggingface-out"),
             "claude_now": now_of("claude-out"),
+            "dev_cloud_now": now_of("dev-cloud-out"),
+            "media_travel_now": now_of("media-travel-out"),
             "delays": serde_json::Value::Object(delays),
         })
     })
@@ -1664,7 +1701,15 @@ async fn switch_clash_proxy(
 ) -> Result<String, String> {
     if !matches!(
         group.as_str(),
-        "primary-auto-out" | "non-worker-auto-out" | "huggingface-out" | "claude-out" | "telegram-out" | "ai-general-out" | "youtube-out"
+        "primary-auto-out"
+            | "non-worker-auto-out"
+            | "huggingface-out"
+            | "claude-out"
+            | "telegram-out"
+            | "ai-general-out"
+            | "youtube-out"
+            | "dev-cloud-out"
+            | "media-travel-out"
     ) {
         return Err(format!("Недопустимая группа прокси: {group}"));
     }

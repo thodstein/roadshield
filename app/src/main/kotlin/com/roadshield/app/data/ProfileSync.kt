@@ -44,6 +44,13 @@ data class SyncRoutingSettings(
     val huggingface_channel: String? = null,
     val youtube_channel: String? = null,
     val excluded_packages: List<String>? = null,
+    val transit_mode: Boolean? = null,
+    val cloudflare_free_mode: Boolean? = null,
+    val bypass_ai_extended: Boolean? = null,
+    val bypass_dev_cloud: Boolean? = null,
+    val bypass_productivity: Boolean? = null,
+    val bypass_social_comm: Boolean? = null,
+    val bypass_media_travel: Boolean? = null,
 )
 
 @Serializable
@@ -138,6 +145,13 @@ object ProfileSyncCodec {
                 put("huggingface_channel", profile.huggingfaceChannel.outboundTag)
                 put("youtube_channel", profile.youtubeChannel.outboundTag)
                 put("excluded_packages", buildJsonArray { profile.excludedPackages.forEach { add(JsonPrimitive(it)) } })
+                put("transit_mode", profile.transitMode)
+                put("cloudflare_free_mode", profile.cloudflareFreeMode)
+                put("bypass_ai_extended", profile.bypassAiExtended)
+                put("bypass_dev_cloud", profile.bypassDevCloud)
+                put("bypass_productivity", profile.bypassProductivity)
+                put("bypass_social_comm", profile.bypassSocialComm)
+                put("bypass_media_travel", profile.bypassMediaTravel)
             }
         if (!networkProfilesJson.isNullOrBlank()) {
             records[KEY_NETWORK_PROFILES] = JsonPrimitive(networkProfilesJson)
@@ -341,6 +355,34 @@ object ProfileSyncCodec {
                             .onEach { require(it.length <= 255 && PACKAGE_REGEX.matches(it)) }
                     require(cleaned.size <= 256)
                     candidate = candidate.copy(excludedPackages = cleaned)
+                    provided++
+                }
+                settings.transit_mode?.let {
+                    candidate = candidate.copy(transitMode = it)
+                    provided++
+                }
+                settings.cloudflare_free_mode?.let {
+                    candidate = candidate.copy(cloudflareFreeMode = it)
+                    provided++
+                }
+                settings.bypass_ai_extended?.let {
+                    candidate = candidate.copy(bypassAiExtended = it)
+                    provided++
+                }
+                settings.bypass_dev_cloud?.let {
+                    candidate = candidate.copy(bypassDevCloud = it)
+                    provided++
+                }
+                settings.bypass_productivity?.let {
+                    candidate = candidate.copy(bypassProductivity = it)
+                    provided++
+                }
+                settings.bypass_social_comm?.let {
+                    candidate = candidate.copy(bypassSocialComm = it)
+                    provided++
+                }
+                settings.bypass_media_travel?.let {
+                    candidate = candidate.copy(bypassMediaTravel = it)
                     provided++
                 }
                 require(provided > 0)

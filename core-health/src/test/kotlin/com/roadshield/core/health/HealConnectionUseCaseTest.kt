@@ -47,9 +47,9 @@ class HealConnectionUseCaseTest {
         assertFalse(result.usedWorker)
         assertEquals(1, healer.rescanCalls)
         assertEquals(0, healer.workerCalls)
-        assertEquals(6, result.health.size)
+        assertEquals(8, result.health.size)
         assertTrue(result.message.contains("WARP"))
-        assertTrue(result.message.contains("4/6"))
+        assertTrue(result.message.contains("4/8"))
     }
 
     @Test
@@ -63,7 +63,7 @@ class HealConnectionUseCaseTest {
         assertEquals(1, healer.rescanCalls)
         assertEquals(1, healer.workerCalls)
         assertTrue(result.message.contains("Cloudflare Worker"))
-        assertTrue(result.message.contains("5/6"))
+        assertTrue(result.message.contains("5/8"))
     }
 
     @Test
@@ -75,7 +75,7 @@ class HealConnectionUseCaseTest {
         assertFalse(result.success)
         assertFalse(result.usedWorker)
         assertTrue(result.message.contains("Не удалось"))
-        assertTrue(result.message.contains("1/6"))
+        assertTrue(result.message.contains("1/8"))
     }
 
     @Test

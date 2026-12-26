@@ -75,6 +75,236 @@ pub const HUGGINGFACE_DOMAINS: &[&str] = &[
     "hf.space",
     "huggingface.cloud",
 ];
+pub const AI_EXTENDED_DOMAINS: &[&str] = &[
+    "api.anthropic.com",
+    "console.anthropic.com",
+    "api.openai.com",
+    "platform.openai.com",
+    "cdn.oaistatic.com",
+    "deepmind.com",
+    "idx.google.com",
+    "firebase.studio",
+    "opal.withgoogle.com",
+    "stitch.withgoogle.com",
+    "mariner.google",
+    "whisk.google",
+    "imagen.google",
+    "perplexity.ai",
+    "pplx.ai",
+    "x.ai",
+    "grok.com",
+    "mistral.ai",
+    "cohere.com",
+    "cohere.ai",
+    "groq.com",
+    "together.ai",
+    "together.xyz",
+    "fireworks.ai",
+    "openrouter.ai",
+    "replicate.com",
+    "replicate.delivery",
+    "poe.com",
+    "character.ai",
+    "c.ai",
+    "deepseek.com",
+    "cerebras.ai",
+    "sambanova.ai",
+    "deepgram.com",
+    "elevenlabs.io",
+    "assemblyai.com",
+    "deepl.com",
+    "meta.ai",
+    "copilot.microsoft.com",
+    "bing.com",
+    "cursor.sh",
+    "cursor.com",
+    "cursorapi.com",
+    "anysphere.co",
+    "codeium.com",
+    "windsurf.com",
+    "codeiumdata.com",
+    "githubcopilot.com",
+    "copilot-proxy.githubusercontent.com",
+    "v0.dev",
+    "lovable.dev",
+    "bolt.new",
+    "stackblitz.com",
+    "replit.com",
+    "devin.ai",
+    "cognition.ai",
+    "tabnine.com",
+    "augmentcode.com",
+    "trae.ai",
+    "kilocode.ai",
+    "roo.dev",
+    "ollama.com",
+    "lmstudio.ai",
+    "midjourney.com",
+    "runwayml.com",
+    "pika.art",
+    "lumalabs.ai",
+    "suno.com",
+    "suno.ai",
+    "udio.com",
+    "ideogram.ai",
+    "bfl.ai",
+    "stability.ai",
+    "civitai.com",
+    "fal.ai",
+    "fal.run",
+    "kaggle.com",
+    "wandb.ai",
+];
+pub const DEV_CLOUD_DOMAINS: &[&str] = &[
+    "jetbrains.com",
+    "jetbrains.net",
+    "intellij.net",
+    "kotlinlang.org",
+    "docker.com",
+    "docker.io",
+    "hashicorp.com",
+    "terraform.io",
+    "vagrantup.com",
+    "vercel.com",
+    "vercel.app",
+    "supabase.com",
+    "supabase.co",
+    "neon.tech",
+    "fly.io",
+    "fly.dev",
+    "render.com",
+    "railway.app",
+    "deno.com",
+    "deno.dev",
+    "cloudflare.com",
+    "workers.dev",
+    "pages.dev",
+    "digitalocean.com",
+    "hetzner.com",
+    "vultr.com",
+    "linode.com",
+    "oracle.com",
+    "aws.amazon.com",
+    "azure.com",
+    "nvidia.com",
+    "postman.com",
+    "sentry.io",
+    "datadoghq.com",
+    "linear.app",
+    "atlassian.com",
+    "atlassian.net",
+    "jira.com",
+    "trello.com",
+    "bitbucket.org",
+    "gitlab.com",
+    "github.com",
+    "githubusercontent.com",
+    "githubassets.com",
+    "stackoverflow.com",
+    "medium.com",
+    "dev.to",
+];
+pub const PRODUCTIVITY_DOMAINS: &[&str] = &[
+    "notion.so",
+    "notion.site",
+    "notion.com",
+    "notion-static.com",
+    "figma.com",
+    "canva.com",
+    "canva.site",
+    "miro.com",
+    "mirostatic.com",
+    "slack.com",
+    "slack-edge.com",
+    "slack-imgs.com",
+    "loom.com",
+    "calendly.com",
+    "airtable.com",
+    "coda.io",
+    "clickup.com",
+    "asana.com",
+    "dropbox.com",
+    "grammarly.com",
+    "grammarly.io",
+    "1password.com",
+    "proton.me",
+    "protonmail.com",
+    "tuta.com",
+    "obsidian.md",
+    "overleaf.com",
+    "adobe.com",
+    "autodesk.com",
+];
+pub const SOCIAL_COMM_DOMAINS: &[&str] = &[
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.media",
+    "discordstatus.com",
+    "whatsapp.com",
+    "whatsapp.net",
+    "wa.me",
+    "signal.org",
+    "viber.com",
+    "instagram.com",
+    "cdninstagram.com",
+    "threads.net",
+    "facebook.com",
+    "fbcdn.net",
+    "messenger.com",
+    "meta.com",
+    "x.com",
+    "twitter.com",
+    "twimg.com",
+    "t.co",
+    "linkedin.com",
+    "licdn.com",
+    "reddit.com",
+    "redd.it",
+    "redditstatic.com",
+    "redditmedia.com",
+    "patreon.com",
+    "substack.com",
+];
+pub const MEDIA_TRAVEL_DOMAINS: &[&str] = &[
+    "spotify.com",
+    "scdn.co",
+    "spotifycdn.com",
+    "soundcloud.com",
+    "sndcdn.com",
+    "tidal.com",
+    "netflix.com",
+    "nflxvideo.net",
+    "twitch.tv",
+    "ttvnw.net",
+    "jtvnw.net",
+    "vimeo.com",
+    "crunchyroll.com",
+    "steampowered.com",
+    "steamcommunity.com",
+    "epicgames.com",
+    "roblox.com",
+    "rbxcdn.com",
+    "booking.com",
+    "airbnb.com",
+    "agoda.com",
+    "tripadvisor.com",
+    "skyscanner.net",
+    "skyscanner.com",
+    "expedia.com",
+    "uber.com",
+    "bolt.eu",
+    "grab.com",
+    "wise.com",
+    "revolut.com",
+    "paypal.com",
+    "stripe.com",
+    "flightradar24.com",
+    "rome2rio.com",
+    "omio.com",
+    "trainline.com",
+];
 pub const DIRECT_TLDS: &[&str] = &[".ru", ".xn--p1ai", ".su", ".by"];
 
 /// Desktop profile input (кроссплатформенная модель RoadShield v1.2.1 + process_name Split Tunneling).
@@ -129,6 +359,20 @@ pub struct ProfileInput {
     pub subscription_urls: Vec<String>,
     #[serde(default)]
     pub preferred_server_tag: String,
+    #[serde(default = "default_true")]
+    pub transit_mode: bool,
+    #[serde(default)]
+    pub cloudflare_free_mode: bool,
+    #[serde(default = "default_true")]
+    pub bypass_ai_extended: bool,
+    #[serde(default = "default_true")]
+    pub bypass_dev_cloud: bool,
+    #[serde(default = "default_true")]
+    pub bypass_productivity: bool,
+    #[serde(default = "default_true")]
+    pub bypass_social_comm: bool,
+    #[serde(default = "default_true")]
+    pub bypass_media_travel: bool,
 }
 
 fn default_true() -> bool {
@@ -191,6 +435,13 @@ impl ProfileInput {
             custom_servers: vec![],
             subscription_urls: vec![],
             preferred_server_tag: String::new(),
+            transit_mode: true,
+            cloudflare_free_mode: false,
+            bypass_ai_extended: true,
+            bypass_dev_cloud: true,
+            bypass_productivity: true,
+            bypass_social_comm: true,
+            bypass_media_travel: true,
         }
     }
 
@@ -918,6 +1169,11 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             let sni = if node.sni.is_empty() { node.ws_host.as_str() } else { node.sni.as_str() };
             let ws_host = if node.ws_host.is_empty() { sni } else { node.ws_host.as_str() };
             let ws_path = if node.ws_path.is_empty() { "/" } else { node.ws_path.as_str() };
+            let transport = if node.http_upgrade {
+                json!({ "type": "httpupgrade", "path": ws_path, "host": ws_host })
+            } else {
+                json!({ "type": "ws", "path": ws_path, "headers": { "Host": ws_host } })
+            };
             json!({
                 "type": "vless",
                 "tag": tag,
@@ -925,7 +1181,7 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
                 "server_port": node.port,
                 "uuid": node.uuid_or_password,
                 "tls": { "enabled": true, "server_name": sni, "utls": { "enabled": true, "fingerprint": fp } },
-                "transport": { "type": "ws", "path": ws_path, "headers": { "Host": ws_host } }
+                "transport": transport
             })
         }
         ServerProtocol::Hysteria2 => {
@@ -1026,6 +1282,49 @@ fn build_custom_outbound(node: &CustomServerNode) -> Value {
             }
             Value::Object(obj)
         }
+        ServerProtocol::Socks5 => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("socks"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("version".into(), json!("5"));
+            if let Some((user, pass)) = node.uuid_or_password.split_once(':') {
+                if !user.is_empty() {
+                    obj.insert("username".into(), json!(user));
+                    obj.insert("password".into(), json!(pass));
+                }
+            }
+            Value::Object(obj)
+        }
+        ServerProtocol::HttpProxy => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("http"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            if let Some((user, pass)) = node.uuid_or_password.split_once(':') {
+                if !user.is_empty() {
+                    obj.insert("username".into(), json!(user));
+                    obj.insert("password".into(), json!(pass));
+                }
+            }
+            if !node.sni.is_empty() {
+                obj.insert("tls".into(), json!({ "enabled": true, "server_name": node.sni }));
+            }
+            Value::Object(obj)
+        }
+        ServerProtocol::Ssh => {
+            let (user, pass) = node.uuid_or_password.split_once(':').unwrap_or((&node.uuid_or_password, ""));
+            json!({
+                "type": "ssh",
+                "tag": tag,
+                "server": node.server,
+                "server_port": node.port,
+                "user": user.trim(),
+                "password": pass.trim(),
+            })
+        }
     }
 }
 
@@ -1067,18 +1366,23 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     };
 
     let mut proxy_tags: Vec<String> = Vec::new();
+    let mut custom_tags: Vec<String> = Vec::new();
     let mut worker_tags: Vec<String> = Vec::new();
     let mut non_worker_tags: Vec<String> = Vec::new();
     for node in &custom_nodes {
         let tag = node.outbound_tag();
         if !proxy_tags.contains(&tag) {
             proxy_tags.push(tag.clone());
+            custom_tags.push(tag.clone());
             non_worker_tags.push(tag);
         }
     }
+    let cf_free_active = effective.cloudflare_free_mode && !custom_tags.is_empty();
     if warp_ok {
         proxy_tags.push("warp-amnezia-out".into());
-        non_worker_tags.push("warp-amnezia-out".into());
+        if !cf_free_active {
+            non_worker_tags.push("warp-amnezia-out".into());
+        }
     }
     if worker_ok {
         proxy_tags.push("cf-worker-vless-out".into());
@@ -1093,6 +1397,9 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     if proxy_tags.is_empty() {
         return Err("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
     }
+    let urltest_base_tags: &[String] = if cf_free_active { &custom_tags } else { &proxy_tags };
+    let urltest_interval = if effective.transit_mode { "45s" } else { "3m" };
+    let urltest_tolerance = if effective.transit_mode { 100 } else { 150 };
 
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
@@ -1129,14 +1436,18 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     };
     let mut urltest_outbounds = Vec::new();
     if let Some(pref) = &preferred {
-        urltest_outbounds.push(pref.clone());
-        for tag in &proxy_tags {
-            if tag != pref {
-                urltest_outbounds.push(tag.clone());
+        if urltest_base_tags.contains(pref) {
+            urltest_outbounds.push(pref.clone());
+            for tag in urltest_base_tags {
+                if tag != pref {
+                    urltest_outbounds.push(tag.clone());
+                }
             }
+        } else {
+            urltest_outbounds = urltest_base_tags.to_vec();
         }
     } else {
-        urltest_outbounds = proxy_tags.clone();
+        urltest_outbounds = urltest_base_tags.to_vec();
     }
     let auto_default = preferred.as_deref().unwrap_or(primary_tag);
 
@@ -1155,6 +1466,8 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     claude_choices.push(block_tag.into());
     let claude_default = if let Some(pref) = &preferred {
         pref.as_str()
+    } else if cf_free_active {
+        primary_tag
     } else if effective.claude_channel != "cf-worker-vless-out" && proxy_tags.contains(&effective.claude_channel) {
         effective.claude_channel.as_str()
     } else if !custom_nodes.is_empty() || proxy_tags.len() >= 2 {
@@ -1226,14 +1539,36 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         primary_tag
     };
 
+    let mut dev_choices: Vec<String> = Vec::new();
+    if has_non_worker_auto {
+        dev_choices.push(non_worker_auto_tag.into());
+    }
+    dev_choices.push(primary_tag.to_string());
+    dev_choices.extend(non_worker_tags.clone());
+    dev_choices.extend(worker_tags.clone());
+    dev_choices.push(direct_tag.into());
+    let dev_default = if has_non_worker_auto { non_worker_auto_tag } else { primary_tag };
+
+    let mut media_choices: Vec<String> = Vec::new();
+    if has_non_worker_auto {
+        media_choices.push(non_worker_auto_tag.into());
+    }
+    media_choices.extend(non_worker_tags.clone());
+    media_choices.push(direct_tag.into());
+    let media_default = if has_non_worker_auto {
+        non_worker_auto_tag
+    } else {
+        non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+    };
+
     let mut outbounds: Vec<Value> = vec![
         json!({
             "type": "urltest",
             "tag": primary_tag,
             "outbounds": urltest_outbounds,
             "url": "https://detectportal.firefox.com/canonical.html",
-            "interval": "3m",
-            "tolerance": 150,
+            "interval": urltest_interval,
+            "tolerance": urltest_tolerance,
             "interrupt_exist_connections": false
         }),
     ];
@@ -1243,8 +1578,8 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
             "tag": non_worker_auto_tag,
             "outbounds": non_worker_tags,
             "url": "https://detectportal.firefox.com/canonical.html",
-            "interval": "3m",
-            "tolerance": 150,
+            "interval": urltest_interval,
+            "tolerance": urltest_tolerance,
             "interrupt_exist_connections": false
         }));
     }
@@ -1254,6 +1589,8 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         json!({ "type": "selector", "tag": "ai-general-out", "outbounds": ai_choices, "default": ai_default, "interrupt_exist_connections": true }),
         json!({ "type": "selector", "tag": "huggingface-out", "outbounds": hf_choices, "default": hf_default, "interrupt_exist_connections": false }),
         json!({ "type": "selector", "tag": "youtube-out", "outbounds": yt_choices, "default": yt_default, "interrupt_exist_connections": true }),
+        json!({ "type": "selector", "tag": "dev-cloud-out", "outbounds": dev_choices, "default": dev_default, "interrupt_exist_connections": false }),
+        json!({ "type": "selector", "tag": "media-travel-out", "outbounds": media_choices, "default": media_default, "interrupt_exist_connections": false }),
     ]);
     if warp_ok {
         outbounds.push(json!({
@@ -1291,12 +1628,30 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     outbounds.push(json!({ "type": "block", "tag": block_tag }));
     value["outbounds"] = Value::Array(outbounds);
 
-    // Add Hugging Face domains to runtime DNS proxy rule and route rule (keeping legacy generate_config untouched).
+    // Add Hugging Face and enabled extended bypass packs to runtime DNS proxy rule and route rules
+    // (keeping legacy generate_config untouched).
+    let mut extra_dns_domains: Vec<&str> = Vec::new();
+    extra_dns_domains.extend_from_slice(HUGGINGFACE_DOMAINS);
+    if effective.bypass_ai_extended {
+        extra_dns_domains.extend_from_slice(AI_EXTENDED_DOMAINS);
+    }
+    if effective.bypass_dev_cloud {
+        extra_dns_domains.extend_from_slice(DEV_CLOUD_DOMAINS);
+    }
+    if effective.bypass_productivity {
+        extra_dns_domains.extend_from_slice(PRODUCTIVITY_DOMAINS);
+    }
+    if effective.bypass_social_comm {
+        extra_dns_domains.extend_from_slice(SOCIAL_COMM_DOMAINS);
+    }
+    if effective.bypass_media_travel {
+        extra_dns_domains.extend_from_slice(MEDIA_TRAVEL_DOMAINS);
+    }
     if let Some(rules) = value.get_mut("dns").and_then(|d| d.get_mut("rules")).and_then(Value::as_array_mut) {
         if let Some(proxy_rule) = rules.iter_mut().find(|r| r.get("server").and_then(Value::as_str) == Some("dns-proxy")) {
             if let Some(list) = proxy_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
-                for domain in HUGGINGFACE_DOMAINS {
-                    if !list.iter().any(|v| v.as_str() == Some(*domain)) {
+                for domain in extra_dns_domains {
+                    if !list.iter().any(|v| v.as_str() == Some(domain)) {
                         list.push(json!(domain));
                     }
                 }
@@ -1312,6 +1667,55 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
             insert_at,
             json!({ "domain_suffix": HUGGINGFACE_DOMAINS, "outbound": "huggingface-out" }),
         );
+        let after_yt = rules
+            .iter()
+            .position(|r| r.get("outbound").and_then(Value::as_str) == Some("youtube-out"))
+            .map(|i| i + 1)
+            .unwrap_or(rules.len());
+        let mut pack_rules: Vec<Value> = Vec::new();
+        let social_target = if has_non_worker_auto { non_worker_auto_tag } else { primary_tag };
+        if effective.bypass_ai_extended {
+            pack_rules.push(json!({ "domain_suffix": AI_EXTENDED_DOMAINS, "outbound": "ai-general-out" }));
+        }
+        if effective.bypass_dev_cloud {
+            pack_rules.push(json!({ "domain_suffix": DEV_CLOUD_DOMAINS, "outbound": "dev-cloud-out" }));
+        }
+        if effective.bypass_productivity {
+            pack_rules.push(json!({ "domain_suffix": PRODUCTIVITY_DOMAINS, "outbound": primary_tag }));
+        }
+        if effective.bypass_social_comm {
+            pack_rules.push(json!({ "domain_suffix": SOCIAL_COMM_DOMAINS, "outbound": social_target }));
+        }
+        if effective.bypass_media_travel {
+            pack_rules.push(json!({ "domain_suffix": MEDIA_TRAVEL_DOMAINS, "outbound": "media-travel-out" }));
+        }
+        for (offset, rule) in pack_rules.into_iter().enumerate() {
+            rules.insert(after_yt + offset, rule);
+        }
+        if effective.bypass_ai_extended {
+            rules.push(json!({
+                "process_name": ["Claude.exe", "ChatGPT.exe", "Cursor.exe", "Windsurf.exe", "Ollama.exe", "LM Studio.exe"],
+                "outbound": "ai-general-out"
+            }));
+        }
+        if effective.bypass_productivity {
+            rules.push(json!({
+                "process_name": ["Notion.exe", "Figma.exe", "Slack.exe"],
+                "outbound": primary_tag
+            }));
+        }
+        if effective.bypass_social_comm {
+            rules.push(json!({
+                "process_name": ["Discord.exe"],
+                "outbound": social_target
+            }));
+        }
+        if effective.bypass_media_travel {
+            rules.push(json!({
+                "process_name": ["Spotify.exe"],
+                "outbound": "media-travel-out"
+            }));
+        }
     }
 
     let migrated = migrate_config_to_current_schema(value)?;
@@ -1363,6 +1767,13 @@ mod tests {
             custom_servers: vec![],
             subscription_urls: vec![],
             preferred_server_tag: String::new(),
+            transit_mode: true,
+            cloudflare_free_mode: false,
+            bypass_ai_extended: true,
+            bypass_dev_cloud: true,
+            bypass_productivity: true,
+            bypass_social_comm: true,
+            bypass_media_travel: true,
         }
     }
 
@@ -1502,8 +1913,14 @@ mod tests {
 
     #[test]
     fn runtime_config_migrates_to_current_singbox_schema() {
-        let legacy = parse(&test_profile());
-        let runtime_text = generate_runtime_config(&test_profile()).expect("runtime config");
+        let mut p = test_profile();
+        p.bypass_ai_extended = false;
+        p.bypass_dev_cloud = false;
+        p.bypass_productivity = false;
+        p.bypass_social_comm = false;
+        p.bypass_media_travel = false;
+        let legacy = parse(&p);
+        let runtime_text = generate_runtime_config(&p).expect("runtime config");
         let cfg: Value = serde_json::from_str(&runtime_text).expect("runtime json");
 
         let endpoints = cfg["endpoints"].as_array().expect("endpoints");
@@ -1850,5 +2267,58 @@ mod tests {
         assert_eq!(claude["default"], "primary-auto-out");
         assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
         crate::service::validate_config_text(&text).expect("service validator must accept gRPC+TUIC");
+    }
+
+    #[test]
+    fn runtime_config_v140_transit_cf_free_new_protocols_and_packs() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let socks = crate::servers::parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS").expect("socks");
+        let https_p = crate::servers::parse_server_uri("https-proxy://bob:pw1@198.51.100.52:443#NL%20HTTPS").expect("https proxy");
+        let ssh = crate::servers::parse_server_uri("ssh://tunnel:pw99@198.51.100.53:22#DE%20SSH").expect("ssh");
+        let hu = crate::servers::parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.54:443?security=tls&type=httpupgrade&path=/up&host=cdn.example.com&sni=cdn.example.com#HU"
+        ))
+        .expect("httpupgrade");
+        let mut p = test_profile();
+        p.custom_servers = vec![socks.clone(), https_p.clone(), ssh.clone(), hu.clone()];
+        p.transit_mode = true;
+        p.cloudflare_free_mode = true;
+
+        let text = generate_runtime_config(&p).expect("runtime v1.4.0");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
+
+        let primary = by_tag("primary-auto-out");
+        assert_eq!(primary["interval"], "45s");
+        assert!(primary["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v != "warp-amnezia-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+
+        let media = by_tag("media-travel-out");
+        assert!(media["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v != "primary-auto-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+
+        assert_eq!(by_tag(&hu.outbound_tag())["transport"]["type"], "httpupgrade");
+        assert_eq!(by_tag(&socks.outbound_tag())["type"], "socks");
+        assert_eq!(by_tag(&https_p.outbound_tag())["type"], "http");
+        assert_eq!(by_tag(&ssh.outbound_tag())["type"], "ssh");
+
+        let rules = cfg["route"]["rules"].as_array().expect("rules");
+        assert!(rules.iter().any(|r| r["outbound"] == "dev-cloud-out"));
+        assert!(rules.iter().any(|r| r["outbound"] == "media-travel-out"));
+        assert!(rules.iter().any(|r| {
+            r["process_name"]
+                .as_array()
+                .map(|a| a.iter().any(|v| v == "Cursor.exe"))
+                .unwrap_or(false)
+                && r["outbound"] == "ai-general-out"
+        }));
+        crate::service::validate_config_text(&text).expect("service validator must accept v1.4.0");
     }
 }

@@ -81,6 +81,9 @@ fn encode_custom_server_for_android(node: &crate::servers::CustomServerNode) -> 
         crate::servers::ServerProtocol::Trojan => "TROJAN",
         crate::servers::ServerProtocol::Shadowsocks => "SHADOWSOCKS",
         crate::servers::ServerProtocol::Wireguard => "WIREGUARD",
+        crate::servers::ServerProtocol::Socks5 => "SOCKS5",
+        crate::servers::ServerProtocol::HttpProxy => "HTTP_PROXY",
+        crate::servers::ServerProtocol::Ssh => "SSH",
     };
     json!({
         "id": node.id,
@@ -101,6 +104,7 @@ fn encode_custom_server_for_android(node: &crate::servers::CustomServerNode) -> 
         "obfsType": node.obfs_type,
         "obfsPassword": node.obfs_password,
         "grpcServiceName": node.grpc_service_name,
+        "httpUpgrade": node.http_upgrade,
         "congestionControl": node.congestion_control,
         "ssMethod": node.ss_method,
         "wgPrivateKey": node.wg_private_key,
@@ -137,6 +141,9 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         "TROJAN" => crate::servers::ServerProtocol::Trojan,
         "SHADOWSOCKS" | "SS" => crate::servers::ServerProtocol::Shadowsocks,
         "WIREGUARD" | "WG" => crate::servers::ServerProtocol::Wireguard,
+        "SOCKS5" | "SOCKS" => crate::servers::ServerProtocol::Socks5,
+        "HTTP_PROXY" | "HTTP" | "HTTPS" => crate::servers::ServerProtocol::HttpProxy,
+        "SSH" => crate::servers::ServerProtocol::Ssh,
         _ => return None,
     };
     let server = str_any("server", "server");
@@ -173,6 +180,11 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         obfs_type: str_any("obfs_type", "obfsType"),
         obfs_password: str_any("obfs_password", "obfsPassword"),
         grpc_service_name: str_any("grpc_service_name", "grpcServiceName"),
+        http_upgrade: obj
+            .get("http_upgrade")
+            .or_else(|| obj.get("httpUpgrade"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         congestion_control: str_any("congestion_control", "congestionControl"),
         ss_method: str_any("ss_method", "ssMethod"),
         wg_private_key: str_any("wg_private_key", "wgPrivateKey"),
@@ -293,6 +305,13 @@ fn encode_values_with_networks(
             "data_saver_enabled": profile.data_saver_enabled,
             "ai_guard_openai": profile.ai_guard_openai,
             "ai_guard_gemini": profile.ai_guard_gemini,
+            "transit_mode": profile.transit_mode,
+            "cloudflare_free_mode": profile.cloudflare_free_mode,
+            "bypass_ai_extended": profile.bypass_ai_extended,
+            "bypass_dev_cloud": profile.bypass_dev_cloud,
+            "bypass_productivity": profile.bypass_productivity,
+            "bypass_social_comm": profile.bypass_social_comm,
+            "bypass_media_travel": profile.bypass_media_travel,
             "process_proxy": profile.process_proxy,
             "process_direct": profile.process_direct,
         }),
@@ -423,7 +442,18 @@ fn apply_routing(
             _ => return false,
         }
     }
-    for key in ["data_saver_enabled", "ai_guard_openai", "ai_guard_gemini"] {
+    for key in [
+        "data_saver_enabled",
+        "ai_guard_openai",
+        "ai_guard_gemini",
+        "transit_mode",
+        "cloudflare_free_mode",
+        "bypass_ai_extended",
+        "bypass_dev_cloud",
+        "bypass_productivity",
+        "bypass_social_comm",
+        "bypass_media_travel",
+    ] {
         if let Some(raw) = object.get(key) {
             let Some(flag) = raw.as_bool() else {
                 return false;
@@ -432,6 +462,13 @@ fn apply_routing(
                 "data_saver_enabled" => candidate.data_saver_enabled = flag,
                 "ai_guard_openai" => candidate.ai_guard_openai = flag,
                 "ai_guard_gemini" => candidate.ai_guard_gemini = flag,
+                "transit_mode" => candidate.transit_mode = flag,
+                "cloudflare_free_mode" => candidate.cloudflare_free_mode = flag,
+                "bypass_ai_extended" => candidate.bypass_ai_extended = flag,
+                "bypass_dev_cloud" => candidate.bypass_dev_cloud = flag,
+                "bypass_productivity" => candidate.bypass_productivity = flag,
+                "bypass_social_comm" => candidate.bypass_social_comm = flag,
+                "bypass_media_travel" => candidate.bypass_media_travel = flag,
                 _ => {}
             }
             provided += 1;

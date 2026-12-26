@@ -118,6 +118,15 @@ class RoadShieldViewModel(
 
     fun setDarkTheme(enabled: Boolean) = repository.setDarkTheme(enabled)
 
+    fun setTransitMode(enabled: Boolean) = repository.setTransitMode(enabled)
+
+    fun setCloudflareFreeMode(enabled: Boolean) = repository.setCloudflareFreeMode(enabled)
+
+    fun setBypassPack(
+        pack: String,
+        enabled: Boolean,
+    ) = repository.setBypassPack(pack, enabled)
+
     fun applyRecommendedExclusions(packages: List<String>) = repository.applyRecommendedExclusions(packages)
 
     fun toggleWorkerRelay(relayId: String) = repository.toggleWorkerRelay(relayId)
