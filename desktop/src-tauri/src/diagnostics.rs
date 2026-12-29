@@ -37,7 +37,7 @@ fn build_http_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Optio
     Ok(ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.6.0")
+        .user_agent("RoadShield-Desktop/2.0.0")
         .build())
 }
 
@@ -171,7 +171,7 @@ pub fn compute_leak_verdict(
 pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
     let direct_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/1.6.0")
+        .user_agent("RoadShield-Desktop/2.0.0")
         .build();
     let tunnel_agent = build_http_agent(proxy_port, proxy_user, proxy_pass);
 

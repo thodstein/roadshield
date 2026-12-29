@@ -46,6 +46,109 @@ pub struct WatchdogStatus {
     pub events: VecDeque<String>,
 }
 
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DailyTraffic {
+    pub date: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+fn utc_today_string() -> String {
+    let secs = SystemClock.now_ms() / 1000;
+    format_utc_date(secs / 86_400)
+}
+
+fn format_utc_date(days_since_epoch: u64) -> String {
+    let z = days_since_epoch as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn traffic_stats_file() -> PathBuf {
+    app_data_dir().join("traffic-stats.json")
+}
+
+fn load_traffic_stats_from(path: &Path) -> Vec<DailyTraffic> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<DailyTraffic>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn record_traffic_delta_at(path: &Path, date: &str, up_delta: u64, down_delta: u64) -> Vec<DailyTraffic> {
+    if up_delta == 0 && down_delta == 0 {
+        return load_traffic_stats_from(path);
+    }
+    let mut stats = load_traffic_stats_from(path);
+    if let Some(existing) = stats.iter_mut().find(|item| item.date == date) {
+        existing.upload_bytes = existing.upload_bytes.saturating_add(up_delta);
+        existing.download_bytes = existing.download_bytes.saturating_add(down_delta);
+    } else {
+        stats.push(DailyTraffic {
+            date: date.to_string(),
+            upload_bytes: up_delta,
+            download_bytes: down_delta,
+        });
+    }
+    stats.sort_by(|a, b| a.date.cmp(&b.date));
+    if stats.len() > 14 {
+        let drop_n = stats.len() - 14;
+        stats.drain(0..drop_n);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&stats) {
+        let _ = std::fs::write(path, json);
+    }
+    stats
+}
+
+fn build_kill_switch_ps_script(enable: bool, singbox_path: &str) -> String {
+    if !enable {
+        return "Get-NetFirewallRule -DisplayName 'RoadShield-KillSwitch*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule".into();
+    }
+    let escaped = singbox_path.replace('\'', "''");
+    format!(
+        "Get-NetFirewallRule -DisplayName 'RoadShield-KillSwitch*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; \
+         New-NetFirewallRule -DisplayName 'RoadShield-KillSwitch-AllowSingbox' -Direction Outbound -Action Allow -Program '{escaped}' | Out-Null; \
+         New-NetFirewallRule -DisplayName 'RoadShield-KillSwitch-AllowLAN' -Direction Outbound -Action Allow -RemoteAddress @('127.0.0.0/8','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','::1/128','fe80::/10') | Out-Null; \
+         New-NetFirewallRule -DisplayName 'RoadShield-KillSwitch-BlockTCP' -Direction Outbound -Protocol TCP -Action Block -RemoteAddress @('0.0.0.0-9.255.255.255','11.0.0.0-126.255.255.255','128.0.0.0-172.15.255.255','172.32.0.0-192.167.255.255','192.169.0.0-255.255.255.255') | Out-Null; \
+         New-NetFirewallRule -DisplayName 'RoadShield-KillSwitch-BlockUDP' -Direction Outbound -Protocol UDP -Action Block -RemoteAddress @('0.0.0.0-9.255.255.255','11.0.0.0-126.255.255.255','128.0.0.0-172.15.255.255','172.32.0.0-192.167.255.255','192.169.0.0-255.255.255.255') | Out-Null"
+    )
+}
+
+fn apply_kill_switch_script(script: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let escaped = script.replace('\'', "''");
+        let launcher = format!(
+            "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-Command','{escaped}') -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
+        );
+        let status = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
+            .status()
+            .map_err(|e| format!("Не удалось запустить UAC PowerShell: {e}"))?;
+        if !status.success() {
+            return Err("Применение Firewall Kill Switch отменено или завершилось ошибкой".into());
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = script;
+        Err("Kill Switch поддерживается только на Windows".into())
+    }
+}
+
 pub struct SidecarState {
     child: Mutex<Option<Child>>,
     active_channel: Mutex<String>,
@@ -56,6 +159,9 @@ pub struct SidecarState {
     logs: Arc<Mutex<VecDeque<String>>>,
     tray: Mutex<Option<tauri::tray::TrayIcon>>,
     watchdog: Arc<Mutex<WatchdogStatus>>,
+    manual_disconnect_ssid: Mutex<Option<String>>,
+    kill_switch_active: AtomicBool,
+    last_traffic_totals: Mutex<(u64, u64)>,
 }
 
 impl Default for SidecarState {
@@ -74,6 +180,9 @@ impl Default for SidecarState {
                 last_event: "Ожидание подключения".into(),
                 ..WatchdogStatus::default()
             })),
+            manual_disconnect_ssid: Mutex::new(None),
+            kill_switch_active: AtomicBool::new(false),
+            last_traffic_totals: Mutex::new((0, 0)),
         }
     }
 }
@@ -1048,6 +1157,15 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
                 *started = None;
             }
             disable_system_proxy_if_enabled(state);
+            let (_, ssid, is_wifi) = detect_current_wifi_ssid();
+            if is_wifi && !ssid.is_empty() {
+                if let Ok(mut md) = state.manual_disconnect_ssid.lock() {
+                    *md = Some(ssid);
+                }
+            }
+            if let Ok(mut lt) = state.last_traffic_totals.lock() {
+                *lt = (0, 0);
+            }
             update_tray_visual(state, "disconnected", "RoadShield — Отключено");
             return Ok("Туннель остановлен: RoadShieldCoreService".into());
         }
@@ -1071,6 +1189,12 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         }
         if let Ok(mut started) = state.started_at.lock() {
             *started = Some(Instant::now());
+        }
+        if let Ok(mut md) = state.manual_disconnect_ssid.lock() {
+            *md = None;
+        }
+        if let Ok(mut lt) = state.last_traffic_totals.lock() {
+            *lt = (0, 0);
         }
         update_tray_visual(state, "connected", &format!("RoadShield — {active_label}"));
         return Ok(format!("Туннель запущен: {active_label}"));
@@ -1355,7 +1479,37 @@ fn spawn_watchdog(handle: tauri::AppHandle) {
                     }
                 }
             }
-            if !profile.watchdog_enabled || !is_tunnel_running_now(state.inner()) {
+            if !is_tunnel_running_now(state.inner()) {
+                if profile.auto_connect_untrusted_wifi {
+                    let (_, ssid, is_wifi) = detect_current_wifi_ssid();
+                    if is_wifi && !ssid.is_empty() {
+                        let trusted = profile
+                            .trusted_wifi_ssids
+                            .iter()
+                            .any(|t| t.trim().eq_ignore_ascii_case(&ssid));
+                        let manually_stopped_here = state
+                            .manual_disconnect_ssid
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .map(|m| m.eq_ignore_ascii_case(&ssid))
+                            .unwrap_or(false);
+                        if !trusted && !manually_stopped_here {
+                            push_watchdog_event(
+                                &state.watchdog,
+                                format!("Wi-Fi «{ssid}» не в списке доверенных — автоподключение"),
+                            );
+                            let _ = do_toggle(state.inner());
+                        } else if trusted {
+                            if let Ok(mut md) = state.manual_disconnect_ssid.lock() {
+                                *md = None;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !profile.watchdog_enabled {
                 continue;
             }
             let proxy_port = state.mixed_port.load(Ordering::Relaxed);
@@ -1860,7 +2014,7 @@ async fn get_clash_stats(state: State<'_, SidecarState>) -> Result<serde_json::V
     if secret.is_empty() {
         return Ok(serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 }));
     }
-    Ok(tauri::async_runtime::spawn_blocking(move || {
+    let (up, down, conns) = tauri::async_runtime::spawn_blocking(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_millis(800))
             .timeout(Duration::from_millis(1200))
@@ -1879,19 +2033,35 @@ async fn get_clash_stats(state: State<'_, SidecarState>) -> Result<serde_json::V
                         .and_then(|x| x.as_array())
                         .map(|a| a.len())
                         .unwrap_or(0);
-                    return serde_json::json!({
-                        "upload_total": up,
-                        "download_total": down,
-                        "active_connections": conns,
-                    });
+                    return (up, down, conns);
                 }
-                serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 })
+                (0, 0, 0)
             }
-            Err(_) => serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 }),
+            Err(_) => (0, 0, 0),
         }
     })
     .await
-    .unwrap_or_else(|_| serde_json::json!({ "upload_total": 0, "download_total": 0, "active_connections": 0 })))
+    .unwrap_or((0, 0, 0));
+
+    if (up > 0 || down > 0) && is_tunnel_running_now(state.inner()) {
+        if let Ok(mut lt) = state.last_traffic_totals.lock() {
+            let (prev_up, prev_down) = *lt;
+            let up_delta = up.saturating_sub(prev_up);
+            let down_delta = down.saturating_sub(prev_down);
+            *lt = (up, down);
+            if up_delta > 0 || down_delta > 0 {
+                let path = traffic_stats_file();
+                let today = utc_today_string();
+                let _ = record_traffic_delta_at(&path, &today, up_delta, down_delta);
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "upload_total": up,
+        "download_total": down,
+        "active_connections": conns,
+    }))
 }
 
 #[tauri::command]
@@ -2016,11 +2186,10 @@ async fn close_all_clash_connections(state: State<'_, SidecarState>) -> Result<S
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn apply_scenario(state: State<'_, SidecarState>, scenario: String) -> Result<String, String> {
+fn apply_scenario_inner(state: &SidecarState, scenario: &str) -> Result<String, String> {
     let raw = load_profile_raw()?;
     let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let label = match scenario.as_str() {
+    let label = match scenario {
         "train" => {
             profile.full_tunnel_mode = false;
             profile.transit_mode = true;
@@ -2070,10 +2239,54 @@ fn apply_scenario(state: State<'_, SidecarState>, scenario: String) -> Result<St
         _ => return Err("Неизвестный сценарий".into()),
     };
     save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
-    if is_tunnel_running_now(state.inner()) {
-        let _ = do_fix(state.inner());
+    if is_tunnel_running_now(state) {
+        let _ = do_fix(state);
     }
     Ok(label.into())
+}
+
+#[tauri::command]
+fn apply_scenario(state: State<'_, SidecarState>, scenario: String) -> Result<String, String> {
+    apply_scenario_inner(state.inner(), &scenario)
+}
+
+#[tauri::command]
+fn get_traffic_stats() -> Vec<DailyTraffic> {
+    load_traffic_stats_from(&traffic_stats_file())
+}
+
+#[tauri::command]
+fn reset_traffic_stats() -> Result<String, String> {
+    let _ = std::fs::remove_file(traffic_stats_file());
+    Ok("Статистика трафика сброшена".into())
+}
+
+#[tauri::command]
+fn get_kill_switch_status(state: State<'_, SidecarState>) -> bool {
+    state.kill_switch_active.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_kill_switch_enabled(state: State<'_, SidecarState>, enabled: bool) -> Result<String, String> {
+    let sb_path = find_sidecar()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| r"C:\Program Files\RoadShieldCore\sing-box.exe".into());
+    let script = build_kill_switch_ps_script(enabled, &sb_path);
+    apply_kill_switch_script(&script)?;
+    state.kill_switch_active.store(enabled, Ordering::Relaxed);
+    if let Ok(raw) = load_profile_raw() {
+        if let Ok(mut profile) = serde_json::from_str::<ProfileInput>(&raw) {
+            profile.kill_switch_enabled = enabled;
+            if let Ok(text) = serde_json::to_string(&profile) {
+                let _ = save_profile_raw(text);
+            }
+        }
+    }
+    Ok(if enabled {
+        "Kill Switch (Windows Firewall) включён: разрешены только LAN и sing-box.exe".into()
+    } else {
+        "Kill Switch (Windows Firewall) выключен, правила удалены".into()
+    })
 }
 
 #[tauri::command]
@@ -3144,13 +3357,19 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let sep1 = tauri::menu::PredefinedMenuItem::separator(app)?;
+            let sc_train = tauri::menu::MenuItem::with_id(app, "scenario_train", "🚆 Сценарий: Поезд", true, None::<&str>)?;
+            let sc_ai = tauri::menu::MenuItem::with_id(app, "scenario_ai", "🤖 Сценарий: AI Pro", true, None::<&str>)?;
+            let sc_hotel = tauri::menu::MenuItem::with_id(app, "scenario_hotel", "🏨 Сценарий: Отель", true, None::<&str>)?;
+            let sc_home = tauri::menu::MenuItem::with_id(app, "scenario_home", "🏠 Сценарий: Дом", true, None::<&str>)?;
+            let sep2 = tauri::menu::PredefinedMenuItem::separator(app)?;
             let show_item =
                 tauri::menu::MenuItem::with_id(app, "show", "Показать окно", true, None::<&str>)?;
             let quit_item =
                 tauri::menu::MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
             let menu = tauri::menu::Menu::with_items(
                 app,
-                &[&toggle_item, &fix_item, &mode_item, &show_item, &quit_item],
+                &[&toggle_item, &fix_item, &mode_item, &sep1, &sc_train, &sc_ai, &sc_hotel, &sc_home, &sep2, &show_item, &quit_item],
             )?;
             let icon = tauri::image::Image::new_owned(
                 tray_icon_rgba("disconnected"),
@@ -3173,6 +3392,22 @@ pub fn run() {
                     "mode" => {
                         let _ = toggle_tray_mode();
                     }
+                    "scenario_train" => {
+                        let state = app.state::<SidecarState>();
+                        let _ = apply_scenario_inner(state.inner(), "train");
+                    }
+                    "scenario_ai" => {
+                        let state = app.state::<SidecarState>();
+                        let _ = apply_scenario_inner(state.inner(), "ai_pro");
+                    }
+                    "scenario_hotel" => {
+                        let state = app.state::<SidecarState>();
+                        let _ = apply_scenario_inner(state.inner(), "hotel");
+                    }
+                    "scenario_home" => {
+                        let state = app.state::<SidecarState>();
+                        let _ = apply_scenario_inner(state.inner(), "home");
+                    }
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
@@ -3181,6 +3416,9 @@ pub fn run() {
                     }
                     "quit" => {
                         let state = app.state::<SidecarState>();
+                        if state.kill_switch_active.swap(false, Ordering::Relaxed) {
+                            let _ = apply_kill_switch_script(&build_kill_switch_ps_script(false, ""));
+                        }
                         stop_everything(state.inner());
                         app.exit(0);
                     }
@@ -3270,6 +3508,10 @@ pub fn run() {
             close_clash_connection,
             close_all_clash_connections,
             apply_scenario,
+            get_traffic_stats,
+            reset_traffic_stats,
+            get_kill_switch_status,
+            set_kill_switch_enabled,
             get_autostart_enabled,
             set_autostart_enabled,
             install_or_update_core_service
@@ -3341,5 +3583,38 @@ mod tests {
         let chosen = super::pick_free_local_port(port, port.saturating_add(1), port.saturating_add(20));
         assert_ne!(chosen, port);
         assert!(chosen >= port.saturating_add(1) && chosen <= port.saturating_add(20));
+    }
+
+    #[test]
+    fn traffic_stats_rollover_caps_at_14_days() {
+        let path = std::env::temp_dir().join(format!("roadshield-traffic-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        for day in 1..=18 {
+            super::record_traffic_delta_at(&path, &format!("2026-12-{day:02}"), 100, 200);
+        }
+        let stats = super::record_traffic_delta_at(&path, "2026-12-18", 50, 75);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(stats.len(), 14);
+        assert_eq!(stats.first().unwrap().date, "2026-12-05");
+        assert_eq!(stats.last().unwrap().date, "2026-12-18");
+        assert_eq!(stats.last().unwrap().upload_bytes, 150);
+        assert_eq!(stats.last().unwrap().download_bytes, 275);
+    }
+
+    #[test]
+    fn kill_switch_script_contains_rules_and_remove() {
+        let on = super::build_kill_switch_ps_script(true, r"C:\RoadShield\sing-box.exe");
+        assert!(on.contains("RoadShield-KillSwitch-AllowSingbox"));
+        assert!(on.contains("RoadShield-KillSwitch-AllowLAN"));
+        assert!(on.contains("RoadShield-KillSwitch-BlockTCP"));
+        assert!(on.contains("RoadShield-KillSwitch-BlockUDP"));
+        let off = super::build_kill_switch_ps_script(false, "");
+        assert!(off.contains("Remove-NetFirewallRule"));
+    }
+
+    #[test]
+    fn utc_date_format_matches_epoch() {
+        assert_eq!(super::format_utc_date(0), "1970-01-01");
+        assert_eq!(super::format_utc_date(20_813), "2026-12-26");
     }
 }

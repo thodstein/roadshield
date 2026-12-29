@@ -546,6 +546,12 @@ pub struct ProfileInput {
     pub geoip_ru_direct: bool,
     #[serde(default)]
     pub active_scenario: String,
+    #[serde(default)]
+    pub auto_connect_untrusted_wifi: bool,
+    #[serde(default)]
+    pub trusted_wifi_ssids: Vec<String>,
+    #[serde(default)]
+    pub kill_switch_enabled: bool,
 }
 
 fn default_fallback_dns() -> String {
@@ -629,6 +635,9 @@ impl ProfileInput {
             auto_refresh_hours: default_auto_refresh_hours(),
             geoip_ru_direct: true,
             active_scenario: String::new(),
+            auto_connect_untrusted_wifi: false,
+            trusted_wifi_ssids: vec![],
+            kill_switch_enabled: false,
         }
     }
 
@@ -2122,6 +2131,9 @@ mod tests {
             auto_refresh_hours: default_auto_refresh_hours(),
             geoip_ru_direct: true,
             active_scenario: String::new(),
+            auto_connect_untrusted_wifi: false,
+            trusted_wifi_ssids: vec![],
+            kill_switch_enabled: false,
         }
     }
 

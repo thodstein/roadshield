@@ -57,6 +57,7 @@ data class SyncRoutingSettings(
     val geoip_ru_direct: Boolean? = null,
     val active_scenario: String? = null,
     val service_node_bindings: Map<String, String>? = null,
+    val auto_connect_on_boot: Boolean? = null,
 )
 
 @Serializable
@@ -167,6 +168,7 @@ object ProfileSyncCodec {
                 put("auto_refresh_hours", profile.autoRefreshHours)
                 put("geoip_ru_direct", profile.geoipRuDirect)
                 put("active_scenario", profile.activeScenario)
+                put("auto_connect_on_boot", profile.autoConnectOnBoot)
                 if (profile.serviceNodeBindings.isNotEmpty()) {
                     put(
                         "service_node_bindings",
@@ -444,6 +446,10 @@ object ProfileSyncCodec {
                                     !(k == "youtube" && v.startsWith("cf-worker-"))
                             }.associate { it.key to it.value }
                     candidate = candidate.copy(serviceNodeBindings = cleaned)
+                    provided++
+                }
+                settings.auto_connect_on_boot?.let {
+                    candidate = candidate.copy(autoConnectOnBoot = it)
                     provided++
                 }
                 require(provided > 0)

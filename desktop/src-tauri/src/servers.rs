@@ -1674,7 +1674,7 @@ pub fn fetch_subscription_nodes(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
-        .user_agent("RoadShield-Desktop/1.6.0")
+        .user_agent("RoadShield-Desktop/2.0.0")
         .build();
     let resp = agent
         .get(url)

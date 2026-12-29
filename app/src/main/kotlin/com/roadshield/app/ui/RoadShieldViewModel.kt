@@ -46,6 +46,7 @@ class RoadShieldViewModel(
     val updateState = repository.updateState
     val network = repository.network
     val lastSrsUpdate = repository.lastSrsUpdate
+    val trafficStats = repository.trafficStats
     val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
 
     private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
@@ -111,6 +112,12 @@ class RoadShieldViewModel(
     fun setYoutubeEnabled(enabled: Boolean) = repository.setYoutubeEnabled(enabled)
 
     fun setHotspotEnabled(enabled: Boolean) = repository.setHotspotEnabled(enabled)
+
+    fun setAutoConnectOnBoot(enabled: Boolean) = repository.setAutoConnectOnBoot(enabled)
+
+    fun resetTrafficStats() = repository.resetTrafficStats()
+
+    fun refreshHotspotIp() = repository.refreshHotspotIp()
 
     fun setAiGuard(
         openAi: Boolean,

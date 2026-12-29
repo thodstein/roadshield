@@ -75,8 +75,12 @@ class MainActivity : FragmentActivity() {
             requestConnect()
         }
         intent?.data?.let { uri ->
-            if (uri.scheme == "roadshield-sync" && uri.host == "pair") {
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "roadshield-sync" && uri.host == "pair") {
                 viewModel.handleSyncPairingUri(uri.toString())
+                intent.data = null
+            } else if (scheme in setOf("vless", "hy2", "hysteria2", "tuic", "trojan", "ss", "ssh")) {
+                viewModel.importServerUris(uri.toString())
                 intent.data = null
             }
         }

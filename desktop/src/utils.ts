@@ -145,6 +145,9 @@ export const parseProfileJson = (raw: string, prev: ProfileForm): ProfileForm =>
     auto_refresh_hours: Number(parsed.auto_refresh_hours ?? prev.auto_refresh_hours),
     geoip_ru_direct: Boolean(parsed.geoip_ru_direct ?? prev.geoip_ru_direct),
     active_scenario: String(parsed.active_scenario ?? prev.active_scenario),
+    auto_connect_untrusted_wifi: Boolean(parsed.auto_connect_untrusted_wifi ?? prev.auto_connect_untrusted_wifi),
+    trusted_wifi_ssids: toCsv(parsed.trusted_wifi_ssids),
+    kill_switch_enabled: Boolean(parsed.kill_switch_enabled ?? prev.kill_switch_enabled),
     hotspot_user: String(parsed.hotspot_user ?? prev.hotspot_user),
     hotspot_password: String(parsed.hotspot_password ?? prev.hotspot_password),
     youtube_channel: String(parsed.youtube_channel ?? prev.youtube_channel),
@@ -181,6 +184,7 @@ export const buildProfilePayload = (p: ProfileForm) => ({
   process_direct: p.process_direct.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
   custom_proxy_domains: p.custom_proxy_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
   custom_direct_domains: p.custom_direct_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
+  trusted_wifi_ssids: p.trusted_wifi_ssids.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
 });
 
 export const SCENARIOS: { id: "train" | "ai_pro" | "hotel" | "home"; icon: string; title: string; hint: string }[] = [

@@ -93,6 +93,13 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 
+@kotlinx.serialization.Serializable
+data class DailyTrafficStat(
+    val date: String,
+    val uploadBytes: Long = 0L,
+    val downloadBytes: Long = 0L,
+)
+
 data class ServerProbeStatus(
     val tag: String,
     val reachable: Boolean,
@@ -184,6 +191,17 @@ class RoadShieldRepository(
 
     private val _serverPings = MutableStateFlow<Map<String, ServerProbeStatus>>(emptyMap())
     val serverPings: StateFlow<Map<String, ServerProbeStatus>> = _serverPings
+
+    private val _trafficStats = MutableStateFlow<List<DailyTrafficStat>>(emptyList())
+    val trafficStats: StateFlow<List<DailyTrafficStat>> = _trafficStats
+
+    private val trafficStatsLock = Any()
+
+    @Volatile
+    private var lastTrafficPersistMs = 0L
+
+    private val trafficStatsFile: File
+        get() = File(context.filesDir, "traffic-stats.json")
 
     @Volatile
     private var pausedByCaptivePortal = false
@@ -324,6 +342,14 @@ class RoadShieldRepository(
         _networkProfileRecords.value = runCatching { networkProfiles.activeRecords() }.getOrDefault(emptyList())
         _lastSrsUpdate.value = runCatching { settingsStore.lastSrsUpdateEpochMs.first() }.getOrDefault(0L)
         _biometricLockEnabled.value = runCatching { settingsStore.biometricLockEnabled.first() }.getOrDefault(false)
+        _trafficStats.value =
+            runCatching {
+                if (trafficStatsFile.isFile) {
+                    json.decodeFromString(ListSerializer(DailyTrafficStat.serializer()), trafficStatsFile.readText()).takeLast(14)
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
     }
 
     fun setBiometricLockEnabled(enabled: Boolean) {
@@ -991,10 +1017,153 @@ class RoadShieldRepository(
     }
 
     fun setHotspotEnabled(enabled: Boolean) {
-        updateProfile { it.copy(hotspotEnabled = enabled) }
+        updateProfile { profile ->
+            if (enabled) {
+                val detected = detectHotspotIpv4()
+                if (detected != null && detected != profile.hotspot.phoneIp) {
+                    profile.copy(hotspotEnabled = true, hotspot = profile.hotspot.copy(phoneIp = detected))
+                } else {
+                    profile.copy(hotspotEnabled = true)
+                }
+            } else {
+                profile.copy(hotspotEnabled = false)
+            }
+        }
         if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
             connect()
         }
+    }
+
+    fun setAutoConnectOnBoot(enabled: Boolean) {
+        updateProfile(
+            if (enabled) "Автоподключение при загрузке включено" else "Автоподключение при загрузке выключено",
+        ) {
+            it.copy(autoConnectOnBoot = enabled)
+        }
+    }
+
+    suspend fun connectIfAutoBootEnabled() {
+        if (_profile.value.warp.privateKey.isBlank() && _profile.value.customServers.isEmpty()) {
+            hydrate()
+        }
+        if (!_profile.value.autoConnectOnBoot) return
+        if (android.net.VpnService.prepare(context) != null) {
+            log("boot: VPN consent not granted, skipping auto-connect")
+            return
+        }
+        log("boot: Always-On auto-connect starting VPN")
+        connect()
+    }
+
+    fun detectHotspotIpv4(): String? =
+        runCatching {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+            val candidates = mutableListOf<Pair<String, String>>()
+            val excluded = listOf("tun", "tap", "wg", "tailscale", "rmnet", "ccmni", "dummy", "p2p", "v4-", "zt")
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                val usable = runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
+                if (!usable) continue
+                val name = iface.name.lowercase()
+                if (excluded.any { name.contains(it) }) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is java.net.Inet4Address &&
+                        addr.isSiteLocalAddress &&
+                        !addr.isLoopbackAddress &&
+                        !addr.isLinkLocalAddress
+                    ) {
+                        val ip = addr.hostAddress ?: continue
+                        candidates += name to ip
+                    }
+                }
+            }
+            candidates.firstOrNull { (n, _) -> n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("rndis") }?.second
+                ?: candidates.firstOrNull { (_, ip) -> ip.startsWith("192.168.43.") }?.second
+                ?: LocalSyncAddress.selectCurrent()?.hostAddress
+        }.getOrNull()
+
+    fun refreshHotspotIp() {
+        scope.launch {
+            val detected = withContext(Dispatchers.IO) { detectHotspotIpv4() }
+            if (detected != null) {
+                updateProfile("IP точки доступа: $detected") { p ->
+                    p.copy(hotspot = p.hotspot.copy(phoneIp = detected))
+                }
+            } else {
+                _message.value = "Не удалось определить локальный IP (включите точку доступа или Wi-Fi)"
+            }
+        }
+    }
+
+    private fun currentUtcDate(): String {
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+        return fmt.format(java.util.Date())
+    }
+
+    fun recordTrafficDelta(
+        uploadDelta: Long,
+        downloadDelta: Long,
+    ) {
+        if (uploadDelta <= 0L && downloadDelta <= 0L) return
+        val today = currentUtcDate()
+        val updated =
+            synchronized(trafficStatsLock) {
+                val list = _trafficStats.value.toMutableList()
+                val idx = list.indexOfFirst { it.date == today }
+                if (idx >= 0) {
+                    val cur = list[idx]
+                    list[idx] =
+                        cur.copy(
+                            uploadBytes = cur.uploadBytes + uploadDelta.coerceAtLeast(0L),
+                            downloadBytes = cur.downloadBytes + downloadDelta.coerceAtLeast(0L),
+                        )
+                } else {
+                    list +=
+                        DailyTrafficStat(
+                            date = today,
+                            uploadBytes = uploadDelta.coerceAtLeast(0L),
+                            downloadBytes = downloadDelta.coerceAtLeast(0L),
+                        )
+                }
+                val trimmed = list.sortedBy { it.date }.takeLast(14)
+                _trafficStats.value = trimmed
+                trimmed
+            }
+        val now = System.currentTimeMillis()
+        if (now - lastTrafficPersistMs >= 10_000L) {
+            lastTrafficPersistMs = now
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    trafficStatsFile.writeText(json.encodeToString(ListSerializer(DailyTrafficStat.serializer()), updated))
+                }
+            }
+        }
+    }
+
+    fun flushTrafficStats() {
+        val snapshot = synchronized(trafficStatsLock) { _trafficStats.value }
+        lastTrafficPersistMs = System.currentTimeMillis()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                trafficStatsFile.writeText(json.encodeToString(ListSerializer(DailyTrafficStat.serializer()), snapshot))
+            }
+        }
+    }
+
+    fun resetTrafficStats() {
+        synchronized(trafficStatsLock) {
+            _trafficStats.value = emptyList()
+        }
+        lastTrafficPersistMs = 0L
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                if (trafficStatsFile.exists()) trafficStatsFile.delete()
+            }
+        }
+        _message.value = "Статистика трафика сброшена"
     }
 
     fun setAiGuard(
@@ -1598,7 +1767,7 @@ class RoadShieldRepository(
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/1.6.1")
+                                .header("User-Agent", "RoadShield/2.0.0")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use

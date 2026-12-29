@@ -83,6 +83,13 @@ fun ServersScreen(vm: RoadShieldViewModel) {
         mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
     }
     var showWorkerRelays by remember { mutableStateOf(false) }
+    var showRelayWizard by remember { mutableStateOf(false) }
+    var relayMode by remember { mutableStateOf("deno") }
+    var relayUuid by remember { mutableStateOf(java.util.UUID.randomUUID().toString()) }
+    var relayHost by remember { mutableStateOf("") }
+    var relayUser by remember { mutableStateOf("root") }
+    var relayPass by remember { mutableStateOf("") }
+    var relayPort by remember { mutableStateOf("22") }
     var serverSearch by remember { mutableStateOf("") }
     var protoFilter by remember { mutableStateOf("all") }
     var sortMode by remember { mutableStateOf("pinned") }
@@ -471,6 +478,150 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                     }
                     OutlinedButton(onClick = { vm.regeneratePreset() }, enabled = !busy, modifier = Modifier.weight(1f)) {
                         Text("Пресет", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        // Collapsible Private Relay Wizard (without Cloudflare)
+        RsCard(modifier = Modifier.fillMaxWidth(), borderColor = RoadShieldAccent.copy(alpha = 0.35f)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Мастер личного релея (без Cloudflare)", fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { showRelayWizard = !showRelayWizard }) {
+                        Text(if (showRelayWizard) "Скрыть" else "Открыть", fontSize = 11.sp)
+                    }
+                }
+                if (showRelayWizard) {
+                    val copyText: (String, String) -> Unit = { value, label ->
+                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText(label, value))
+                        vm.showMessage("$label скопирован")
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf("deno" to "Deno Deploy", "vps" to "VPS Reality", "ssh" to "SSH").forEach { (id, lbl) ->
+                            FilterChip(
+                                selected = relayMode == id,
+                                onClick = { relayMode = id },
+                                label = { Text(lbl, fontSize = 10.sp) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    when (relayMode) {
+                        "deno" -> {
+                            val cleanHost = relayHost.trim().ifBlank { "<PROJECT>.deno.dev" }
+                            val denoUri = "vless://$relayUuid@$cleanHost:443?encryption=none&security=tls&sni=$cleanHost&type=ws&host=$cleanHost&path=/&fp=chrome#Deno-Relay"
+                            Text(
+                                "1. Создайте проект на dash.deno.com и вставьте scripts/deploy-independent-relay/deno-vless.ts.",
+                                fontSize = 11.sp,
+                                color = RoadShieldMuted,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = relayUuid,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("UUID") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedButton(onClick = { relayUuid = java.util.UUID.randomUUID().toString() }) {
+                                    Text("Новый", fontSize = 10.sp)
+                                }
+                            }
+                            OutlinedTextField(
+                                value = relayHost,
+                                onValueChange = { relayHost = it },
+                                label = { Text("Домен (например my-relay.deno.dev)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(denoUri, fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = RoadShieldMuted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(onClick = { copyText(denoUri, "VLESS URI") }, modifier = Modifier.weight(1f)) {
+                                    Text("Копировать URI", fontSize = 11.sp)
+                                }
+                                Button(
+                                    onClick = {
+                                        vm.importServerUris(denoUri)
+                                        showRelayWizard = false
+                                    },
+                                    enabled = relayHost.isNotBlank(),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Импортировать", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                        "vps" -> {
+                            val vpsCmd = "sudo bash vps-reality-setup.sh www.microsoft.com 443 RoadShield-VPS"
+                            Text(
+                                "Самый устойчивый к ТСПУ вариант на любом Ubuntu/Debian VPS. Скопируйте scripts/deploy-independent-relay/vps-reality-setup.sh и выполните:",
+                                fontSize = 11.sp,
+                                color = RoadShieldMuted,
+                            )
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Text(vpsCmd, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(10.dp))
+                            }
+                            Button(onClick = { copyText(vpsCmd, "Команда VPS") }, modifier = Modifier.fillMaxWidth()) {
+                                Text("Копировать команду", fontSize = 11.sp)
+                            }
+                        }
+                        "ssh" -> {
+                            val cleanHost = relayHost.trim().ifBlank { "<SERVER_IP>" }
+                            val encodedUser = java.net.URLEncoder.encode(relayUser, "UTF-8")
+                            val encodedPass = java.net.URLEncoder.encode(relayPass, "UTF-8")
+                            val sshUri = "ssh://$encodedUser:$encodedPass@$cleanHost:${relayPort.ifBlank { "22" }}#My-SSH-Tunnel"
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = relayHost,
+                                    onValueChange = { relayHost = it },
+                                    label = { Text("IP / хост") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = relayPort,
+                                    onValueChange = { v -> relayPort = v.filter(Char::isDigit).take(5) },
+                                    label = { Text("Порт") },
+                                    singleLine = true,
+                                    modifier = Modifier.width(84.dp),
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = relayUser,
+                                    onValueChange = { relayUser = it },
+                                    label = { Text("Логин") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = relayPass,
+                                    onValueChange = { relayPass = it },
+                                    label = { Text("Пароль") },
+                                    singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(onClick = { copyText(sshUri, "SSH URI") }, modifier = Modifier.weight(1f)) {
+                                    Text("Копировать URI", fontSize = 11.sp)
+                                }
+                                Button(
+                                    onClick = {
+                                        vm.importServerUris(sshUri)
+                                        showRelayWizard = false
+                                    },
+                                    enabled = relayHost.isNotBlank() && relayUser.isNotBlank() && relayPass.isNotEmpty(),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Импортировать", fontSize = 11.sp)
+                                }
+                            }
+                        }
                     }
                 }
             }

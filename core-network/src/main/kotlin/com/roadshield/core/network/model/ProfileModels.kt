@@ -272,6 +272,8 @@ data class RoadShieldProfile(
     val accentColor: String = "sky",
     /** UI theme preference (dark mode by default per TZ §8). */
     val darkTheme: Boolean = true,
+    /** Auto-connect VPN on device boot if VPN consent was already granted. */
+    val autoConnectOnBoot: Boolean = false,
 ) {
     fun hasValidWarp(): Boolean = warp.validate().isEmpty()
 

@@ -1,6 +1,8 @@
 import { renderQrSvg } from "../qr";
+import { TrafficStatsCard } from "./TrafficStatsCard";
 import type {
   CleanCatalog,
+  DailyTraffic,
   DesktopUpdateInfo,
   NetworkProfile,
   Preset,
@@ -76,6 +78,11 @@ export function SettingsTab(props: {
   onClearNetProfiles: () => void;
   onNotify: (msg: string) => void;
   onOpenOnboarding: () => void;
+  currentSsid?: string;
+  killSwitchActive: boolean;
+  onToggleKillSwitch: (next: boolean) => void;
+  trafficStats: DailyTraffic[];
+  onResetTrafficStats: () => void;
 }) {
   const { profile, catalog, busy, smartDnsPings, watchdog, desktopUpdate } = props;
 
@@ -168,6 +175,38 @@ export function SettingsTab(props: {
           <label className="flex items-center justify-between text-[10px] text-rs-text">
             <span>TLS Fragment (анти-ТСПУ)</span>
             <input type="checkbox" checked={profile.tls_fragment_enabled} onChange={(e) => props.onSetField("tls_fragment_enabled", e.target.checked)} className="accent-sky-400" />
+          </label>
+          <label className="flex items-center justify-between text-[10px] text-rs-text">
+            <span>Автоподключение на незнакомом Wi-Fi</span>
+            <input type="checkbox" checked={profile.auto_connect_untrusted_wifi} onChange={(e) => props.onSetField("auto_connect_untrusted_wifi", e.target.checked)} className="accent-sky-400" />
+          </label>
+          {profile.auto_connect_untrusted_wifi && (
+            <div className="flex gap-1">
+              <input
+                value={profile.trusted_wifi_ssids}
+                onChange={(e) => props.onSetField("trusted_wifi_ssids", e.target.value)}
+                placeholder="Доверенные SSID (через запятую)"
+                className="rs-input flex-1 text-[10px]"
+              />
+              {props.currentSsid && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const items = profile.trusted_wifi_ssids.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+                    if (props.currentSsid && !items.some((s) => s.toLowerCase() === props.currentSsid?.toLowerCase())) {
+                      props.onSetField("trusted_wifi_ssids", [...items, props.currentSsid].join(", "));
+                    }
+                  }}
+                  className="rs-btn shrink-0 text-[9px]"
+                >
+                  + Wi-Fi
+                </button>
+              )}
+            </div>
+          )}
+          <label className="flex items-center justify-between text-[10px] text-rs-text">
+            <span>Kill Switch (Windows Firewall, UAC)</span>
+            <input type="checkbox" checked={props.killSwitchActive} onChange={(e) => props.onToggleKillSwitch(e.target.checked)} className="accent-rose-500" />
           </label>
           <label className="flex items-center justify-between text-[10px] text-rs-text">
             <span>Автообновление подписок</span>
@@ -358,6 +397,8 @@ export function SettingsTab(props: {
           )}
         </section>
       </div>
+
+      <TrafficStatsCard stats={props.trafficStats} onReset={props.onResetTrafficStats} />
     </div>
   );
 }

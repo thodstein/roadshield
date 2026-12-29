@@ -24,6 +24,7 @@ import com.roadshield.app.R
 import com.roadshield.app.data.RoadShieldRepository
 import com.roadshield.app.runtime.ConnectionState
 import com.roadshield.app.runtime.VpnRuntime
+import com.roadshield.app.widget.RoadShieldWidgetProvider
 import com.roadshield.core.health.PacServer
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.pac.PacGenerator
@@ -114,6 +115,7 @@ class RoadShieldVpnService :
             ACTION_CONNECT -> handleConnect(intent)
             ACTION_DISCONNECT -> handleDisconnect()
             ACTION_FIX -> handleFix()
+            ACTION_RETEST_NODE -> handleRetestNode()
         }
         return START_STICKY
     }
@@ -184,6 +186,7 @@ class RoadShieldVpnService :
                 VpnRuntime.appendLog("vpn: libbox started ($requestedChannel)")
                 val statusLabel = if (requestedLatency != null) "$requestedChannel • ${requestedLatency} мс" else requestedChannel
                 updateNotification("Подключено", "Активный канал: $statusLabel")
+                RoadShieldWidgetProvider.updateAll(this@RoadShieldVpnService)
                 startPacServerIfNeeded(profile)
                 startStatsLoop(statusLabel)
                 startWatchdogLoop(profile)
@@ -283,7 +286,12 @@ class RoadShieldVpnService :
                     val rx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
                     val tx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
                     if (rx >= lastRx && tx >= lastTx) {
-                        VpnRuntime.updateTraffic(tx - lastTx, rx - lastRx, intervalSeconds = 2L)
+                        val txDelta = tx - lastTx
+                        val rxDelta = rx - lastRx
+                        VpnRuntime.updateTraffic(txDelta, rxDelta, intervalSeconds = 2L)
+                        if (txDelta > 0L || rxDelta > 0L) {
+                            repository.recordTrafficDelta(txDelta, rxDelta)
+                        }
                     }
                     lastRx = rx
                     lastTx = tx
@@ -361,7 +369,35 @@ class RoadShieldVpnService :
         }
     }
 
+    private fun handleRetestNode() {
+        scope.launch(Dispatchers.IO) {
+            val secret = repository.profile.value.clashApiSecret
+            if (secret.isBlank()) return@launch
+            val client =
+                okhttp3.OkHttpClient
+                    .Builder()
+                    .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+            listOf("primary-auto-out", "non-worker-auto-out").forEach { grp ->
+                val req =
+                    okhttp3.Request
+                        .Builder()
+                        .url("http://127.0.0.1:9090/group/$grp/delay?timeout=4500&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
+                        .header("Authorization", "Bearer $secret")
+                        .build()
+                runCatching { client.newCall(req).execute().use { } }
+            }
+            VpnRuntime.appendLog("vpn: node retest triggered from notification")
+            if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                val label = VpnRuntime.activeChannel.value.ifBlank { "Активный туннель" }
+                updateNotification("Подключено", label)
+            }
+        }
+    }
+
     private fun handleDisconnect() {
+        repository.flushTrafficStats()
         statsJob?.cancel()
         statsJob = null
         watchdogJob?.cancel()
@@ -379,6 +415,7 @@ class RoadShieldVpnService :
         tunInterface = null
         VpnRuntime.setActiveChannel("")
         VpnRuntime.setState(ConnectionState.DISCONNECTED)
+        RoadShieldWidgetProvider.updateAll(this)
         VpnRuntime.appendLog("vpn: disconnected")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -388,6 +425,7 @@ class RoadShieldVpnService :
         lastConfigJson = null
         VpnRuntime.appendLog("vpn: $message")
         VpnRuntime.setError(message)
+        RoadShieldWidgetProvider.updateAll(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -398,6 +436,7 @@ class RoadShieldVpnService :
     }
 
     override fun onDestroy() {
+        repository.flushTrafficStats()
         statsJob?.cancel()
         watchdogJob?.cancel()
         lastConfigJson = null
@@ -414,6 +453,7 @@ class RoadShieldVpnService :
         if (VpnRuntime.state.value != ConnectionState.DISCONNECTED) {
             VpnRuntime.setState(ConnectionState.DISCONNECTED)
         }
+        RoadShieldWidgetProvider.updateAll(this)
         scope.cancel()
         super.onDestroy()
     }
@@ -864,8 +904,23 @@ class RoadShieldVpnService :
                 Intent(this, RoadShieldVpnService::class.java).setAction(ACTION_FIX),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+        val retest =
+            PendingIntent.getService(
+                this,
+                3,
+                Intent(this, RoadShieldVpnService::class.java).setAction(ACTION_RETEST_NODE),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
         val bandwidth = VpnRuntime.downloadBytes.value + VpnRuntime.uploadBytes.value
-        val statsText = if (bandwidth > 0) "$text • ${bandwidth / 1024} КБ" else text
+        val upRate = formatNotificationRate(VpnRuntime.uploadSpeedBps.value)
+        val downRate = formatNotificationRate(VpnRuntime.downloadSpeedBps.value)
+        val statsText =
+            if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                val totalLabel = if (bandwidth >= 1024 * 1024) "%.1f МБ".format(bandwidth / (1024.0 * 1024.0)) else "${bandwidth / 1024} КБ"
+                "$text • ↑$upRate ↓$downRate • $totalLabel"
+            } else {
+                text
+            }
         return NotificationCompat
             .Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_shield)
@@ -875,10 +930,18 @@ class RoadShieldVpnService :
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, "Сменить узел", retest)
             .addAction(0, "Починить", fix)
             .addAction(0, "Отключить", disconnect)
             .build()
     }
+
+    private fun formatNotificationRate(bytesPerSec: Long): String =
+        when {
+            bytesPerSec >= 1024L * 1024L -> "%.1f МБ/с".format(bytesPerSec / (1024.0 * 1024.0))
+            bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} КБ/с"
+            else -> "$bytesPerSec Б/с"
+        }
 
     private fun updateNotification(
         title: String,
@@ -904,6 +967,7 @@ class RoadShieldVpnService :
         const val ACTION_CONNECT = "com.roadshield.app.action.CONNECT"
         const val ACTION_DISCONNECT = "com.roadshield.app.action.DISCONNECT"
         const val ACTION_FIX = "com.roadshield.app.action.FIX"
+        const val ACTION_RETEST_NODE = "com.roadshield.app.action.RETEST_NODE"
         const val EXTRA_CONFIG_PATH = "config_path"
         const val EXTRA_PROFILE_JSON = "profile_json"
         const val EXTRA_ACTIVE_CHANNEL = "active_channel"

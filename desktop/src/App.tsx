@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { HomeTab } from "./components/HomeTab";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { PrivateRelayWizardModal } from "./components/PrivateRelayWizardModal";
 import { RoutesTab } from "./components/RoutesTab";
 import { ServersTab } from "./components/ServersTab";
 import { SettingsTab } from "./components/SettingsTab";
@@ -14,6 +15,7 @@ import {
   type ClaudeSafety,
   type CleanCatalog,
   type CustomServerNode,
+  type DailyTraffic,
   type DesktopUpdateInfo,
   type HealthItem,
   type LiveConnection,
@@ -110,6 +112,9 @@ export default function App() {
   const [showSyncQr, setShowSyncQr] = useState(false);
   const [watchdog, setWatchdog] = useState<WatchdogStatus | null>(null);
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const [showRelayWizard, setShowRelayWizard] = useState(false);
+  const [killSwitchActive, setKillSwitchActive] = useState(false);
+  const [trafficStats, setTrafficStats] = useState<DailyTraffic[]>([]);
 
   const pushToast = useCallback((text: string, kind: ToastItem["kind"] = "info") => {
     const clean = text.trim();
@@ -146,6 +151,8 @@ export default function App() {
       setProfileSaved(configured);
       setHelloLock(hLock);
       void invoke<WatchdogStatus>("get_watchdog_status").then(setWatchdog).catch(() => {});
+      void invoke<boolean>("get_kill_switch_status").then(setKillSwitchActive).catch(() => {});
+      void invoke<DailyTraffic[]>("get_traffic_stats").then(setTrafficStats).catch(() => {});
       try {
         await invoke<string>("ping_service");
         setServiceOnline(true);
@@ -374,7 +381,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v1.6.0 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.0.0 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -568,6 +575,7 @@ export default function App() {
               else setProfile(next);
             })
           }
+          onOpenRelayWizard={() => setShowRelayWizard(true)}
           onNotify={(msg) => pushToast(msg, "info")}
         />
       )}
@@ -761,6 +769,44 @@ export default function App() {
           onClearNetProfiles={() => void run("Сети", async () => { await invoke("clear_network_profiles"); setNetProfiles([]); pushToast("Память сетей очищена", "info"); })}
           onNotify={(msg) => pushToast(msg, "info")}
           onOpenOnboarding={() => setShowOnboarding(true)}
+          currentSsid={netInfo?.is_wifi ? netInfo.ssid : undefined}
+          killSwitchActive={killSwitchActive}
+          onToggleKillSwitch={(next) =>
+            void run("Kill Switch", async () => {
+              pushToast(await invoke<string>("set_kill_switch_enabled", { enabled: next }), next ? "success" : "info");
+              setKillSwitchActive(next);
+            })
+          }
+          trafficStats={trafficStats}
+          onResetTrafficStats={() =>
+            void run("Сброс статистики", async () => {
+              pushToast(await invoke<string>("reset_traffic_stats"), "info");
+              setTrafficStats([]);
+            })
+          }
+        />
+      )}
+
+      {showRelayWizard && (
+        <PrivateRelayWizardModal
+          onImportUri={(uri) =>
+            void run("Импорт релея", async () => {
+              const res = await invoke<{ nodes: CustomServerNode[]; errors: string[] }>("import_server_uris", { rawText: uri });
+              if (res.nodes.length === 0) {
+                pushToast(res.errors[0] ?? "Не удалось импортировать URI", "error");
+                return;
+              }
+              const merged = [
+                ...profile.custom_servers.filter((old) => !res.nodes.some((n) => n.id === old.id)),
+                ...res.nodes,
+              ];
+              const next = { ...profile, custom_servers: merged };
+              if (profileSaved) await persistProfile(next, `Релей добавлен: ${res.nodes[0].name}`);
+              else setProfile(next);
+            })
+          }
+          onNotify={(msg) => pushToast(msg, "success")}
+          onClose={() => setShowRelayWizard(false)}
         />
       )}
 

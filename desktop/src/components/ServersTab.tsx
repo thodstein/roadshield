@@ -28,6 +28,7 @@ export function ServersTab(props: {
   onTogglePin: (id: string) => void;
   onRemoveServer: (id: string) => void;
   onImportUris: (overrideText?: string) => void;
+  onOpenRelayWizard: () => void;
   onNotify: (text: string) => void;
 }) {
   const { profile, catalog, busy, pings, edgePings, scan, clashProxies } = props;
@@ -284,6 +285,9 @@ export function ServersTab(props: {
               Импортировать
             </button>
           </div>
+          <button type="button" onClick={props.onOpenRelayWizard} className="rs-btn w-full text-[10px]">
+            Мастер личного релея (Deno / VPS / SSH)
+          </button>
         </section>
 
         <section className="rs-card space-y-1.5">

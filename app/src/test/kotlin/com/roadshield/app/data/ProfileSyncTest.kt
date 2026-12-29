@@ -204,4 +204,15 @@ class ProfileSyncTest {
         assertFalse(ProfileSyncCodec.shouldSkipUninitializedEmptyDomains("domains", nonEmpty, hasMetaHistory = false))
         assertFalse(ProfileSyncCodec.shouldSkipUninitializedEmptyDomains("routing", emptyDomains, hasMetaHistory = false))
     }
+
+    @Test
+    fun `autoConnectOnBoot roundtrips through routing sync record`() {
+        val source = profile().copy(autoConnectOnBoot = true)
+        val encoded = ProfileSyncCodec.encodeRecords(source, null)
+        assertEquals("true", encoded.getValue("routing").jsonObject.getValue("auto_connect_on_boot").jsonPrimitive.content)
+        val base = profile().copy(autoConnectOnBoot = false)
+        val applied = ProfileSyncCodec.applyRecords(base, mapOf("routing" to encoded.getValue("routing")))
+        assertTrue(applied.appliedKeys.contains("routing"))
+        assertTrue(applied.profile.autoConnectOnBoot)
+    }
 }

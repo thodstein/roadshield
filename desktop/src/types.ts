@@ -136,6 +136,9 @@ export type ProfileForm = {
   auto_refresh_hours: number;
   geoip_ru_direct: boolean;
   active_scenario: string;
+  auto_connect_untrusted_wifi: boolean;
+  trusted_wifi_ssids: string;
+  kill_switch_enabled: boolean;
   hotspot_user: string;
   hotspot_password: string;
   youtube_channel: string;
@@ -179,6 +182,7 @@ export type ToastItem = {
 };
 
 export type SpeedPoint = { up: number; down: number };
+export type DailyTraffic = { date: string; upload_bytes: number; download_bytes: number };
 
 export type UiTheme = "dark" | "light";
 export type UiAccent = "sky" | "emerald" | "violet" | "amber";
@@ -215,6 +219,9 @@ export const initialProfile: ProfileForm = {
   auto_refresh_hours: 12,
   geoip_ru_direct: true,
   active_scenario: "",
+  auto_connect_untrusted_wifi: false,
+  trusted_wifi_ssids: "",
+  kill_switch_enabled: false,
   hotspot_user: "rsuser",
   hotspot_password: "",
   youtube_channel: "warp-amnezia-out",

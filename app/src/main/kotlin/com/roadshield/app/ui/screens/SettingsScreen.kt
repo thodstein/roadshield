@@ -2,6 +2,7 @@ package com.roadshield.app.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -32,6 +34,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +49,7 @@ import com.roadshield.app.BuildConfig
 import com.roadshield.app.data.UpdateInstaller
 import com.roadshield.app.data.UpdateState
 import com.roadshield.app.ui.RoadShieldViewModel
+import com.roadshield.app.ui.theme.RoadShieldGreen
 import com.roadshield.app.ui.theme.RoadShieldMuted
 import com.roadshield.app.ui.theme.RoadShieldRed
 import com.roadshield.app.ui.theme.RsCard
@@ -65,6 +71,7 @@ fun SettingsScreen(
     val unlocked by vm.settingsUnlocked.collectAsState()
     val message by vm.message.collectAsState()
     val updateState by vm.updateState.collectAsState()
+    val trafficStats by vm.trafficStats.collectAsState()
     val context = LocalContext.current
 
     if (lockEnabled && !unlocked) {
@@ -151,6 +158,13 @@ fun SettingsScreen(
                     Text("Тёмная тема", modifier = Modifier.weight(1f), fontSize = 13.sp)
                     Switch(checked = profile.darkTheme, onCheckedChange = { vm.setDarkTheme(it) })
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Автоподключение при загрузке (Always-On)", fontSize = 13.sp)
+                        Text("Поднимать туннель после перезагрузки, если VPN разрешён", fontSize = 10.sp, color = RoadShieldMuted)
+                    }
+                    Switch(checked = profile.autoConnectOnBoot, onCheckedChange = { vm.setAutoConnectOnBoot(it) })
+                }
                 Text("Акцентный цвет (Obsidian Telemetry 2.0)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("sky" to "Sky", "emerald" to "Emerald", "violet" to "Violet", "amber" to "Amber").forEach { (id, label) ->
@@ -170,6 +184,80 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Исключение из оптимизации батареи (Doze)", fontSize = 12.sp)
+                }
+            }
+        }
+
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            val recent = trafficStats.takeLast(7)
+            val totalUp = recent.sumOf { it.uploadBytes }
+            val totalDown = recent.sumOf { it.downloadBytes }
+            val downColor = MaterialTheme.colorScheme.primary
+            val trackColor = MaterialTheme.colorScheme.surfaceVariant
+            Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Статистика трафика (7 дней)", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { vm.resetTrafficStats() }) { Text("Сбросить", fontSize = 11.sp) }
+                }
+                Text(
+                    "Всего: ↓ ${formatTrafficBytes(totalDown)} • ↑ ${formatTrafficBytes(totalUp)}",
+                    fontSize = 12.sp,
+                    color = RoadShieldMuted,
+                    fontFamily = FontFamily.Monospace,
+                )
+                val maxVal = recent.maxOfOrNull { (it.uploadBytes + it.downloadBytes).coerceAtLeast(1L) } ?: 1L
+                Canvas(modifier = Modifier.fillMaxWidth().height(72.dp)) {
+                    val slotCount = 7
+                    val gap = 8.dp.toPx()
+                    val barW = ((size.width - gap * (slotCount - 1)) / slotCount).coerceAtLeast(6f)
+                    val offset = (slotCount - recent.size).coerceAtLeast(0)
+                    for (i in 0 until slotCount) {
+                        val x = i * (barW + gap)
+                        drawRoundRect(
+                            color = trackColor,
+                            topLeft = Offset(x, 0f),
+                            size = Size(barW, size.height),
+                            cornerRadius = CornerRadius(6f, 6f),
+                        )
+                        val statIdx = i - offset
+                        if (statIdx >= 0 && statIdx < recent.size) {
+                            val item = recent[statIdx]
+                            val total = item.uploadBytes + item.downloadBytes
+                            if (total > 0L) {
+                                val totalH = (total.toFloat() / maxVal.toFloat()) * size.height
+                                val downH = (item.downloadBytes.toFloat() / total.toFloat()) * totalH
+                                val upH = totalH - downH
+                                drawRoundRect(
+                                    color = downColor,
+                                    topLeft = Offset(x, size.height - downH),
+                                    size = Size(barW, downH),
+                                    cornerRadius = CornerRadius(4f, 4f),
+                                )
+                                if (upH > 1f) {
+                                    drawRoundRect(
+                                        color = RoadShieldGreen,
+                                        topLeft = Offset(x, size.height - downH - upH),
+                                        size = Size(barW, upH),
+                                        cornerRadius = CornerRadius(4f, 4f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (recent.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        recent.forEach { stat ->
+                            Text(
+                                stat.date.takeLast(5),
+                                fontSize = 9.sp,
+                                color = RoadShieldMuted,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                } else {
+                    Text("Данные появятся после подключения", fontSize = 11.sp, color = RoadShieldMuted)
                 }
             }
         }
@@ -631,4 +719,12 @@ internal fun nextSyncPinAfterAttempt(
             if (generated == usedPin) generatePin() else generated
         }
         SyncAttemptKind.CLIENT -> ""
+    }
+
+private fun formatTrafficBytes(bytes: Long): String =
+    when {
+        bytes >= 1024L * 1024L * 1024L -> "%.2f ГБ".format(bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> "%.1f МБ".format(bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> "${bytes / 1024L} КБ"
+        else -> "$bytes Б"
     }

@@ -655,7 +655,10 @@ fun DashboardScreen(
                                 }
                             }
                             Text("PAC: $pacUrl", fontSize = 11.sp, color = RoadShieldMuted, fontFamily = FontFamily.Monospace)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 AssistChip(
                                     onClick = {
                                         copyToClipboard(pacUrl)
@@ -670,6 +673,11 @@ fun DashboardScreen(
                                         vm.showMessage("Команда PowerShell скопирована")
                                     },
                                     label = { Text("Команда Windows", fontSize = 11.sp) },
+                                )
+                                AssistChip(
+                                    onClick = { vm.refreshHotspotIp() },
+                                    label = { Text("Обновить IP", fontSize = 11.sp) },
+                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp)) },
                                 )
                             }
                         }
