@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -17,7 +18,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
+import java.net.InetAddress
 import com.roadshield.app.BuildConfig
 import com.roadshield.app.MainActivity
 import com.roadshield.app.R
@@ -484,11 +487,13 @@ class RoadShieldVpnService :
     // --- libbox.PlatformInterface: TUN creation and optional platform hooks ---
 
     override fun openTun(options: TunOptions): Int {
+        if (prepare(this) != null) throw IllegalStateException("android: missing vpn permission")
+        val mtu = if (options.mtu > 0) options.mtu else 1280
+        // Matches SagerNet/sing-box-for-android VPNService.openTun: do not call setBlocking(false).
         val builder =
             Builder()
                 .setSession("RoadShield")
-                .setMtu(if (options.mtu > 0) options.mtu else 1280)
-                .setBlocking(false)
+                .setMtu(mtu)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { builder.setMetered(false) }
         }
@@ -504,36 +509,9 @@ class RoadShieldVpnService :
                 hasV6 = true
             }
         }
-        if (!hasV4) builder.addAddress("172.19.0.1", 30)
-        var hasV4Route = false
-        var hasV6Route = false
-        forEachRoute(options.inet4RouteAddress) { prefix ->
-            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
-                hasV4Route = true
-            }
-        }
-        forEachRoute(options.inet4RouteRange) { prefix ->
-            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
-                hasV4Route = true
-            }
-        }
-        forEachRoute(options.inet6RouteAddress) { prefix ->
-            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
-                hasV6Route = true
-            }
-        }
-        forEachRoute(options.inet6RouteRange) { prefix ->
-            if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
-                hasV6Route = true
-            }
-        }
-        // Only add full default routes when sing-box did not specify selective routes (e.g. DNS_ONLY uses 172.19.0.2/32).
-        if (options.autoRoute && !hasV4Route && !hasV6Route) {
-            runCatching { builder.addRoute("0.0.0.0", 0) }
-            if (!hasV6) runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
-            runCatching { builder.addRoute("::", 0) }
-        } else if (!hasV6 && hasV6Route) {
-            runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
+        if (!hasV4) {
+            builder.addAddress("172.19.0.1", 30)
+            hasV4 = true
         }
         var dnsCount = 0
         forEachString(options.dnsServerAddress) { dns ->
@@ -542,6 +520,47 @@ class RoadShieldVpnService :
         }
         if (dnsCount == 0) {
             builder.addDnsServer("172.19.0.2")
+        }
+        var hasV4Route = false
+        var hasV6Route = false
+        if (options.autoRoute) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                hasV4Route = addRoutesApi33(builder, options.inet4RouteAddress)
+                if (!hasV4Route && hasV4) {
+                    runCatching { builder.addRoute("0.0.0.0", 0) }
+                }
+                hasV6Route = addRoutesApi33(builder, options.inet6RouteAddress)
+                if (!hasV6Route && !hasV4Route && hasV6) {
+                    runCatching { builder.addRoute("::", 0) }
+                }
+                excludeRoutesApi33(builder, options.inet4RouteExcludeAddress)
+                excludeRoutesApi33(builder, options.inet6RouteExcludeAddress)
+            } else {
+                forEachRoute(options.inet4RouteAddress) { prefix ->
+                    if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                        hasV4Route = true
+                    }
+                }
+                forEachRoute(options.inet4RouteRange) { prefix ->
+                    if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                        hasV4Route = true
+                    }
+                }
+                forEachRoute(options.inet6RouteAddress) { prefix ->
+                    if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                        hasV6Route = true
+                    }
+                }
+                forEachRoute(options.inet6RouteRange) { prefix ->
+                    if (runCatching { builder.addRoute(prefix.address(), prefix.prefix()) }.isSuccess) {
+                        hasV6Route = true
+                    }
+                }
+                if (!hasV4Route && !hasV6Route) {
+                    runCatching { builder.addRoute("0.0.0.0", 0) }
+                    if (hasV6) runCatching { builder.addRoute("::", 0) }
+                }
+            }
         }
         var allowedCount = 0
         forEachString(options.includePackage) { pkg ->
@@ -559,8 +578,43 @@ class RoadShieldVpnService :
         val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
         runCatching { tunInterface?.close() }
         tunInterface = pfd
-        VpnRuntime.appendLog("vpn: tun established fd=${pfd.fd} mtu=${if (options.mtu > 0) options.mtu else 1280} v4=$hasV4 v6=$hasV6 r4=$hasV4Route r6=$hasV6Route dns=$dnsCount")
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val underlying = cm?.let { resolveDefaultNetwork(it) }
+        if (underlying != null) {
+            runCatching { setUnderlyingNetworks(arrayOf(underlying)) }
+        }
+        VpnRuntime.appendLog("vpn: tun established fd=${pfd.fd} mtu=$mtu v4=$hasV4 v6=$hasV6 r4=$hasV4Route r6=$hasV6Route dns=$dnsCount underlying=${underlying != null}")
         return pfd.fd
+    }
+
+    private fun addRoutesApi33(
+        builder: Builder,
+        iterator: RoutePrefixIterator?,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        var added = false
+        forEachRoute(iterator) { prefix ->
+            val ok =
+                runCatching {
+                    val inet = InetAddress.getByName(prefix.address())
+                    builder.addRoute(IpPrefix(inet, prefix.prefix()))
+                }.isSuccess
+            if (ok) added = true
+        }
+        return added
+    }
+
+    private fun excludeRoutesApi33(
+        builder: Builder,
+        iterator: RoutePrefixIterator?,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        forEachRoute(iterator) { prefix ->
+            runCatching {
+                val inet = InetAddress.getByName(prefix.address())
+                builder.excludeRoute(IpPrefix(inet, prefix.prefix()))
+            }
+        }
     }
 
     private fun forEachRoute(
@@ -626,87 +680,64 @@ class RoadShieldVpnService :
     override fun getInterfaces(): NetworkInterfaceIterator? {
         val result = mutableListOf<LibboxNetworkInterface>()
         try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val activeNetwork = cm?.let { resolveDefaultNetwork(it) }
-            val activeProperties =
-                if (cm != null && activeNetwork != null) {
-                    runCatching { cm.getLinkProperties(activeNetwork) }.getOrNull()
-                } else {
-                    null
-                }
-            val interfaces = JavaNetworkInterface.getNetworkInterfaces()
-            if (interfaces != null) {
-                while (interfaces.hasMoreElements()) {
-                    val nif = interfaces.nextElement()
-                    val up = runCatching { nif.isUp }.getOrDefault(false)
-                    if (!up) continue
-                    val name = nif.name.orEmpty()
-                    if (name.isBlank()) continue
-                    val addresses = mutableListOf<String>()
-                    runCatching {
-                        nif.interfaceAddresses.forEach { ifaceAddress ->
-                            val addr = ifaceAddress.address ?: return@forEach
-                            val host = addr.hostAddress?.substringBefore('%') ?: return@forEach
-                            if (host.isBlank()) return@forEach
-                            val maxBits = if (addr is Inet6Address) 128 else 32
-                            val prefix = ifaceAddress.networkPrefixLength.toInt()
-                            if (prefix in 0..maxBits) addresses += "$host/$prefix"
-                        }
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return LibboxNetworkInterfaceIterator(result)
+            val allNetworks = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+            val allJavaIfaces = runCatching { JavaNetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull().orEmpty()
+            // Matches SagerNet/sing-box-for-android PlatformInterfaceWrapper.getInterfaces:
+            // emit only real Android Networks with LinkProperties + NetworkCapabilities and valid OsConstants flags.
+            for (network in allNetworks) {
+                val lp = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: continue
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                val name = lp.interfaceName ?: continue
+                if (name.isBlank() || name == "RoadShield-TUN") continue
+                val nif = allJavaIfaces.firstOrNull { it.name == name } ?: continue
+                val addresses = mutableListOf<String>()
+                runCatching {
+                    nif.interfaceAddresses.forEach { ifaceAddress ->
+                        val addr = ifaceAddress.address ?: return@forEach
+                        val host = addr.hostAddress?.substringBefore('%') ?: return@forEach
+                        if (host.isBlank()) return@forEach
+                        val maxBits = if (addr is Inet6Address) 128 else 32
+                        val prefix = ifaceAddress.networkPrefixLength.toInt()
+                        if (prefix in 0..maxBits) addresses += "$host/$prefix"
                     }
-                    if (addresses.isEmpty()) {
-                        runCatching {
-                            val iterator = nif.inetAddresses
-                            while (iterator.hasMoreElements()) {
-                                val address = iterator.nextElement()
-                                val host = address.hostAddress?.substringBefore('%') ?: continue
-                                if (host.isBlank()) continue
-                                val prefix = if (address is Inet4Address) 32 else 128
-                                addresses += "$host/$prefix"
-                            }
-                        }
-                    }
-                    if (addresses.isEmpty()) continue
-                    val isActive = activeProperties?.interfaceName == name
-                    val entry = LibboxNetworkInterface()
-                    entry.setIndex(runCatching { nif.index }.getOrDefault(0))
-                    entry.setMTU(runCatching { nif.mtu }.getOrDefault(1500))
-                    entry.setName(name)
-                    entry.setAddresses(StringListIterator(addresses))
-                    var flags = 0
-                    if (up) flags = flags or 1
-                    if (runCatching { nif.isLoopback }.getOrDefault(false)) flags = flags or 4
-                    if (runCatching { nif.isPointToPoint }.getOrDefault(false)) flags = flags or 8
-                    if (runCatching { nif.supportsMulticast() }.getOrDefault(false)) flags = flags or 16
-                    entry.setFlags(flags)
-                    entry.setType(classifyInterfaceType(name))
-                    val dnsServers =
-                        if (isActive) {
-                            activeProperties?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') }.orEmpty()
-                        } else {
-                            emptyList()
-                        }
-                    entry.setDNSServer(StringListIterator(dnsServers))
-                    entry.setDNSSearchDomain(StringListIterator(emptyList()))
-                    val gateways =
-                        if (isActive) {
-                            activeProperties
-                                ?.routes
-                                ?.filter { it.isDefaultRoute }
-                                ?.mapNotNull { it.gateway?.hostAddress?.substringBefore('%') }
-                                .orEmpty()
-                        } else {
-                            emptyList()
-                        }
-                    entry.setGateway(StringListIterator(gateways))
-                    val metered =
-                        if (isActive && cm != null && activeNetwork != null) {
-                            runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
-                        } else {
-                            false
-                        }
-                    entry.setMetered(metered)
-                    result += entry
                 }
+                if (addresses.isEmpty()) continue
+                var flags = 0
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    flags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
+                }
+                if (runCatching { nif.isLoopback }.getOrDefault(false)) flags = flags or OsConstants.IFF_LOOPBACK
+                if (runCatching { nif.isPointToPoint }.getOrDefault(false)) flags = flags or OsConstants.IFF_POINTOPOINT
+                if (runCatching { nif.supportsMulticast() }.getOrDefault(false)) flags = flags or OsConstants.IFF_MULTICAST
+                val entry = LibboxNetworkInterface()
+                entry.setIndex(runCatching { nif.index }.getOrDefault(0))
+                entry.setMTU(runCatching { nif.mtu }.getOrDefault(1500))
+                entry.setName(name)
+                entry.setAddresses(StringListIterator(addresses))
+                entry.setFlags(flags)
+                entry.setType(
+                    when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Libbox.InterfaceTypeWIFI
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Libbox.InterfaceTypeCellular
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Libbox.InterfaceTypeEthernet
+                        else -> Libbox.InterfaceTypeOther
+                    },
+                )
+                val dnsServers = lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
+                entry.setDNSServer(StringListIterator(dnsServers))
+                val searchDomains = lp.domains?.split(Regex("""[,\s]+"""))?.filter { it.isNotEmpty() }.orEmpty()
+                entry.setDNSSearchDomain(StringListIterator(searchDomains))
+                val gateways =
+                    lp.routes
+                        .filter { it.isDefaultRoute }
+                        .mapNotNull { it.gateway }
+                        .filterNot { it.isAnyLocalAddress }
+                        .mapNotNull { it.hostAddress?.substringBefore('%') }
+                entry.setGateway(StringListIterator(gateways))
+                entry.setMetered(!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                result += entry
             }
         } catch (_: Throwable) {
             // Interface enumeration is best-effort; core falls back to direct dialing.
@@ -811,8 +842,12 @@ class RoadShieldVpnService :
             val listener = interfaceListener ?: return
             val network = resolveDefaultNetwork(cm)
             if (network == null) {
+                runCatching { setUnderlyingNetworks(null) }
                 runCatching { listener.updateDefaultInterface("", -1, false, false) }
                 return
+            }
+            if (tunInterface != null) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
             }
             val properties = runCatching { cm.getLinkProperties(network) }.getOrNull()
             val name = properties?.interfaceName.orEmpty()

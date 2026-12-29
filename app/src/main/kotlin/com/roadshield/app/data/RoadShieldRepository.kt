@@ -2242,7 +2242,16 @@ class RoadShieldRepository(
                     _profile.value.subscriptionUrls.forEachIndexed { idx, u ->
                         if (u.startsWith("https://") && !u.contains(' ')) add("sub-$idx" to u)
                     }
-                    CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { add(it.id to it.url) }
+                    listOf(
+                        "subzio-trojan",
+                        "flarefeed-trojan",
+                        "flarefeed-ru",
+                        "flarefeed-fastest",
+                        "flarefeed-top500",
+                        "aviamasters-verified",
+                        "zieng-lite",
+                        "subzio-hy2",
+                    ).forEach { id -> CleanServerCatalog.findSubscription(id)?.let { add(it.id to it.url) } }
                 }
             }
         val quarantinedHosts =
@@ -2554,8 +2563,42 @@ class RoadShieldRepository(
                 probeUdpWarp(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
             ServerProtocol.HYSTERIA2, ServerProtocol.TUIC ->
                 probeUdpQuic(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
+            ServerProtocol.TROJAN, ServerProtocol.VLESS_WS ->
+                probeTlsHandshake(
+                    host = node.server,
+                    port = node.port,
+                    sni = node.sni.ifBlank { node.wsHost.ifBlank { node.server } },
+                    timeoutMs = timeoutMs.coerceAtLeast(2200),
+                ).copy(tag = node.outboundTag)
             else -> probeTcpHost(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
         }
+
+    /** Real TLS handshake probe with SNI to reject dead nodes behind local proxy/DPI TCP accepts. */
+    private fun probeTlsHandshake(
+        host: String,
+        port: Int,
+        sni: String,
+        timeoutMs: Int,
+    ): ServerProbeStatus {
+        val started = System.nanoTime()
+        return try {
+            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            java.net.Socket().use { raw ->
+                raw.connect(java.net.InetSocketAddress(host, port), timeoutMs.coerceIn(500, 3500))
+                raw.soTimeout = timeoutMs.coerceIn(500, 3500)
+                (factory.createSocket(raw, sni, port, true) as javax.net.ssl.SSLSocket).use { ssl ->
+                    val params = ssl.sslParameters
+                    runCatching { params.serverNames = listOf(javax.net.ssl.SNIHostName(sni)) }
+                    ssl.sslParameters = params
+                    ssl.startHandshake()
+                    val latency = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                    ServerProbeStatus(tag = "$host:$port", reachable = true, latencyMs = latency, detail = "$latency мс (TLS)")
+                }
+            }
+        } catch (_: Exception) {
+            ServerProbeStatus(tag = "$host:$port", reachable = false, latencyMs = -1L, detail = "TLS ошибка")
+        }
+    }
 
     private fun probeUdpQuic(
         host: String,

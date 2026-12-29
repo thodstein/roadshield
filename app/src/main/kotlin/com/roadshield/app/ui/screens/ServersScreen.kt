@@ -82,7 +82,18 @@ fun ServersScreen(vm: RoadShieldViewModel) {
     var customSubUrl by remember { mutableStateOf("") }
     var dpiResistantOnly by remember { mutableStateOf(true) }
     var selectedFeeds by remember {
-        mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
+        mutableStateOf(
+            setOf(
+                "subzio-trojan",
+                "flarefeed-trojan",
+                "flarefeed-ru",
+                "flarefeed-fastest",
+                "flarefeed-top500",
+                "aviamasters-verified",
+                "zieng-lite",
+                "subzio-hy2",
+            ),
+        )
     }
     var showWorkerRelays by remember { mutableStateOf(false) }
     var showFeedPicker by remember { mutableStateOf(false) }
