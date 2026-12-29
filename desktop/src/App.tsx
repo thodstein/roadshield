@@ -23,6 +23,7 @@ import {
   type Preset,
   type ProfileForm,
   type QuarantineEntry,
+  type QuickProbeResult,
   type RelayPreset,
   type ScanResult,
   type ServerPing,
@@ -118,6 +119,8 @@ export default function App() {
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [trafficStats, setTrafficStats] = useState<DailyTraffic[]>([]);
   const [speedtest, setSpeedtest] = useState<SpeedtestResult | null>(null);
+  const [quickProbe, setQuickProbe] = useState<QuickProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
   const wasRunningRef = useRef(false);
 
   const pushToast = useCallback((text: string, kind: ToastItem["kind"] = "info") => {
@@ -191,15 +194,27 @@ export default function App() {
   }, [refresh]);
 
   useEffect(() => {
-    if (status.running && !wasRunningRef.current && !profile.data_saver_enabled) {
-      const t = window.setTimeout(() => {
-        void invoke<HealthItem[]>("check_health").then(setHealth).catch(() => {});
-        void invoke<ClaudeSafety>("check_claude_safety").then(setClaude).catch(() => {});
-      }, 2500);
+    if (!status.running) {
+      setQuickProbe(null);
+      setProbing(false);
+      wasRunningRef.current = false;
+      return;
+    }
+    if (!wasRunningRef.current) {
       wasRunningRef.current = true;
+      setProbing(true);
+      const t = window.setTimeout(() => {
+        void invoke<QuickProbeResult>("quick_probe_tunnel")
+          .then((res) => setQuickProbe(res))
+          .catch(() => setQuickProbe({ ok: false, latency_ms: -1, exit_ip: null, detail: "Ошибка проверки выхода" }))
+          .finally(() => setProbing(false));
+        if (!profile.data_saver_enabled) {
+          void invoke<HealthItem[]>("check_health").then(setHealth).catch(() => {});
+          void invoke<ClaudeSafety>("check_claude_safety").then(setClaude).catch(() => {});
+        }
+      }, 2200);
       return () => window.clearTimeout(t);
     }
-    wasRunningRef.current = status.running;
   }, [status.running, profile.data_saver_enabled]);
 
   useEffect(() => {
@@ -296,8 +311,13 @@ export default function App() {
         return;
       }
       const pinnedOld = profile.custom_servers.filter((old) => old.pinned);
+      // Avoid resurrecting unverified dead nodes after a fresh scan.
+      const keepOld =
+        res.nodes.length >= 4
+          ? profile.custom_servers.filter((old) => !old.pinned && (old.verified_hf || old.verified_claude || old.verified_telegram))
+          : profile.custom_servers.filter((old) => !old.pinned);
       const mergedMap = new Map<string, CustomServerNode>();
-      for (const node of [...pinnedOld, ...res.nodes, ...profile.custom_servers]) {
+      for (const node of [...pinnedOld, ...res.nodes, ...keepOld]) {
         const key = `${node.server}:${node.port}`;
         const existing = mergedMap.get(key);
         if (!existing) {
@@ -397,7 +417,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v2.1.0 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.1.1 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -492,6 +512,8 @@ export default function App() {
           claude={claude}
           audit={audit}
           speedtest={speedtest}
+          quickProbe={quickProbe}
+          probing={probing}
           onToggleTunnel={() => void run("Туннель", async () => { pushToast(await invoke<string>("toggle_tunnel"), "success"); await refresh(); })}
           onFixConnection={() => void run("Починить связь", async () => { pushToast(await invoke<string>("fix_connection"), "success"); await refresh(); })}
           onRetestUrltest={() =>
@@ -560,6 +582,22 @@ export default function App() {
               const next = { ...profile, custom_servers: res.nodes };
               if (profileSaved) await persistProfile(next, `Проверено: ${res.nodes.length}, чистых: ${res.verified_clean}`);
               else setProfile(next);
+            })
+          }
+          onCleanDead={() =>
+            void run("Очистка мёртвых", async () => {
+              const res = await invoke<{
+                nodes: CustomServerNode[];
+                removed: number;
+                kept: number;
+                verified_clean: number;
+                quarantined_count: number;
+              }>("clean_dead_servers");
+              await reloadProfile();
+              pushToast(
+                `Удалено мёртвых: ${res.removed}, осталось: ${res.kept} (чистых: ${res.verified_clean})`,
+                res.kept > 0 ? "success" : "info",
+              );
             })
           }
           onPingAll={() =>

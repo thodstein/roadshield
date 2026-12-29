@@ -56,8 +56,9 @@ class SingboxConfigGenerator(
     fun generateRuntime(profile: RoadShieldProfile): String {
         val problems = profile.validateForRuntime()
         require(problems.isEmpty()) { "Invalid RoadShield runtime profile: ${problems.joinToString("; ")}" }
+        val cleanedDns = profile.smartDns.dohHost.trim().lowercase()
         val effectiveProfile =
-            if (profile.smartDns.dohHost.isBlank()) {
+            if (cleanedDns.isBlank() || cleanedDns.contains("dns.mullvad.net")) {
                 profile.copy(smartDns = SmartDnsConfig(dohHost = "dns.comss.one"))
             } else {
                 profile
@@ -186,6 +187,7 @@ class SingboxConfigGenerator(
                             buildList {
                                 addAll(ServiceDomains.DNS_PROXY_DOMAINS)
                                 addAll(ServiceDomains.HUGGINGFACE_DOMAINS)
+                                addAll(ServiceDomains.AUDIT_DOMAINS)
                                 if (profile.bypassAiExtended) addAll(ServiceDomains.AI_EXTENDED_DOMAINS)
                                 if (profile.bypassDevCloud) addAll(ServiceDomains.DEV_CLOUD_DOMAINS)
                                 if (profile.bypassProductivity) addAll(ServiceDomains.PRODUCTIVITY_DOMAINS)
@@ -288,6 +290,12 @@ class SingboxConfigGenerator(
                     buildJsonObject {
                         putJsonArray("domain_suffix") { ServiceDomains.HUGGINGFACE_DOMAINS.forEach { add(it) } }
                         put("outbound", "huggingface-out")
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain_suffix") { ServiceDomains.AUDIT_DOMAINS.forEach { add(it) } }
+                        put("outbound", "primary-auto-out")
                     },
                 )
                 add(
@@ -438,8 +446,8 @@ class SingboxConfigGenerator(
                     if (!cfFreeActive && hasWarp) add(warpTag)
                 }
 
-            val urltestInterval = if (profile.transitMode) "45s" else "3m"
-            val urltestTolerance = if (profile.transitMode) 100 else 150
+            val urltestInterval = if (profile.transitMode) "30s" else "60s"
+            val urltestTolerance = if (profile.transitMode) 80 else 120
 
             val preferredTag =
                 profile.preferredServerTag

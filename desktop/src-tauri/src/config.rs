@@ -481,6 +481,16 @@ pub const DIRECT_RU_SERVICES: &[&str] = &[
     "rutube.ru",
 ];
 pub const DIRECT_TLDS: &[&str] = &[".ru", ".xn--p1ai", ".su", ".by"];
+/// IP/DNS audit endpoints must traverse the tunnel in Smart mode so the built-in Audit
+/// measures the real VPN exit IP and DNS resolver instead of reporting a false direct leak.
+pub const AUDIT_DOMAINS: &[&str] = &[
+    "ipinfo.io",
+    "api.ipify.org",
+    "api6.ipify.org",
+    "edns.ip-api.com",
+    "icanhazip.com",
+    "ifconfig.me",
+];
 
 /// Desktop profile input (кроссплатформенная модель RoadShield v1.2.1 + process_name Split Tunneling).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1610,8 +1620,12 @@ fn format_dns_address(host: &str) -> String {
 
 pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     let mut effective = p.clone();
-    if effective.smart_dns_host.trim().is_empty() || effective.smart_dns_host.contains('<') {
-        effective.smart_dns_host = "freedns.controld.com".into();
+    let trimmed_dns = effective.smart_dns_host.trim().to_ascii_lowercase();
+    if trimmed_dns.is_empty()
+        || trimmed_dns.contains('<')
+        || trimmed_dns.contains("dns.mullvad.net")
+    {
+        effective.smart_dns_host = "dns.comss.one".into();
     }
     let warp_ok = effective.has_valid_warp();
     let worker_ok = effective.has_valid_worker();
@@ -1679,8 +1693,8 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         return Err("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
     }
     let urltest_base_tags: &[String] = if cf_free_active { &custom_tags } else { &proxy_tags };
-    let urltest_interval = if effective.transit_mode { "45s" } else { "3m" };
-    let urltest_tolerance = if effective.transit_mode { 100 } else { 150 };
+    let urltest_interval = if effective.transit_mode { "30s" } else { "60s" };
+    let urltest_tolerance = if effective.transit_mode { 80 } else { 120 };
 
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
@@ -1966,6 +1980,7 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     // (keeping legacy generate_config untouched).
     let mut extra_dns_domains: Vec<&str> = Vec::new();
     extra_dns_domains.extend_from_slice(HUGGINGFACE_DOMAINS);
+    extra_dns_domains.extend_from_slice(AUDIT_DOMAINS);
     if effective.bypass_ai_extended {
         extra_dns_domains.extend_from_slice(AI_EXTENDED_DOMAINS);
     }
@@ -2021,6 +2036,10 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         rules.insert(
             insert_at,
             json!({ "domain_suffix": HUGGINGFACE_DOMAINS, "outbound": "huggingface-out" }),
+        );
+        rules.insert(
+            insert_at + 1,
+            json!({ "domain_suffix": AUDIT_DOMAINS, "outbound": primary_tag }),
         );
         let after_yt = rules
             .iter()
@@ -2469,6 +2488,7 @@ mod tests {
         let without_hf: Vec<Value> = runtime_rules
             .iter()
             .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
+            .filter(|r| r.get("domain_suffix") != Some(&json!(AUDIT_DOMAINS)))
             .filter(|r| r.get("rule_set") != Some(&json!(["rs-geoip-ru"])))
             .map(|r| {
                 if r.get("outbound").and_then(Value::as_str) == Some("direct-out")
@@ -2773,7 +2793,7 @@ mod tests {
         let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
 
         let primary = by_tag("primary-auto-out");
-        assert_eq!(primary["interval"], "45s");
+        assert_eq!(primary["interval"], "30s");
         assert!(primary["outbounds"]
             .as_array()
             .unwrap()

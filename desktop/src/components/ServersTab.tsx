@@ -21,6 +21,7 @@ export function ServersTab(props: {
   setUriInput: (v: string) => void;
   onDiscover: () => void;
   onDeepVet: () => void;
+  onCleanDead: () => void;
   onPingAll: () => void;
   onEdgeScan: () => void;
   onWarpScan: () => void;
@@ -129,6 +130,9 @@ export function ServersTab(props: {
           </button>
           <button type="button" onClick={props.onDeepVet} disabled={busy} className="rs-btn">
             Тест HF/AI
+          </button>
+          <button type="button" onClick={props.onCleanDead} disabled={busy} className="rs-btn text-rs-red">
+            Очистить мёртвые
           </button>
           <button type="button" onClick={props.onPingAll} disabled={busy} className="rs-btn">
             Пинг

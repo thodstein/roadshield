@@ -515,6 +515,17 @@ object ServiceDomains {
 
     val DIRECT_TLDS: List<String> = listOf(".ru", ".xn--p1ai", ".su", ".by")
 
+    /** IP/DNS audit domains kept inside the tunnel in Smart mode so Audit reflects the real exit IP/DNS. */
+    val AUDIT_DOMAINS: List<String> =
+        listOf(
+            "ipinfo.io",
+            "api.ipify.org",
+            "api6.ipify.org",
+            "edns.ip-api.com",
+            "icanhazip.com",
+            "ifconfig.me",
+        )
+
     val PRIVATE_CIDRS: List<String> =
         listOf(
             "10.0.0.0/8",

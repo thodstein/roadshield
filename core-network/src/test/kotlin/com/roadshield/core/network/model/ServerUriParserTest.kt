@@ -286,7 +286,7 @@ class ServerUriParserTest {
         val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
 
         val primary = byTag.getValue("primary-auto-out")
-        assertEquals("45s", primary["interval"]!!.jsonPrimitive.content)
+        assertEquals("30s", primary["interval"]!!.jsonPrimitive.content)
         val primaryMembers = primary["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertTrue(primaryMembers.none { it == "warp-amnezia-out" || it.startsWith("cf-worker-") })
 
@@ -488,7 +488,7 @@ class ServerUriParserTest {
     @Test
     fun `catalog contains expanded live feeds and dns presets`() {
         assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.size >= 19)
-        assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.size >= 20)
+        assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.size >= 18)
         assertTrue(CleanServerCatalog.findSubscription("flarefeed-ru") != null)
         assertTrue(CleanServerCatalog.findSubscription("subzio-hy2") != null)
         assertTrue(CleanServerCatalog.findSubscription("aviamasters-ru") != null)

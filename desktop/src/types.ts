@@ -184,6 +184,13 @@ export type ToastItem = {
 
 export type SpeedPoint = { up: number; down: number };
 export type DailyTraffic = { date: string; upload_bytes: number; download_bytes: number };
+export type QuickProbeResult = {
+  ok: boolean;
+  latency_ms: number;
+  exit_ip: string | null;
+  detail: string;
+};
+
 export type SpeedtestResult = {
   ok: boolean;
   ttfb_ms: number;

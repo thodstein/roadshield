@@ -91,6 +91,8 @@ fun DashboardScreen(
     val state by vm.connectionState.collectAsState()
     val channel by vm.activeChannel.collectAsState()
     val activeLatency by vm.activeLatencyMs.collectAsState()
+    val tunnelVerified by vm.tunnelVerified.collectAsState()
+    val tunnelExitIp by vm.tunnelExitIp.collectAsState()
     val uploadSpeed by vm.uploadSpeedBps.collectAsState()
     val downloadSpeed by vm.downloadSpeedBps.collectAsState()
     val health by vm.health.collectAsState()
@@ -129,7 +131,12 @@ fun DashboardScreen(
     val ringColor by animateColorAsState(
         targetValue =
             when (state) {
-                ConnectionState.CONNECTED -> RoadShieldGreen
+                ConnectionState.CONNECTED ->
+                    when (tunnelVerified) {
+                        true -> RoadShieldGreen
+                        false -> RoadShieldRed
+                        null -> RoadShieldYellow
+                    }
                 ConnectionState.CONNECTING, ConnectionState.SEARCHING -> RoadShieldYellow
                 ConnectionState.DISCONNECTED -> MaterialTheme.colorScheme.primary
             },
@@ -232,7 +239,12 @@ fun DashboardScreen(
                     when (state) {
                         ConnectionState.DISCONNECTED -> "Отключено"
                         ConnectionState.CONNECTING -> "Подключение…"
-                        ConnectionState.CONNECTED -> "Защищено"
+                        ConnectionState.CONNECTED ->
+                            when (tunnelVerified) {
+                                true -> "Подключено и работает"
+                                false -> "Нет выхода через туннель"
+                                null -> "Проверка связи…"
+                            }
                         ConnectionState.SEARCHING -> "Поиск маршрута…"
                     }
                 Box(contentAlignment = Alignment.Center) {
@@ -279,6 +291,14 @@ fun DashboardScreen(
                     }
                 }
                 Text(statusText, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = ringColor)
+                if (state == ConnectionState.CONNECTED && !tunnelExitIp.isNullOrBlank()) {
+                    Text(
+                        "Выход IP: $tunnelExitIp",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = RoadShieldGreen,
+                    )
+                }
                 if (state == ConnectionState.CONNECTED) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,

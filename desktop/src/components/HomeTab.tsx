@@ -5,6 +5,7 @@ import type {
   CleanCatalog,
   HealthItem,
   ProfileForm,
+  QuickProbeResult,
   ServerPing,
   SpeedPoint,
   SpeedtestResult,
@@ -31,6 +32,8 @@ export function HomeTab(props: {
   claude: ClaudeSafety | null;
   audit: AuditResult | null;
   speedtest: SpeedtestResult | null;
+  quickProbe: QuickProbeResult | null;
+  probing: boolean;
   onToggleTunnel: () => void;
   onFixConnection: () => void;
   onRetestUrltest: () => void;
@@ -62,8 +65,12 @@ export function HomeTab(props: {
     claude,
     audit,
     speedtest,
+    quickProbe,
+    probing,
   } = props;
   const greenCount = health.filter((h) => h.status === "GREEN").length;
+  const tunnelHealthy = status.running && (quickProbe ? quickProbe.ok : greenCount > 0 ? true : null);
+  const tunnelFailed = status.running && !probing && ((quickProbe && !quickProbe.ok) || (health.length > 0 && greenCount === 0));
 
   return (
     <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
@@ -73,7 +80,11 @@ export function HomeTab(props: {
             <div
               className={`absolute inset-0 rounded-full ${
                 status.running
-                  ? "bg-rs-green/15"
+                  ? tunnelFailed
+                    ? "bg-rs-red/20"
+                    : probing || tunnelHealthy === null
+                      ? "rs-pulse-ring bg-rs-yellow/20"
+                      : "bg-rs-green/15"
                   : busy
                     ? "rs-pulse-ring bg-rs-yellow/20"
                     : "bg-rs-accent/10"
@@ -85,7 +96,11 @@ export function HomeTab(props: {
               disabled={busy}
               className={`relative flex h-24 w-24 flex-col items-center justify-center rounded-full border-2 transition hover:scale-105 disabled:opacity-60 ${
                 status.running
-                  ? "border-rs-green bg-rs-green/20 text-rs-green"
+                  ? tunnelFailed
+                    ? "border-rs-red bg-rs-red/20 text-rs-red"
+                    : probing || tunnelHealthy === null
+                      ? "border-rs-yellow bg-rs-yellow/20 text-rs-yellow"
+                      : "border-rs-green bg-rs-green/20 text-rs-green"
                   : busy
                     ? "border-rs-yellow bg-rs-yellow/20 text-rs-yellow"
                     : "border-rs-accent bg-rs-accent/15 text-rs-accent"
@@ -101,9 +116,32 @@ export function HomeTab(props: {
             </button>
           </div>
           <div className="w-full text-center">
-            <p className={`text-sm font-bold ${status.running ? "text-rs-green" : "text-rs-text"}`}>
-              {status.running ? "Подключено и защищено" : busy ? "Выполняется…" : "Отключено"}
+            <p className={`text-sm font-bold ${
+              status.running
+                ? tunnelFailed
+                  ? "text-rs-red"
+                  : probing || tunnelHealthy === null
+                    ? "text-rs-yellow"
+                    : "text-rs-green"
+                : "text-rs-text"
+            }`}>
+              {status.running
+                ? tunnelFailed
+                  ? "Нет выхода через туннель"
+                  : probing || tunnelHealthy === null
+                    ? "Проверка связи…"
+                    : "Подключено и работает"
+                : busy
+                  ? "Выполняется…"
+                  : "Отключено"}
             </p>
+            {status.running && quickProbe && (
+              <p className={`mt-0.5 font-mono text-[10px] ${quickProbe.ok ? "text-rs-green" : "text-rs-red"}`}>
+                {quickProbe.ok
+                  ? `Выход: ${quickProbe.exit_ip ?? "OK"} • ${quickProbe.latency_ms} мс`
+                  : quickProbe.detail}
+              </p>
+            )}
             <p className="mt-0.5 text-[11px] text-rs-muted">
               {status.running
                 ? `${status.active_channel} • ${formatTimer(status.uptime_seconds)}`

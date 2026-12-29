@@ -577,16 +577,28 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
         }
     }
 
-    // Multi-node auto pool: sort enabled custom servers by verified status, quality score, and latency.
+    let reliability = load_node_reliability();
+    // Multi-node auto pool: sort enabled custom servers by verified status, reliability, quality score, and latency.
     let mut active_nodes: Vec<servers::CustomServerNode> = effective
         .active_custom_servers()
         .into_iter()
         .cloned()
         .collect();
+    let is_historically_dead = |node: &servers::CustomServerNode| -> bool {
+        reliability
+            .iter()
+            .any(|(k, (ok, fail))| *ok == 0 && *fail >= 2 && k.contains(&node.name))
+    };
     active_nodes.sort_by(|a, b| {
-        let av = a.verified_hf || a.verified_claude;
-        let bv = b.verified_hf || b.verified_claude;
-        bv.cmp(&av)
+        let a_dead = is_historically_dead(a);
+        let b_dead = is_historically_dead(b);
+        a_dead
+            .cmp(&b_dead)
+            .then_with(|| {
+                let av = a.verified_hf || a.verified_claude;
+                let bv = b.verified_hf || b.verified_claude;
+                bv.cmp(&av)
+            })
             .then_with(|| b.quality_score.cmp(&a.quality_score))
             .then_with(|| {
                 let la = if a.last_latency_ms > 0 { a.last_latency_ms } else { i64::MAX };
@@ -596,6 +608,9 @@ fn select_connect_channel(profile: &ProfileInput) -> (ProfileInput, String) {
     });
     if !active_nodes.is_empty() && (!explicit_pref || !effective.has_valid_warp()) {
         for node in &active_nodes {
+            if is_historically_dead(node) {
+                continue;
+            }
             let host_lower = node.server.to_ascii_lowercase();
             if quarantined.iter().any(|q| q.to_ascii_lowercase().starts_with(&host_lower)) {
                 continue;
@@ -1199,6 +1214,7 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
             *lt = (0, 0);
         }
         update_tray_visual(state, "connected", &format!("RoadShield — {active_label}"));
+        spawn_startup_urltest_retest(state.clash_port.load(Ordering::Relaxed));
         return Ok(format!("Туннель запущен: {active_label}"));
     }
     let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
@@ -1301,6 +1317,7 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
         *started = Some(Instant::now());
     }
     update_tray_visual(state, "connected", &format!("RoadShield — {active_label}"));
+    spawn_startup_urltest_retest(state.clash_port.load(Ordering::Relaxed));
     Ok(format!("Туннель запущен: {active_label}"))
 }
 
@@ -1310,6 +1327,38 @@ fn node_reliability_file() -> PathBuf {
 
 fn sub_refresh_file() -> PathBuf {
     app_data_dir().join("sub-refresh.json")
+}
+
+fn load_node_reliability() -> std::collections::BTreeMap<String, (u32, u32)> {
+    let path = node_reliability_file();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn spawn_startup_urltest_retest(clash_port: u16) {
+    let secret = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .map(|p| p.clash_secret)
+        .unwrap_or_default();
+    if secret.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1200));
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
+        for group in ["primary-auto-out", "non-worker-auto-out"] {
+            let url = format!(
+                "http://127.0.0.1:{clash_port}/group/{group}/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=4500"
+            );
+            let _ = agent
+                .get(&url)
+                .set("Authorization", &format!("Bearer {secret}"))
+                .call();
+        }
+    });
 }
 
 fn record_node_outcome(tag: &str, ok: bool) {
@@ -1363,7 +1412,12 @@ fn merge_preserving_pinned(mut fresh: Vec<servers::CustomServerNode>, existing: 
 fn refresh_subscription_pool(force_even_if_populated: bool, extra_urls: &[String]) -> Option<usize> {
     let raw = load_profile_raw().ok()?;
     let mut profile: ProfileInput = serde_json::from_str(&raw).ok()?;
-    if !force_even_if_populated && profile.active_custom_servers().len() >= 2 {
+    let verified_alive = profile
+        .active_custom_servers()
+        .into_iter()
+        .filter(|n| n.verified_hf || n.verified_claude || n.verified_telegram)
+        .count();
+    if !force_even_if_populated && profile.active_custom_servers().len() >= 2 && verified_alive >= 1 {
         return None;
     }
     let quarantined: std::collections::HashSet<String> = load_quarantine()
@@ -1636,6 +1690,22 @@ async fn install_desktop_update(manifest: updater::DesktopUpdateManifest) -> Res
 
 fn do_fix(state: &SidecarState) -> Result<String, String> {
     update_tray_visual(state, "warning", "RoadShield — Восстановление связи...");
+    // Drop any stalled Clash connections before stopping so sockets reset cleanly.
+    if is_tunnel_running_now(state) {
+        if let Ok(raw) = load_profile_raw() {
+            if let Ok(profile) = serde_json::from_str::<ProfileInput>(&raw) {
+                if !profile.clash_secret.is_empty() {
+                    let clash_port = state.clash_port.load(Ordering::Relaxed);
+                    let _ = ureq::AgentBuilder::new()
+                        .timeout(Duration::from_millis(900))
+                        .build()
+                        .delete(&format!("http://127.0.0.1:{clash_port}/connections"))
+                        .set("Authorization", &format!("Bearer {}", profile.clash_secret))
+                        .call();
+                }
+            }
+        }
+    }
     if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
         if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
             service_reply("TUNNEL_STOP")
@@ -1646,11 +1716,66 @@ fn do_fix(state: &SidecarState) -> Result<String, String> {
         let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
         stop_locked(&mut guard, state)?;
     }
-    let refreshed = auto_refresh_pool_if_low();
+    // Re-vet current nodes via real sing-box handshakes and prune dead non-pinned ones.
+    let mut pruned = 0usize;
+    let mut surviving = 0usize;
+    if let (Ok(raw), Some(sb)) = (load_profile_raw(), find_sidecar()) {
+        if let Ok(mut profile) = serde_json::from_str::<ProfileInput>(&raw) {
+            if !profile.custom_servers.is_empty() {
+                let wd = sb.parent().map(|p| p.to_path_buf()).unwrap_or_else(app_data_dir);
+                if let Ok((vetted, dirty)) = servers::deep_vet_with_singbox(&sb, &wd, &profile.custom_servers) {
+                    if !dirty.is_empty() {
+                        let mut q = load_quarantine();
+                        let now = SystemClock.now_ms() as i64;
+                        for h in &dirty {
+                            q.quarantine(h, warp::QuarantineReason::Http403, now);
+                        }
+                        save_quarantine(&q);
+                    }
+                    let before = profile.custom_servers.len();
+                    let vetted_ids: std::collections::HashSet<String> = vetted.iter().map(|n| n.id.clone()).collect();
+                    let mut kept: Vec<servers::CustomServerNode> = vetted
+                        .into_iter()
+                        .filter(|n| n.pinned || n.verified_hf || n.verified_claude || n.verified_telegram || n.verified_youtube)
+                        .collect();
+                    for old in profile.custom_servers.into_iter() {
+                        if !vetted_ids.contains(&old.id) {
+                            kept.push(old);
+                        }
+                    }
+                    pruned = before.saturating_sub(kept.len());
+                    surviving = kept.iter().filter(|n| n.verified_hf || n.verified_claude || n.verified_telegram).count();
+                    profile.custom_servers = kept;
+                    if profile.preferred_server_tag != "auto"
+                        && !profile.preferred_server_tag.is_empty()
+                        && !profile.custom_servers.iter().any(|n| n.outbound_tag() == profile.preferred_server_tag)
+                    {
+                        profile.preferred_server_tag = "auto".into();
+                    }
+                    if let Ok(json) = serde_json::to_string(&profile) {
+                        let _ = save_profile_raw(json);
+                    }
+                }
+            }
+        }
+    }
+    let refreshed = if surviving < 2 {
+        auto_refresh_pool_if_low()
+    } else {
+        None
+    };
     let message = do_toggle(state)?;
-    match refreshed {
-        Some(n) => Ok(format!("Пул обновлён (+{n} живых) • {message}")),
-        None => Ok(format!("Соединение перезапущено: {message}")),
+    let mut parts: Vec<String> = Vec::new();
+    if pruned > 0 {
+        parts.push(format!("удалено мёртвых: {pruned}"));
+    }
+    if let Some(n) = refreshed {
+        parts.push(format!("добавлено живых: +{n}"));
+    }
+    if parts.is_empty() {
+        Ok(format!("Соединение перезапущено: {message}"))
+    } else {
+        Ok(format!("{} • {message}", parts.join(", ")))
     }
 }
 
@@ -1951,6 +2076,129 @@ async fn discover_quality_servers(
     })
     .await
     .map_err(|e| format!("discovery failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clean_dead_servers() -> Result<serde_json::Value, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if profile.custom_servers.is_empty() {
+        return Err("Список серверов пуст".into());
+    }
+    let sidecar = find_sidecar().ok_or_else(|| "sing-box.exe не найден".to_string())?;
+    let workdir = sidecar
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(app_data_dir);
+    let nodes = profile.custom_servers.clone();
+    let (vetted, dirty_hosts) = tauri::async_runtime::spawn_blocking(move || {
+        servers::deep_vet_with_singbox(&sidecar, &workdir, &nodes)
+    })
+    .await
+    .map_err(|e| format!("clean failed: {e}"))??;
+    let now = SystemClock.now_ms() as i64;
+    if !dirty_hosts.is_empty() {
+        let mut q = load_quarantine();
+        for host in &dirty_hosts {
+            q.quarantine(host, warp::QuarantineReason::Http403, now);
+        }
+        save_quarantine(&q);
+    }
+    let before = profile.custom_servers.len();
+    let vetted_ids: std::collections::HashSet<String> = vetted.iter().map(|n| n.id.clone()).collect();
+    let mut kept: Vec<servers::CustomServerNode> = vetted
+        .into_iter()
+        .filter(|n| {
+            n.pinned || n.verified_hf || n.verified_claude || n.verified_telegram || n.verified_youtube
+        })
+        .map(|mut n| {
+            n.last_verified_ms = now;
+            n
+        })
+        .collect();
+    // Keep nodes that were beyond the 16-node vet batch untouched.
+    for old in profile.custom_servers.into_iter() {
+        if !vetted_ids.contains(&old.id) {
+            kept.push(old);
+        }
+    }
+    let removed = before.saturating_sub(kept.len());
+    let verified_clean = kept
+        .iter()
+        .filter(|n| n.verified_hf && n.verified_claude && n.verified_telegram)
+        .count();
+    profile.custom_servers = kept.clone();
+    if !profile.preferred_server_tag.is_empty()
+        && profile.preferred_server_tag != "auto"
+        && profile.preferred_server_tag.starts_with("custom-")
+        && !kept.iter().any(|n| n.outbound_tag() == profile.preferred_server_tag)
+    {
+        profile.preferred_server_tag = "auto".into();
+    }
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+    Ok(serde_json::json!({
+        "nodes": kept,
+        "removed": removed,
+        "kept": before - removed,
+        "verified_clean": verified_clean,
+        "quarantined_count": dirty_hosts.len(),
+    }))
+}
+
+#[tauri::command]
+async fn quick_probe_tunnel(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
+    if !is_tunnel_running_now(state.inner()) {
+        return Ok(serde_json::json!({ "ok": false, "latency_ms": -1, "exit_ip": null, "detail": "Туннель не запущен" }));
+    }
+    let port = state.mixed_port.load(Ordering::Relaxed);
+    let (user, pass) = resolve_proxy_credentials(None, None);
+    tauri::async_runtime::spawn_blocking(move || {
+        let proxy_url = match (user.as_deref(), pass.as_deref()) {
+            (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
+                format!("http://{u}:{p}@127.0.0.1:{port}")
+            }
+            _ => format!("http://127.0.0.1:{port}"),
+        };
+        let Ok(proxy) = ureq::Proxy::new(&proxy_url) else {
+            return serde_json::json!({ "ok": false, "latency_ms": -1, "exit_ip": null, "detail": "Некорректный адрес прокси" });
+        };
+        let agent = ureq::AgentBuilder::new()
+            .proxy(proxy)
+            .timeout_connect(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .user_agent("RoadShield-Desktop/2.1.1")
+            .build();
+        let started = Instant::now();
+        match agent.get("https://api.ipify.org?format=json").call() {
+            Ok(resp) if resp.status() == 200 => {
+                let rtt = started.elapsed().as_millis() as i64;
+                let ip = resp
+                    .into_json::<serde_json::Value>()
+                    .ok()
+                    .and_then(|v| v.get("ip").and_then(|x| x.as_str()).map(String::from));
+                serde_json::json!({
+                    "ok": true,
+                    "latency_ms": rtt,
+                    "exit_ip": ip,
+                    "detail": format!("Выход работает • {rtt} мс"),
+                })
+            }
+            Ok(resp) => serde_json::json!({
+                "ok": false,
+                "latency_ms": -1,
+                "exit_ip": null,
+                "detail": format!("HTTP {} через туннель", resp.status()),
+            }),
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "latency_ms": -1,
+                "exit_ip": null,
+                "detail": format!("Туннель не пропускает трафик: {e}"),
+            }),
+        }
+    })
+    .await
+    .map_err(|e| format!("quick probe failed: {e}"))
 }
 
 #[tauri::command]
@@ -2598,47 +2846,14 @@ async fn probe_smart_dns_presets(state: State<'_, SidecarState>) -> Result<Vec<s
                     let u = user.clone();
                     let p = pass.clone();
                     scope.spawn(move || {
-                        let domain = host.split('/').next().unwrap_or(host);
-                        if tunnel_running {
-                            let url = if host.contains('/') {
-                                format!("https://{host}")
-                            } else {
-                                format!("https://{host}/dns-query")
-                            };
-                            let started = Instant::now();
-                            let ok = diagnostics::fetch_srs_through_tunnel_on_port(
-                                proxy_port,
-                                u.as_deref(),
-                                p.as_deref(),
-                                &url,
-                            );
-                            let rtt = started.elapsed().as_millis() as i64;
-                            match ok {
-                                Ok(_) => servers::ServerPing {
-                                    tag: host.to_string(),
-                                    reachable: true,
-                                    latency_ms: rtt,
-                                    detail: format!("{rtt} мс"),
-                                },
-                                Err(err) if err.contains("400") || err.contains("405") || err.contains("415") || err.contains("505") => {
-                                    servers::ServerPing {
-                                        tag: host.to_string(),
-                                        reachable: true,
-                                        latency_ms: rtt,
-                                        detail: format!("{rtt} мс (DoH OK)"),
-                                    }
-                                }
-                                Err(_) => {
-                                    let mut tcp = servers::probe_tcp(domain, 443, 2500);
-                                    tcp.tag = host.to_string();
-                                    tcp
-                                }
-                            }
-                        } else {
-                            let mut tcp = servers::probe_tcp(domain, 443, 2500);
-                            tcp.tag = host.to_string();
-                            tcp
-                        }
+                        let proxy_opt = if tunnel_running { Some(proxy_port) } else { None };
+                        servers::probe_dns_rfc8484(
+                            host,
+                            proxy_opt,
+                            u.as_deref(),
+                            p.as_deref(),
+                            4000,
+                        )
                     })
                 })
                 .collect();
@@ -3620,6 +3835,8 @@ pub fn run() {
             scan_edge_ips,
             discover_quality_servers,
             vet_existing_servers,
+            clean_dead_servers,
+            quick_probe_tunnel,
             get_quarantine,
             clear_quarantine,
             get_network_profiles,

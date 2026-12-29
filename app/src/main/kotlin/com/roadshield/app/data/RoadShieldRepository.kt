@@ -290,10 +290,14 @@ class RoadShieldRepository(
         scope.launch {
             var previousState = VpnRuntime.state.value
             VpnRuntime.state.collectLatest { st ->
-                if (st == ConnectionState.CONNECTED && previousState != ConnectionState.CONNECTED && !_profile.value.dataSaverEnabled) {
-                    kotlinx.coroutines.delay(2_500L)
+                if (st == ConnectionState.CONNECTED && previousState != ConnectionState.CONNECTED) {
+                    VpnRuntime.setTunnelProbeResult(null, null)
+                    kotlinx.coroutines.delay(2_200L)
                     if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-                        runCatching { refreshHealthInternal() }
+                        runCatching { quickProbeTunnelInternal() }
+                        if (!_profile.value.dataSaverEnabled) {
+                            runCatching { refreshHealthInternal() }
+                        }
                     }
                 }
                 previousState = st
@@ -2040,7 +2044,14 @@ class RoadShieldRepository(
             newNodes.forEach { n ->
                 if (merged.none { it.server.equals(n.server, true) && it.port == n.port }) merged += n
             }
-            prev.customServers.filterNot { it.pinned }.forEach { old ->
+            // Keep previously verified nodes only; avoid resurrecting unverified dead nodes after a fresh scan.
+            val keepOld =
+                if (newNodes.size >= 4) {
+                    prev.customServers.filter { !it.pinned && (it.verifiedHf || it.verifiedClaude || it.verifiedTelegram) }
+                } else {
+                    prev.customServers.filterNot { it.pinned }
+                }
+            keepOld.forEach { old ->
                 if (merged.size < 32 && merged.none { it.server.equals(old.server, true) && it.port == old.port }) {
                     merged += old
                 }
@@ -2053,11 +2064,44 @@ class RoadShieldRepository(
         return newNodes
     }
 
+    private suspend fun quickProbeTunnelInternal() {
+        val current = _profile.value
+        val result =
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val proxy = java.net.Proxy(java.net.Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", current.hotspot.proxyPort))
+                    val client =
+                        OkHttpClient
+                            .Builder()
+                            .proxy(proxy)
+                            .proxyAuthenticator { _, response ->
+                                val cred = okhttp3.Credentials.basic(current.hotspot.username, current.hotspot.password)
+                                response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                            }
+                            .connectTimeout(3, TimeUnit.SECONDS)
+                            .readTimeout(6, TimeUnit.SECONDS)
+                            .build()
+                    val req = Request.Builder().url("https://api.ipify.org?format=json").build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use false to null
+                        val body = resp.body?.string().orEmpty()
+                        val ip =
+                            (json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject)
+                                ?.get("ip")
+                                ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                        true to ip
+                    }
+                }.getOrDefault(false to null)
+            }
+        VpnRuntime.setTunnelProbeResult(result.first, result.second)
+    }
+
     /**
      * Tests real HTTPS latency through each custom server outbound via local Clash API
-     * (`/proxies/<tag>/delay`) while the VPN tunnel is active.
+     * (`/proxies/<tag>/delay`) while the VPN tunnel is active. When [removeDead] is true,
+     * unreachable non-pinned nodes are pruned from the profile.
      */
-    fun vetServersViaClashApi() {
+    fun vetServersViaClashApi(removeDead: Boolean = false) {
         val current = _profile.value
         if (current.customServers.isEmpty()) {
             _message.value = "Сначала добавьте или найдите серверы"
@@ -2119,8 +2163,24 @@ class RoadShieldRepository(
                     }
                 _serverPings.value = _serverPings.value + updated.second
                 val alive = updated.first.count { it.verifiedHf }
-                updateProfile("Clash API: проверено $alive/${updated.first.size} узлов открывают HF") {
-                    it.copy(customServers = updated.first)
+                if (removeDead) {
+                    val kept = updated.first.filter { it.pinned || it.verifiedHf }
+                    val removed = updated.first.size - kept.size
+                    val nextPref =
+                        if (current.preferredServerTag.startsWith("custom-") &&
+                            kept.none { it.outboundTag == current.preferredServerTag }
+                        ) {
+                            "auto"
+                        } else {
+                            current.preferredServerTag
+                        }
+                    updateProfile("Очистка: удалено мёртвых $removed, осталось ${kept.size} (HF: $alive)") {
+                        it.copy(customServers = kept, preferredServerTag = nextPref)
+                    }
+                } else {
+                    updateProfile("Clash API: проверено $alive/${updated.first.size} узлов открывают HF") {
+                        it.copy(customServers = updated.first)
+                    }
                 }
             } finally {
                 _busy.value = false

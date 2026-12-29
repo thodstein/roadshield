@@ -379,39 +379,34 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
         description: "Немецкий независимый DoH с блокировкой рекламы",
     },
     SmartDnsPreset {
-        host: "dns.mullvad.net",
-        title: "Mullvad DNS",
-        description: "Шведский zero-log DoH (через туннель)",
-    },
-    SmartDnsPreset {
         host: "unfiltered.adguard-dns.com",
         title: "AdGuard Чистый",
-        description: "Независимый DoH без фильтрации (через туннель)",
+        description: "Независимый DoH без фильтрации (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "dns.adguard-dns.com",
         title: "AdGuard AdBlock",
-        description: "Блокировка рекламы и трекеров (через туннель)",
+        description: "Блокировка рекламы и трекеров (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "doh.dns.sb",
         title: "DNS.SB (Европа)",
-        description: "Независимый европейский zero-log DoH (через туннель)",
+        description: "Независимый европейский zero-log DoH (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "dns.google",
         title: "Google DoH",
-        description: "Стабильный глобальный резерв",
+        description: "Стабильный глобальный резерв (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "dns.nextdns.io",
         title: "NextDNS",
-        description: "Облачный DoH с низкой задержкой",
+        description: "Облачный DoH с низкой задержкой (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "1.1.1.1",
         title: "Cloudflare (резерв)",
-        description: "Резервный anycast DNS",
+        description: "Резервный anycast DNS (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "tls://dns.quad9.net:853",
@@ -424,14 +419,9 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
         description: "Быстрый DNS-over-QUIC без фильтрации (через туннель)",
     },
     SmartDnsPreset {
-        host: "tls://dns.mullvad.net:853",
-        title: "Mullvad DoT (TLS:853)",
-        description: "Шведский zero-log DNS-over-TLS (через туннель)",
-    },
-    SmartDnsPreset {
         host: "doh.ffmuc.net",
         title: "FFMUC (Германия)",
-        description: "Немецкий некоммерческий zero-log DoH (проверен HTTP 200 из РФ)",
+        description: "Немецкий некоммерческий zero-log DoH (проверен HTTP/2 200)",
     },
     SmartDnsPreset {
         host: "dns.digitale-gesellschaft.ch",
@@ -2072,16 +2062,116 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
     }
 }
 
+pub fn probe_dns_rfc8484(
+    raw_host: &str,
+    proxy_port: Option<u16>,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+    timeout_ms: u64,
+) -> ServerPing {
+    let trimmed = raw_host.trim();
+    let timeout = Duration::from_millis(timeout_ms.clamp(800, 6000));
+    // RFC 1035 DNS A query for example.com (ID=0x4242)
+    const DNS_QUERY: &[u8] = &[
+        0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x',
+        b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
+    ];
+    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let (host, port) = split_host_port_default(rest, 853);
+        let mut ping = probe_tcp(&host, port, timeout_ms);
+        ping.tag = trimmed.to_string();
+        if ping.reachable {
+            ping.detail = format!("{} мс (DoT)", ping.latency_ms);
+        }
+        return ping;
+    }
+    if let Some(rest) = trimmed.strip_prefix("quic://") {
+        let (host, port) = split_host_port_default(rest, 853);
+        let mut ping = probe_udp_quic(&host, port, timeout_ms);
+        ping.tag = trimmed.to_string();
+        return ping;
+    }
+    let clean = trimmed
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let url = if clean.contains('/') {
+        format!("https://{clean}")
+    } else {
+        format!("https://{clean}/dns-query")
+    };
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(timeout.min(Duration::from_secs(3)))
+        .timeout(timeout);
+    if let Some(port) = proxy_port {
+        let proxy_url = match (proxy_user, proxy_pass) {
+            (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
+                format!("http://{u}:{p}@127.0.0.1:{port}")
+            }
+            _ => format!("http://127.0.0.1:{port}"),
+        };
+        if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    let agent = builder.build();
+    let started = Instant::now();
+    let resp = agent
+        .post(&url)
+        .set("Content-Type", "application/dns-message")
+        .set("Accept", "application/dns-message")
+        .send_bytes(DNS_QUERY);
+    let rtt = started.elapsed().as_millis() as i64;
+    match resp {
+        Ok(r) if r.status() == 200 => {
+            let mut body = Vec::new();
+            let _ = r.into_reader().take(4096).read_to_end(&mut body);
+            let valid = body.len() >= 12
+                && body[0] == 0x42
+                && body[1] == 0x42
+                && (body[3] & 0x0f) == 0;
+            ServerPing {
+                tag: trimmed.to_string(),
+                reachable: valid,
+                latency_ms: if valid { rtt } else { -1 },
+                detail: if valid {
+                    format!("{rtt} мс (DoH)")
+                } else {
+                    "Некорректный DNS-ответ".into()
+                },
+            }
+        }
+        Ok(r) => ServerPing {
+            tag: trimmed.to_string(),
+            reachable: false,
+            latency_ms: -1,
+            detail: format!("HTTP {}", r.status()),
+        },
+        Err(ureq::Error::Status(code, _)) => ServerPing {
+            tag: trimmed.to_string(),
+            reachable: false,
+            latency_ms: -1,
+            detail: format!("HTTP {code}"),
+        },
+        Err(_) => ServerPing {
+            tag: trimmed.to_string(),
+            reachable: false,
+            latency_ms: -1,
+            detail: "DoH таймаут".into(),
+        },
+    }
+}
+
 fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64) {
     let Ok(proxy) = ureq::Proxy::new(&format!("http://127.0.0.1:{port}")) else {
         return (None, false, -1);
     };
     let agent = ureq::AgentBuilder::new()
         .proxy(proxy)
-        .timeout_connect(Duration::from_secs(4))
-        .timeout(Duration::from_secs(7))
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
         .redirects(0)
-        .user_agent("RoadShield-Desktop/1.4.0")
+        .user_agent("RoadShield-Desktop/2.1.1")
         .build();
     let started = Instant::now();
     match agent.get(url).call() {
@@ -2103,7 +2193,7 @@ fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64)
     }
 }
 
-/// Deep-vets up to 10 candidate servers using an ephemeral non-TUN sing-box instance against
+/// Deep-vets up to 16 candidate servers using an ephemeral non-TUN sing-box instance against
 /// Hugging Face, Claude, Telegram, and YouTube. Returns `(vetted_nodes, dirty_claude_hosts)`.
 pub fn deep_vet_with_singbox(
     sing_box: &Path,
@@ -2113,7 +2203,7 @@ pub fn deep_vet_with_singbox(
     use serde_json::json;
     let base_port: u16 = 18200;
     let mut active: Vec<(usize, CustomServerNode, serde_json::Value)> = Vec::new();
-    for (idx, node) in candidates.iter().take(10).enumerate() {
+    for (idx, node) in candidates.iter().take(16).enumerate() {
         let tag = format!("vet-{idx}");
         if let Some(ob) = build_ephemeral_probe_outbound(node, &tag) {
             active.push((idx, node.clone(), ob));
@@ -2200,10 +2290,20 @@ pub fn deep_vet_with_singbox(
                     node.verified_claude = !claude_dirty && matches!(cl_code, Some(200 | 301 | 302 | 401));
                     node.verified_telegram = matches!(tg_code, Some(200 | 301 | 302 | 404));
                     node.verified_youtube = matches!(yt_code, Some(200 | 301 | 302));
+                    let any_ok = node.verified_hf
+                        || node.verified_claude
+                        || node.verified_telegram
+                        || node.verified_youtube;
                     if hf_ms > 0 {
                         node.last_latency_ms = hf_ms;
+                    } else if !any_ok {
+                        node.last_latency_ms = -1;
                     }
-                    node.quality_score = score_node(&node, node.last_latency_ms);
+                    node.quality_score = if any_ok {
+                        score_node(&node, node.last_latency_ms)
+                    } else {
+                        0
+                    };
                     (node, claude_dirty)
                 })
             })

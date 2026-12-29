@@ -190,6 +190,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                     ) {
                         Text("Тест HF", fontSize = 11.sp)
                     }
+                    OutlinedButton(
+                        onClick = { vm.cleanDeadServers() },
+                        enabled = !busy,
+                    ) {
+                        Text("Очистить", fontSize = 11.sp)
+                    }
                     if (profile.hasValidWarp()) {
                         FilterChip(
                             selected = profile.preferredServerTag == OutboundChannel.WARP.outboundTag,

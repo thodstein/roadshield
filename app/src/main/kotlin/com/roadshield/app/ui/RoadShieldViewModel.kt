@@ -27,6 +27,8 @@ class RoadShieldViewModel(
     val connectionState = repository.connectionState
     val activeChannel = repository.activeChannel
     val activeLatencyMs = repository.activeLatencyMs
+    val tunnelVerified = com.roadshield.app.runtime.VpnRuntime.tunnelVerified
+    val tunnelExitIp = com.roadshield.app.runtime.VpnRuntime.tunnelExitIp
     val uploadBytes = repository.uploadBytes
     val downloadBytes = repository.downloadBytes
     val uploadSpeedBps = repository.uploadSpeedBps
@@ -196,7 +198,9 @@ class RoadShieldViewModel(
         maxKeep: Int = 10,
     ) = repository.discoverQualityServers(feedIds, customSubUrl, dpiResistantOnly, maxKeep)
 
-    fun vetServersViaClashApi() = repository.vetServersViaClashApi()
+    fun vetServersViaClashApi(removeDead: Boolean = false) = repository.vetServersViaClashApi(removeDead)
+
+    fun cleanDeadServers() = repository.vetServersViaClashApi(removeDead = true)
 
     fun addSubscriptionUrl(url: String) = repository.addSubscriptionUrl(url)
 
