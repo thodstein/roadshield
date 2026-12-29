@@ -120,7 +120,7 @@ class OkHttpAuditHttpClient(
             Request
                 .Builder()
                 .url(url)
-                .header("User-Agent", "RoadShield/2.0.0 (ip-dns-audit)")
+                .header("User-Agent", "RoadShield/2.1.0 (ip-dns-audit)")
                 .build()
         return try {
             client.newCall(request).execute().use { response ->

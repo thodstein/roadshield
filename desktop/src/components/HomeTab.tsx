@@ -7,6 +7,7 @@ import type {
   ProfileForm,
   ServerPing,
   SpeedPoint,
+  SpeedtestResult,
   TunnelStatus,
   WatchdogStatus,
 } from "../types";
@@ -29,11 +30,14 @@ export function HomeTab(props: {
   health: HealthItem[];
   claude: ClaudeSafety | null;
   audit: AuditResult | null;
+  speedtest: SpeedtestResult | null;
   onToggleTunnel: () => void;
   onFixConnection: () => void;
   onRetestUrltest: () => void;
   onRunHealth: () => void;
   onRunAudit: () => void;
+  onRunSpeedtest: () => void;
+  onSwitchClaudeRoute: () => void;
   onSelectPreferred: (tag: string) => void;
   onSelectSmartDns: (host: string) => void;
   onApplyScenario: (id: "train" | "ai_pro" | "hotel" | "home") => void;
@@ -57,6 +61,7 @@ export function HomeTab(props: {
     health,
     claude,
     audit,
+    speedtest,
   } = props;
   const greenCount = health.filter((h) => h.status === "GREEN").length;
 
@@ -145,7 +150,19 @@ export function HomeTab(props: {
             <button type="button" onClick={props.onRunAudit} disabled={busy} className="rs-btn flex-1">
               IP &amp; DNS
             </button>
+            {status.running && (
+              <button type="button" onClick={props.onRunSpeedtest} disabled={busy} className="rs-btn flex-1">
+                Скорость
+              </button>
+            )}
           </div>
+          {speedtest && (
+            <p className={`text-[10px] font-mono ${speedtest.ok ? "text-rs-green" : "text-rs-yellow"}`}>
+              {speedtest.ok
+                ? `↓ ${speedtest.download_mbps.toFixed(1)} Мбит/с • TTFB ${speedtest.ttfb_ms} мс • ${speedtest.endpoint}`
+                : `Speedtest: ${speedtest.error ?? "ошибка"}`}
+            </p>
+          )}
         </section>
 
         <div className="flex flex-col gap-2.5">
@@ -374,8 +391,18 @@ export function HomeTab(props: {
             </div>
           )}
           {claude && (
-            <div className={`mt-1 rounded-lg px-2 py-1 text-[10px] ${claude.safe ? "bg-rs-green/10 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
-              Claude Safety: {claude.safe ? "узел безопасен" : claude.warning ?? "риск для аккаунта"}
+            <div className={`mt-1 flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[10px] ${claude.safe ? "bg-rs-green/10 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
+              <span>Claude Safety: {claude.safe ? "узел безопасен" : claude.warning ?? "риск для аккаунта"}</span>
+              {!claude.safe && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={props.onSwitchClaudeRoute}
+                  className="shrink-0 rounded bg-rs-red/25 px-2 py-0.5 text-[9px] font-semibold text-rs-text hover:bg-rs-red/40"
+                >
+                  Сменить маршрут
+                </button>
+              )}
             </div>
           )}
         </section>

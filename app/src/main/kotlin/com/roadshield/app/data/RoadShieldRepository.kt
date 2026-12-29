@@ -94,6 +94,17 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 
 @kotlinx.serialization.Serializable
+data class SpeedtestResult(
+    val ok: Boolean,
+    val ttfbMs: Long,
+    val downloadMbps: Double,
+    val bytesRead: Long,
+    val durationMs: Long,
+    val endpoint: String,
+    val error: String? = null,
+)
+
+@kotlinx.serialization.Serializable
 data class DailyTrafficStat(
     val date: String,
     val uploadBytes: Long = 0L,
@@ -195,6 +206,16 @@ class RoadShieldRepository(
     private val _trafficStats = MutableStateFlow<List<DailyTrafficStat>>(emptyList())
     val trafficStats: StateFlow<List<DailyTrafficStat>> = _trafficStats
 
+    private val _speedtest = MutableStateFlow<SpeedtestResult?>(null)
+    val speedtest: StateFlow<SpeedtestResult?> = _speedtest
+
+    private val _suggestFullTunnelWifi = MutableStateFlow<String?>(null)
+    val suggestFullTunnelWifi: StateFlow<String?> = _suggestFullTunnelWifi
+
+    private val dismissedWifiKeys = mutableSetOf<String>()
+    private val subRefreshFile: File
+        get() = File(context.filesDir, "sub-refresh.json")
+
     private val trafficStatsLock = Any()
 
     @Volatile
@@ -243,12 +264,56 @@ class RoadShieldRepository(
                 } catch (err: Throwable) {
                     log("startup health check failed (${err.javaClass.simpleName})")
                 }
+                val refreshHours = _profile.value.autoRefreshHours
+                if (refreshHours > 0 && (_profile.value.customServers.isNotEmpty() || _profile.value.subscriptionUrls.isNotEmpty())) {
+                    val lastMs =
+                        runCatching {
+                            if (subRefreshFile.isFile) {
+                                subRefreshFile.readText().trim().toLongOrNull() ?: 0L
+                            } else {
+                                0L
+                            }
+                        }.getOrDefault(0L)
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastMs >= refreshHours * 3_600_000L) {
+                        runCatching {
+                            val feedIds = listOf("slxkware-white", "zieng-vless", "flarefeed-ru", "subzio-hy2", "aviamasters-ru", "igareck-mobile")
+                            val found = discoverQualityServersSync(feedIds, "", true, 16)
+                            if (found.isNotEmpty()) {
+                                subRefreshFile.writeText(nowMs.toString())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scope.launch {
+            var previousState = VpnRuntime.state.value
+            VpnRuntime.state.collectLatest { st ->
+                if (st == ConnectionState.CONNECTED && previousState != ConnectionState.CONNECTED && !_profile.value.dataSaverEnabled) {
+                    kotlinx.coroutines.delay(2_500L)
+                    if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                        runCatching { refreshHealthInternal() }
+                    }
+                }
+                previousState = st
             }
         }
         scope.launch {
             networkMonitor.snapshot.collectLatest { snapshot ->
                 val previousKey = lastObservedNetworkKey
                 lastObservedNetworkKey = snapshot.networkKey
+                if (snapshot.transport == "wifi" &&
+                    snapshot.connected &&
+                    !snapshot.captivePortal &&
+                    _profile.value.routingMode == RoutingMode.SMART &&
+                    snapshot.networkKey !in dismissedWifiKeys &&
+                    !networkProfiles.isKnown(snapshot.networkKey)
+                ) {
+                    _suggestFullTunnelWifi.value = snapshot.wifiSsid?.takeIf { it.isNotBlank() } ?: "Незнакомый Wi-Fi"
+                } else if (snapshot.transport != "wifi" || _profile.value.routingMode == RoutingMode.FULL_TUNNEL) {
+                    _suggestFullTunnelWifi.value = null
+                }
                 if (snapshot.captivePortal && VpnRuntime.state.value == ConnectionState.CONNECTED) {
                     pausedByCaptivePortal = true
                     log("captive portal detected — pausing tunnel until Wi-Fi sign-in")
@@ -1042,6 +1107,114 @@ class RoadShieldRepository(
         }
     }
 
+    fun dismissWifiSuggestion() {
+        dismissedWifiKeys += networkMonitor.snapshot.value.networkKey
+        _suggestFullTunnelWifi.value = null
+    }
+
+    fun acceptWifiFullTunnel() {
+        dismissedWifiKeys += networkMonitor.snapshot.value.networkKey
+        _suggestFullTunnelWifi.value = null
+        updateProfile("Включён режим «Весь трафик» для публичного Wi-Fi") {
+            it.copy(routingMode = RoutingMode.FULL_TUNNEL)
+        }
+        if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+            connect()
+        }
+    }
+
+    fun runSpeedtest() {
+        if (VpnRuntime.state.value != ConnectionState.CONNECTED) {
+            _message.value = "Подключите VPN перед замером скорости"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            try {
+                val res =
+                    withContext(Dispatchers.IO) {
+                        val current = _profile.value
+                        val proxyClient =
+                            OkHttpClient
+                                .Builder()
+                                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", current.hotspot.proxyPort)))
+                                .proxyAuthenticator { _, response ->
+                                    response.request
+                                        .newBuilder()
+                                        .header(
+                                            "Proxy-Authorization",
+                                            okhttp3.Credentials.basic(current.hotspot.username, current.hotspot.password),
+                                        ).build()
+                                }.connectTimeout(6, TimeUnit.SECONDS)
+                                .readTimeout(12, TimeUnit.SECONDS)
+                                .callTimeout(15, TimeUnit.SECONDS)
+                                .build()
+                        val targets =
+                            listOf(
+                                "https://speed.cloudflare.com/__down?bytes=3000000" to null,
+                                "https://ash-speed.hetzner.com/100MB.bin" to "bytes=0-3145727",
+                            )
+                        var lastErr = "Speedtest недоступен"
+                        var out: SpeedtestResult? = null
+                        for ((url, rangeHdr) in targets) {
+                            val reqBuilder =
+                                Request
+                                    .Builder()
+                                    .url(url)
+                                    .header("User-Agent", "RoadShield/2.1.0")
+                            if (rangeHdr != null) reqBuilder.header("Range", rangeHdr)
+                            val started = System.nanoTime()
+                            val attempt =
+                                runCatching {
+                                    proxyClient.newCall(reqBuilder.build()).execute().use { resp ->
+                                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                                        val ttfbMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                                        val body = resp.body ?: error("empty body")
+                                        val buf = ByteArray(16 * 1024)
+                                        var total = 0L
+                                        val deadline = started + 12_000_000_000L
+                                        body.byteStream().use { input ->
+                                            while (total < 3_000_000L && System.nanoTime() < deadline) {
+                                                val n = input.read(buf)
+                                                if (n <= 0) break
+                                                total += n
+                                            }
+                                        }
+                                        val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                                        val mbps = (total * 8.0) / ((elapsedMs / 1000.0) * 1_000_000.0)
+                                        val host = Uri.parse(url).host ?: url
+                                        SpeedtestResult(
+                                            ok = total > 0L,
+                                            ttfbMs = ttfbMs,
+                                            downloadMbps = Math.round(mbps * 10.0) / 10.0,
+                                            bytesRead = total,
+                                            durationMs = elapsedMs,
+                                            endpoint = host,
+                                        )
+                                    }
+                                }
+                            if (attempt.isSuccess) {
+                                out = attempt.getOrThrow()
+                                break
+                            } else {
+                                lastErr = attempt.exceptionOrNull()?.message ?: lastErr
+                            }
+                        }
+                        out ?: SpeedtestResult(false, 0L, 0.0, 0L, 0L, "", lastErr)
+                    }
+                _speedtest.value = res
+                _message.value =
+                    if (res.ok) {
+                        "Скорость: ${res.downloadMbps} Мбит/с • TTFB ${res.ttfbMs} мс (${res.endpoint})"
+                    } else {
+                        "Speedtest: ${res.error}"
+                    }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
     suspend fun connectIfAutoBootEnabled() {
         if (_profile.value.warp.privateKey.isBlank() && _profile.value.customServers.isEmpty()) {
             hydrate()
@@ -1710,7 +1883,7 @@ class RoadShieldRepository(
         feedIds: List<String>,
         customSubUrl: String = "",
         dpiResistantOnly: Boolean = true,
-        maxKeep: Int = 12,
+        maxKeep: Int = 16,
     ) {
         scope.launch {
             _busy.value = true
@@ -1738,6 +1911,9 @@ class RoadShieldRepository(
                     add("custom" to custom)
                 }
                 if (isEmpty()) {
+                    _profile.value.subscriptionUrls.forEachIndexed { idx, u ->
+                        if (u.startsWith("https://") && !u.contains(' ')) add("sub-$idx" to u)
+                    }
                     CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { add(it.id to it.url) }
                 }
             }
@@ -1767,7 +1943,7 @@ class RoadShieldRepository(
                             okhttp3.Request
                                 .Builder()
                                 .url(url)
-                                .header("User-Agent", "RoadShield/2.0.0")
+                                .header("User-Agent", "RoadShield/2.1.0")
                                 .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -60,6 +61,7 @@ import com.roadshield.core.network.model.CleanServerCatalog
 import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.ServerProtocol
 import com.roadshield.core.network.model.ServerQualityScorer
+import com.roadshield.core.network.model.ServerUriParser
 
 private fun regionFlag(code: String): String {
     val clean = code.trim().uppercase()
@@ -83,6 +85,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
         mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
     }
     var showWorkerRelays by remember { mutableStateOf(false) }
+    var qrNode by remember { mutableStateOf<com.roadshield.core.network.model.CustomServerNode?>(null) }
     var showRelayWizard by remember { mutableStateOf(false) }
     var relayMode by remember { mutableStateOf("deno") }
     var relayUuid by remember { mutableStateOf(java.util.UUID.randomUUID().toString()) }
@@ -350,6 +353,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 if (node.verifiedClaude) MiniBadge("Claude")
                                 if (node.verifiedTelegram) MiniBadge("TG")
                                 if (node.verifiedYoutube) MiniBadge("YT")
+                                TextButton(
+                                    onClick = { qrNode = node },
+                                    modifier = Modifier.padding(end = 2.dp),
+                                ) {
+                                    Text("QR", fontSize = 10.sp)
+                                }
                                 IconButton(onClick = { vm.togglePinServer(node.id) }, modifier = Modifier.size(28.dp)) {
                                     Icon(
                                         Icons.Default.Star,
@@ -452,6 +461,28 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Сохранить и загрузить подписку", fontSize = 12.sp)
+                    }
+                }
+                if (profile.subscriptionUrls.isNotEmpty()) {
+                    Text("Сохранённые подписки (${profile.subscriptionUrls.size})", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    profile.subscriptionUrls.forEach { savedUrl ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                savedUrl,
+                                fontSize = 10.sp,
+                                color = RoadShieldMuted,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { vm.discoverQualityServers(emptyList(), customSubUrl = savedUrl, dpiResistantOnly = dpiResistantOnly) }) {
+                                Text("↻", fontSize = 12.sp)
+                            }
+                            TextButton(onClick = { vm.removeSubscriptionUrl(savedUrl) }) {
+                                Text("✕", fontSize = 12.sp, color = RoadShieldRed)
+                            }
+                        }
                     }
                 }
             }
@@ -675,6 +706,32 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                 }
             }
         }
+    }
+
+    qrNode?.let { node ->
+        val shareUri = remember(node) { ServerUriParser.toShareUri(node) }
+        AlertDialog(
+            onDismissRequest = { qrNode = null },
+            title = { Text(node.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    com.roadshield.app.ui.components.QrCodeCard(payload = shareUri)
+                    Text("${node.server}:${node.port}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = RoadShieldMuted)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("RoadShield URI", shareUri))
+                    vm.showMessage("URI скопирован: ${node.name}")
+                }) {
+                    Text("Копировать URI")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { qrNode = null }) { Text("Закрыть") }
+            },
+        )
     }
 }
 

@@ -7,7 +7,7 @@ on:
         description: "Release tag (for example v1.2.7)"
         required: true
         type: string
-        default: "v2.0.0"
+        default: "v2.1.0"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false

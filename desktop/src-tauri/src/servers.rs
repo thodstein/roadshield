@@ -428,6 +428,26 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
         title: "Mullvad DoT (TLS:853)",
         description: "Шведский zero-log DNS-over-TLS (через туннель)",
     },
+    SmartDnsPreset {
+        host: "doh.ffmuc.net",
+        title: "FFMUC (Германия)",
+        description: "Немецкий некоммерческий zero-log DoH (проверен HTTP 200 из РФ)",
+    },
+    SmartDnsPreset {
+        host: "dns.digitale-gesellschaft.ch",
+        title: "Digitale Ges. (CH)",
+        description: "Швейцарский некоммерческий DoH без логов",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.digitale-gesellschaft.ch:853",
+        title: "Digitale Ges. DoT (853)",
+        description: "Швейцарский zero-log DNS-over-TLS",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.switch.ch:853",
+        title: "SWITCH DoT (TLS:853)",
+        description: "Швейцарский академический DNS-over-TLS",
+    },
 ];
 
 pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
@@ -519,6 +539,70 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         description: "Ежедневная проверка из РФ (опциональный большой пул)",
         protocols: "REALITY",
     },
+    SubscriptionSourcePreset {
+        id: "flarefeed-ru",
+        name: "FlareFeed RU (топ компакт)",
+        region: "RU-CHK",
+        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/ru1.txt",
+        description: "Компактный проверенный из РФ пул VLESS Reality и Trojan",
+        protocols: "REALITY / TROJAN",
+    },
+    SubscriptionSourcePreset {
+        id: "flarefeed-fastest",
+        name: "FlareFeed Fastest Top-100",
+        region: "MULTI",
+        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/fastest.txt",
+        description: "Отсортированный по задержке топ-100 (Reality / Hy2 / Trojan)",
+        protocols: "REALITY / HY2 / TROJAN",
+    },
+    SubscriptionSourcePreset {
+        id: "flarefeed-hy2",
+        name: "FlareFeed Hysteria2",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
+        description: "Выделенный компактный пул из 50 Hysteria2 узлов",
+        protocols: "HY2",
+    },
+    SubscriptionSourcePreset {
+        id: "subzio-hy2",
+        name: "Subzio Hysteria2 (без РФ)",
+        region: "EU/GLOBAL",
+        url: "https://raw.githubusercontent.com/Subzio/subzio/main/HYSTERIA2.txt",
+        description: "50 свежих Hysteria2 узлов без российских выходов (72 ч)",
+        protocols: "HY2",
+    },
+    SubscriptionSourcePreset {
+        id: "subzio-trojan",
+        name: "Subzio Trojan (без РФ)",
+        region: "EU/GLOBAL",
+        url: "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
+        description: "47 свежих Trojan TLS узлов без российских выходов",
+        protocols: "TROJAN",
+    },
+    SubscriptionSourcePreset {
+        id: "aviamasters-ru",
+        name: "AviaMasters RU (2ч check)",
+        region: "RU-2H",
+        url: "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+        description: "50 проверенных из РФ VLESS-конфигов (обновление каждые 2 часа)",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "igareck-white-all",
+        name: "White CIDR RU (расшир.)",
+        region: "RU-TRAIN",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-all.txt",
+        description: "Расширенный пул под белые списки поездов и мобильных сетей",
+        protocols: "REALITY / WHITE-LIST",
+    },
+    SubscriptionSourcePreset {
+        id: "igareck-black-mobile",
+        name: "Mobile Anti-DPI Reality",
+        region: "RU-MOB",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS_mobile.txt",
+        description: "99 проверенных узлов Reality под мобильных операторов РФ",
+        protocols: "REALITY",
+    },
 ];
 
 pub fn find_relay(id: &str) -> Option<&'static CleanRelayPreset> {
@@ -592,7 +676,19 @@ pub fn score_node(node: &CustomServerNode, rtt_ms: i64) -> u8 {
     }
     if matches!(
         node.source_feed.as_str(),
-        "custom" | "manual" | "slxkware-white" | "zieng-vless" | "igareck-mobile" | "igareck-white-cidr"
+        "custom"
+            | "manual"
+            | "slxkware-white"
+            | "zieng-vless"
+            | "igareck-mobile"
+            | "igareck-white-cidr"
+            | "igareck-white-all"
+            | "igareck-black-mobile"
+            | "flarefeed-ru"
+            | "flarefeed-hy2"
+            | "subzio-hy2"
+            | "subzio-trojan"
+            | "aviamasters-ru"
     ) {
         points += 5;
     }
@@ -1674,7 +1770,7 @@ pub fn fetch_subscription_nodes(
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
-        .user_agent("RoadShield-Desktop/2.0.0")
+        .user_agent("RoadShield-Desktop/2.1.0")
         .build();
     let resp = agent
         .get(url)

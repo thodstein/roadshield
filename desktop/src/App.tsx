@@ -27,6 +27,7 @@ import {
   type ScanResult,
   type ServerPing,
   type SpeedPoint,
+  type SpeedtestResult,
   type SrsResult,
   type ToastItem,
   type TunnelStatus,
@@ -70,10 +71,11 @@ export default function App() {
   const [selectedFeeds, setSelectedFeeds] = useState<string[]>([
     "slxkware-white",
     "zieng-vless",
+    "flarefeed-ru",
+    "subzio-hy2",
+    "aviamasters-ru",
     "igareck-mobile",
     "igareck-black",
-    "zieng-lite",
-    "barry-far-trojan",
   ]);
   const [customSubUrl, setCustomSubUrl] = useState("");
   const [dpiOnly, setDpiOnly] = useState(true);
@@ -115,6 +117,8 @@ export default function App() {
   const [showRelayWizard, setShowRelayWizard] = useState(false);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [trafficStats, setTrafficStats] = useState<DailyTraffic[]>([]);
+  const [speedtest, setSpeedtest] = useState<SpeedtestResult | null>(null);
+  const wasRunningRef = useRef(false);
 
   const pushToast = useCallback((text: string, kind: ToastItem["kind"] = "info") => {
     const clean = text.trim();
@@ -185,6 +189,18 @@ export default function App() {
     const timer = setInterval(() => void refresh(), 3000);
     return () => clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    if (status.running && !wasRunningRef.current && !profile.data_saver_enabled) {
+      const t = window.setTimeout(() => {
+        void invoke<HealthItem[]>("check_health").then(setHealth).catch(() => {});
+        void invoke<ClaudeSafety>("check_claude_safety").then(setClaude).catch(() => {});
+      }, 2500);
+      wasRunningRef.current = true;
+      return () => window.clearTimeout(t);
+    }
+    wasRunningRef.current = status.running;
+  }, [status.running, profile.data_saver_enabled]);
 
   useEffect(() => {
     if (!status.running) {
@@ -381,7 +397,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v2.0.0 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.1.0 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -475,6 +491,7 @@ export default function App() {
           health={health}
           claude={claude}
           audit={audit}
+          speedtest={speedtest}
           onToggleTunnel={() => void run("Туннель", async () => { pushToast(await invoke<string>("toggle_tunnel"), "success"); await refresh(); })}
           onFixConnection={() => void run("Починить связь", async () => { pushToast(await invoke<string>("fix_connection"), "success"); await refresh(); })}
           onRetestUrltest={() =>
@@ -493,6 +510,23 @@ export default function App() {
             })
           }
           onRunAudit={() => void run("IP & DNS Audit", async () => setAudit(await invoke<AuditResult>("run_ip_dns_audit")))}
+          onRunSpeedtest={() =>
+            void run("Speedtest", async () => {
+              const res = await invoke<SpeedtestResult>("run_speedtest");
+              setSpeedtest(res);
+              pushToast(
+                res.ok ? `Скорость: ${res.download_mbps.toFixed(1)} Мбит/с (TTFB ${res.ttfb_ms} мс)` : (res.error ?? "Speedtest ошибка"),
+                res.ok ? "success" : "error",
+              );
+            })
+          }
+          onSwitchClaudeRoute={() =>
+            void run("Маршрут Claude", async () => {
+              const msg = await invoke<string>("switch_claude_route");
+              await reloadProfile();
+              pushToast(msg, "success");
+            })
+          }
           onSelectPreferred={(tag) => void selectPreferred(tag)}
           onSelectSmartDns={(host) => void selectSmartDns(host)}
           onApplyScenario={(id) => void applyScenario(id)}
@@ -576,6 +610,36 @@ export default function App() {
             })
           }
           onOpenRelayWizard={() => setShowRelayWizard(true)}
+          onSaveSubUrl={(url) =>
+            void run("Подписка", async () => {
+              if (!url.startsWith("https://") || url.includes(" ")) return;
+              const next = { ...profile, subscription_urls: Array.from(new Set([...profile.subscription_urls, url])) };
+              setCustomSubUrl("");
+              if (profileSaved) await persistProfile(next, "Подписка сохранена");
+              else setProfile(next);
+            })
+          }
+          onRemoveSubUrl={(url) =>
+            void run("Удаление подписки", async () => {
+              const next = { ...profile, subscription_urls: profile.subscription_urls.filter((u) => u !== url) };
+              if (profileSaved) await persistProfile(next, "Подписка удалена");
+              else setProfile(next);
+            })
+          }
+          onRefreshCustomSub={(url) =>
+            void run("Обновление подписки", async () => {
+              const res = await invoke<{ nodes: CustomServerNode[]; verified_clean: number }>("discover_quality_servers", {
+                feedIds: [],
+                customUrl: url,
+                dpiResistantOnly: dpiOnly,
+                deepVerify: true,
+              });
+              const merged = [...profile.custom_servers.filter((o) => !res.nodes.some((n) => n.id === o.id)), ...res.nodes];
+              const next = { ...profile, custom_servers: merged };
+              if (profileSaved) await persistProfile(next, `Подписка: +${res.nodes.length} живых`);
+              else setProfile(next);
+            })
+          }
           onNotify={(msg) => pushToast(msg, "info")}
         />
       )}
@@ -674,6 +738,20 @@ export default function App() {
               setProfile((prev) => ({ ...prev, jc: p.jc, jmin: p.jmin, jmax: p.jmax }));
             })
           }
+          onRegisterWarp={() =>
+            void run("Регистрация WARP", async () => {
+              const res = await invoke<{ ipv6: string; jc: number; jmin: number; jmax: number }>("register_warp_account");
+              await reloadProfile();
+              pushToast(`WARP зарегистрирован (${res.ipv6.slice(0, 18)}…)`, "success");
+            })
+          }
+          onSetHotkey={(shortcut) =>
+            void run("Горячая клавиша", async () => {
+              const msg = await invoke<string>("set_global_hotkey", { shortcut });
+              setField("global_hotkey", shortcut);
+              pushToast(msg, "success");
+            })
+          }
           onRunDnsProbe={() =>
             void run("Пинг DNS", async () => {
               const list = await invoke<ServerPing[]>("probe_smart_dns_presets");
@@ -760,6 +838,26 @@ export default function App() {
               ),
             )
           }
+          onDownloadRshieldFile={() => {
+            try {
+              const raw = atob(backupBlob.trim());
+              const arr = new Uint8Array(raw.length);
+              for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+              const blob = new Blob([arr], { type: "application/octet-stream" });
+              const a = document.createElement("a");
+              a.href = URL.createObjectURL(blob);
+              a.download = "roadshield-profile.rshield";
+              a.click();
+              URL.revokeObjectURL(a.href);
+              pushToast("Файл roadshield-profile.rshield сохранён", "success");
+            } catch {
+              pushToast("Некорректный base64 контейнера .rshield", "error");
+            }
+          }}
+          onLoadRshieldFile={(b64) => {
+            setBackupBlob(b64);
+            pushToast("Файл .rshield загружен — введите пароль и нажмите «Импорт»", "info");
+          }}
           quarantine={quarantine}
           netProfiles={netProfiles}
           showLogs={showLogs}

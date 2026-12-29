@@ -246,7 +246,21 @@ object ServerQualityScorer {
     }
 
     private val COMPACT_FEED_IDS =
-        setOf("custom", "manual", "slxkware-white", "zieng-vless", "igareck-mobile", "igareck-white-cidr")
+        setOf(
+            "custom",
+            "manual",
+            "slxkware-white",
+            "zieng-vless",
+            "igareck-mobile",
+            "igareck-white-cidr",
+            "igareck-white-all",
+            "igareck-black-mobile",
+            "flarefeed-ru",
+            "flarefeed-hy2",
+            "subzio-hy2",
+            "subzio-trojan",
+            "aviamasters-ru",
+        )
     private val WEAK_NON_TLS_PORTS = setOf(80, 8080, 2052, 2082, 2086, 2095)
 
     fun tier(score: Int): String =
@@ -305,6 +319,10 @@ object CleanServerCatalog {
             SmartDnsPreset("tls://dns.quad9.net:853", "Quad9 DoT (TLS:853)", "Зашифрованный DNS-over-TLS через порт 853 (Швейцария)"),
             SmartDnsPreset("quic://unfiltered.adguard-dns.com:853", "AdGuard DoQ (QUIC:853)", "Быстрый DNS-over-QUIC без фильтрации (через туннель)"),
             SmartDnsPreset("tls://dns.mullvad.net:853", "Mullvad DoT (TLS:853)", "Шведский zero-log DNS-over-TLS (через туннель)"),
+            SmartDnsPreset("doh.ffmuc.net", "FFMUC (Германия)", "Немецкий некоммерческий zero-log DoH (проверен HTTP 200 из РФ)"),
+            SmartDnsPreset("dns.digitale-gesellschaft.ch", "Digitale Ges. (CH)", "Швейцарский некоммерческий DoH без логов"),
+            SmartDnsPreset("tls://dns.digitale-gesellschaft.ch:853", "Digitale Ges. DoT (853)", "Швейцарский zero-log DNS-over-TLS"),
+            SmartDnsPreset("tls://dns.switch.ch:853", "SWITCH DoT (TLS:853)", "Швейцарский академический DNS-over-TLS"),
         )
 
     /** Curated anti-DPI subscription feeds (public HTTPS URLs only, zero hardcoded secrets). */
@@ -396,6 +414,70 @@ object CleanServerCatalog {
                 region = "RU/GLOBAL",
                 url = "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/output/vless.txt",
                 description = "Ежедневная проверка из РФ (опциональный большой пул)",
+                protocols = "REALITY",
+            ),
+            SubscriptionSourcePreset(
+                id = "flarefeed-ru",
+                name = "FlareFeed RU (топ компакт)",
+                region = "RU-CHK",
+                url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/ru1.txt",
+                description = "Компактный проверенный из РФ пул VLESS Reality и Trojan",
+                protocols = "REALITY / TROJAN",
+            ),
+            SubscriptionSourcePreset(
+                id = "flarefeed-fastest",
+                name = "FlareFeed Fastest Top-100",
+                region = "MULTI",
+                url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/fastest.txt",
+                description = "Отсортированный по задержке топ-100 (Reality / Hy2 / Trojan)",
+                protocols = "REALITY / HY2 / TROJAN",
+            ),
+            SubscriptionSourcePreset(
+                id = "flarefeed-hy2",
+                name = "FlareFeed Hysteria2",
+                region = "GLOBAL",
+                url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
+                description = "Выделенный компактный пул из 50 Hysteria2 узлов",
+                protocols = "HY2",
+            ),
+            SubscriptionSourcePreset(
+                id = "subzio-hy2",
+                name = "Subzio Hysteria2 (без РФ)",
+                region = "EU/GLOBAL",
+                url = "https://raw.githubusercontent.com/Subzio/subzio/main/HYSTERIA2.txt",
+                description = "50 свежих Hysteria2 узлов без российских выходов (72 ч)",
+                protocols = "HY2",
+            ),
+            SubscriptionSourcePreset(
+                id = "subzio-trojan",
+                name = "Subzio Trojan (без РФ)",
+                region = "EU/GLOBAL",
+                url = "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
+                description = "47 свежих Trojan TLS узлов без российских выходов",
+                protocols = "TROJAN",
+            ),
+            SubscriptionSourcePreset(
+                id = "aviamasters-ru",
+                name = "AviaMasters RU (2ч check)",
+                region = "RU-2H",
+                url = "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+                description = "50 проверенных из РФ VLESS-конфигов (обновление каждые 2 часа)",
+                protocols = "REALITY",
+            ),
+            SubscriptionSourcePreset(
+                id = "igareck-white-all",
+                name = "White CIDR RU (расшир.)",
+                region = "RU-TRAIN",
+                url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-all.txt",
+                description = "Расширенный пул под белые списки поездов и мобильных сетей",
+                protocols = "REALITY / WHITE-LIST",
+            ),
+            SubscriptionSourcePreset(
+                id = "igareck-black-mobile",
+                name = "Mobile Anti-DPI Reality",
+                region = "RU-MOB",
+                url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS_mobile.txt",
+                description = "99 проверенных узлов Reality под мобильных операторов РФ",
                 protocols = "REALITY",
             ),
         )

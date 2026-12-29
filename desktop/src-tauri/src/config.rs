@@ -186,6 +186,13 @@ pub const AI_EXTENDED_DOMAINS: &[&str] = &[
     "glama.ai",
     "smithery.ai",
     "mcp.so",
+    "codex.openai.com",
+    "claude.site",
+    "lovable.app",
+    "ollama.ai",
+    "cursor.directory",
+    "warp.dev",
+    "zed.industries",
 ];
 pub const DEV_CLOUD_DOMAINS: &[&str] = &[
     "jetbrains.com",
@@ -270,6 +277,13 @@ pub const DEV_CLOUD_DOMAINS: &[&str] = &[
     "cloud.google.com",
     "console.firebase.google.com",
     "developer.android.com",
+    "bun.sh",
+    "astral.sh",
+    "uv.astral.sh",
+    "jsr.io",
+    "turso.tech",
+    "upstash.com",
+    "convex.dev",
 ];
 pub const PRODUCTIVITY_DOMAINS: &[&str] = &[
     "notion.so",
@@ -552,6 +566,12 @@ pub struct ProfileInput {
     pub trusted_wifi_ssids: Vec<String>,
     #[serde(default)]
     pub kill_switch_enabled: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: String,
+}
+
+fn default_global_hotkey() -> String {
+    "Control+Alt+R".into()
 }
 
 fn default_fallback_dns() -> String {
@@ -638,6 +658,7 @@ impl ProfileInput {
             auto_connect_untrusted_wifi: false,
             trusted_wifi_ssids: vec![],
             kill_switch_enabled: false,
+            global_hotkey: default_global_hotkey(),
         }
     }
 
@@ -2134,6 +2155,7 @@ mod tests {
             auto_connect_untrusted_wifi: false,
             trusted_wifi_ssids: vec![],
             kill_switch_enabled: false,
+            global_hotkey: default_global_hotkey(),
         }
     }
 

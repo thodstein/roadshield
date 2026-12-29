@@ -162,6 +162,7 @@ pub struct SidecarState {
     manual_disconnect_ssid: Mutex<Option<String>>,
     kill_switch_active: AtomicBool,
     last_traffic_totals: Mutex<(u64, u64)>,
+    registered_hotkey: Mutex<String>,
 }
 
 impl Default for SidecarState {
@@ -183,6 +184,7 @@ impl Default for SidecarState {
             manual_disconnect_ssid: Mutex::new(None),
             kill_switch_active: AtomicBool::new(false),
             last_traffic_totals: Mutex::new((0, 0)),
+            registered_hotkey: Mutex::new(String::new()),
         }
     }
 }
@@ -1384,7 +1386,7 @@ fn refresh_subscription_pool(force_even_if_populated: bool, extra_urls: &[String
         .iter()
         .map(|(id, url)| (id.as_str(), url.as_str()))
         .collect();
-    let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 12);
+    let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 16);
     if alive.is_empty() {
         return None;
     }
@@ -1911,7 +1913,7 @@ async fn discover_quality_servers(
             .map(|(id, url)| (id.as_str(), url.as_str()))
             .collect();
         let (alive_nodes, fetched_count) =
-            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 12);
+            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 16);
         let alive_count = alive_nodes.len();
         let (final_nodes, dirty_hosts) = if do_deep && !alive_nodes.is_empty() {
             if let Some(sb) = sidecar {
@@ -2287,6 +2289,131 @@ fn set_kill_switch_enabled(state: State<'_, SidecarState>, enabled: bool) -> Res
     } else {
         "Kill Switch (Windows Firewall) выключен, правила удалены".into()
     })
+}
+
+#[tauri::command]
+async fn register_warp_account() -> Result<serde_json::Value, String> {
+    let reg = tauri::async_runtime::spawn_blocking(warp::register_warp_account)
+        .await
+        .map_err(|e| format!("WARP registration task failed: {e}"))??;
+    let mut profile = load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+        .unwrap_or_else(ProfileInput::preview);
+    profile.warp_private_key = reg.private_key;
+    profile.warp_ipv6 = reg.ipv6.clone();
+    profile.reserved = reg.reserved;
+    let preset = warp::AmneziaPreset::generate();
+    profile.jc = preset.jc;
+    profile.jmin = preset.jmin;
+    profile.jmax = preset.jmax;
+    let serialized = serde_json::to_string(&profile).map_err(|e| e.to_string())?;
+    save_profile_raw(serialized)?;
+    Ok(serde_json::json!({
+        "ipv4": reg.ipv4,
+        "ipv6": reg.ipv6,
+        "reserved": reg.reserved,
+        "jc": preset.jc,
+        "jmin": preset.jmin,
+        "jmax": preset.jmax,
+    }))
+}
+
+#[tauri::command]
+fn set_global_hotkey(
+    app: tauri::AppHandle,
+    state: State<'_, SidecarState>,
+    shortcut: String,
+) -> Result<String, String> {
+    let trimmed = shortcut.trim().to_string();
+    let prev = state
+        .registered_hotkey
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !prev.is_empty() {
+        let _ = app.global_shortcut().unregister(prev.as_str());
+    }
+    if !trimmed.is_empty() {
+        app.global_shortcut()
+            .register(trimmed.as_str())
+            .map_err(|e| format!("Не удалось назначить клавишу {trimmed}: {e}"))?;
+    }
+    if let Ok(mut g) = state.registered_hotkey.lock() {
+        *g = trimmed.clone();
+    }
+    if let Ok(raw) = load_profile_raw() {
+        if let Ok(mut profile) = serde_json::from_str::<ProfileInput>(&raw) {
+            profile.global_hotkey = trimmed.clone();
+            if let Ok(text) = serde_json::to_string(&profile) {
+                let _ = save_profile_raw(text);
+            }
+        }
+    }
+    Ok(if trimmed.is_empty() {
+        "Глобальная горячая клавиша отключена".into()
+    } else {
+        format!("Глобальная горячая клавиша: {trimmed}")
+    })
+}
+
+#[tauri::command]
+async fn switch_claude_route(state: State<'_, SidecarState>) -> Result<String, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut candidates: Vec<String> = Vec::new();
+    for node in profile
+        .active_custom_servers()
+        .into_iter()
+        .filter(|n| n.verified_claude || n.verified_hf)
+    {
+        candidates.push(node.outbound_tag());
+    }
+    if profile.has_valid_worker() {
+        candidates.push("cf-worker-vless-out".into());
+    }
+    if profile.has_valid_warp() {
+        candidates.push("warp-amnezia-out".into());
+    }
+    if candidates.is_empty() {
+        return Err("Нет доступных резервных каналов для Claude".into());
+    }
+    let next = match candidates.iter().position(|c| c == &profile.claude_channel) {
+        Some(idx) => candidates[(idx + 1) % candidates.len()].clone(),
+        None => candidates[0].clone(),
+    };
+    profile.claude_channel = next.clone();
+    let serialized = serde_json::to_string(&profile).map_err(|e| e.to_string())?;
+    save_profile_raw(serialized)?;
+    if is_tunnel_running_now(state.inner()) && !profile.clash_secret.is_empty() {
+        let clash_port = state.clash_port.load(Ordering::Relaxed);
+        let secret = profile.clash_secret.clone();
+        let target = next.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+            let _ = agent
+                .put(&format!("http://127.0.0.1:{clash_port}/proxies/claude-out"))
+                .set("Authorization", &format!("Bearer {secret}"))
+                .send_json(serde_json::json!({ "name": target }));
+        })
+        .await;
+    }
+    Ok(format!("Маршрут Claude переключён на {next}"))
+}
+
+#[tauri::command]
+async fn run_speedtest(state: State<'_, SidecarState>) -> Result<diagnostics::SpeedtestResult, String> {
+    if !is_tunnel_running_now(state.inner()) {
+        return Err("Подключите туннель перед замером скорости".into());
+    }
+    let proxy_port = state.mixed_port.load(Ordering::Relaxed);
+    let (u, p) = resolve_proxy_credentials(None, None);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::run_tunnel_speedtest(proxy_port, u.as_deref(), p.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Speedtest task failed: {e}"))?;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3428,8 +3555,17 @@ pub fn run() {
             if let Ok(mut guard) = app.state::<SidecarState>().tray.lock() {
                 *guard = Some(tray);
             }
-            if let Err(err) = app.global_shortcut().register("Control+Alt+R") {
-                eprintln!("Global shortcut register failed: {err}");
+            let initial_hotkey = load_profile_raw()
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+                .map(|p| p.global_hotkey)
+                .unwrap_or_else(|| "Control+Alt+R".into());
+            if !initial_hotkey.trim().is_empty() {
+                if let Err(err) = app.global_shortcut().register(initial_hotkey.as_str()) {
+                    eprintln!("Global shortcut register failed: {err}");
+                } else if let Ok(mut g) = app.state::<SidecarState>().registered_hotkey.lock() {
+                    *g = initial_hotkey;
+                }
             }
             if let Err(err) = pac_server::spawn(10809, pac_body) {
                 eprintln!("PAC server bind failed: {err}");
@@ -3512,6 +3648,10 @@ pub fn run() {
             reset_traffic_stats,
             get_kill_switch_status,
             set_kill_switch_enabled,
+            register_warp_account,
+            set_global_hotkey,
+            switch_claude_route,
+            run_speedtest,
             get_autostart_enabled,
             set_autostart_enabled,
             install_or_update_core_service

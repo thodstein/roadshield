@@ -314,6 +314,9 @@ fn encode_values_with_networks(
         json!({
             "routing_mode": if profile.full_tunnel_mode { "FULL_TUNNEL" } else { "SMART" },
             "youtube_enabled": !youtube_direct,
+            "telegram_channel": profile.telegram_channel,
+            "claude_channel": profile.claude_channel,
+            "ai_general_channel": profile.ai_general_channel,
             "youtube_channel": if youtube_direct { "direct-out" } else { "warp-amnezia-out" },
             "huggingface_channel": profile.huggingface_channel,
             "data_saver_enabled": profile.data_saver_enabled,
@@ -335,7 +338,7 @@ fn encode_values_with_networks(
             "process_direct": profile.process_direct,
         }),
     ));
-    if !profile.extra_worker_relays.is_empty() || !profile.custom_servers.is_empty() {
+    if !profile.extra_worker_relays.is_empty() || !profile.custom_servers.is_empty() || !profile.subscription_urls.is_empty() {
         let servers_json: Vec<Value> = profile
             .custom_servers
             .iter()
@@ -347,6 +350,7 @@ fn encode_values_with_networks(
             json!({
                 "extra_worker_relays": profile.extra_worker_relays,
                 "custom_servers": servers_json,
+                "subscription_urls": profile.subscription_urls.iter().take(32).collect::<Vec<_>>(),
             }),
         ));
     }
@@ -518,6 +522,33 @@ fn apply_routing(
         match raw.as_str() {
             Some(ch @ ("primary-auto-out" | "warp-amnezia-out" | "cf-worker-vless-out" | "direct-out")) => {
                 candidate.huggingface_channel = ch.into();
+                provided += 1;
+            }
+            _ => return false,
+        }
+    }
+    if let Some(raw) = object.get("telegram_channel") {
+        match raw.as_str() {
+            Some(ch @ ("primary-auto-out" | "warp-amnezia-out" | "cf-worker-vless-out")) => {
+                candidate.telegram_channel = ch.into();
+                provided += 1;
+            }
+            _ => return false,
+        }
+    }
+    if let Some(raw) = object.get("claude_channel") {
+        match raw.as_str() {
+            Some(ch @ ("warp-amnezia-out" | "cf-worker-vless-out")) => {
+                candidate.claude_channel = ch.into();
+                provided += 1;
+            }
+            _ => return false,
+        }
+    }
+    if let Some(raw) = object.get("ai_general_channel") {
+        match raw.as_str() {
+            Some(ch @ ("primary-auto-out" | "warp-amnezia-out" | "cf-worker-vless-out")) => {
+                candidate.ai_general_channel = ch.into();
                 provided += 1;
             }
             _ => return false,
@@ -723,6 +754,18 @@ pub fn apply_records(
                     updated.custom_servers = parsed;
                     changed = true;
                 }
+            }
+            if let Some(urls) = object.get("subscription_urls").and_then(Value::as_array) {
+                let parsed: Vec<String> = urls
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_whitespace))
+                    .map(|s| s.to_string())
+                    .take(32)
+                    .collect();
+                updated.subscription_urls = parsed;
+                changed = true;
             }
             if changed {
                 applied.push(KEY_SERVERS.to_string());
@@ -967,5 +1010,23 @@ mod tests {
         assert_eq!(merged.custom_servers[0].grpc_service_name, "tun");
         assert_eq!(merged.extra_worker_relays, vec!["nl"]);
         assert_eq!(extract_network_profiles(&local).as_deref(), Some(np_json));
+    }
+
+    #[test]
+    fn channels_and_subscription_urls_roundtrip() {
+        let mut p = sample_profile();
+        p.telegram_channel = "cf-worker-vless-out".into();
+        p.claude_channel = "warp-amnezia-out".into();
+        p.ai_general_channel = "warp-amnezia-out".into();
+        p.subscription_urls = vec!["https://example.com/sub.txt".into()];
+        let local = build_local_records(&p, &SyncMetaFile::default(), 6000);
+        let target = sample_profile();
+        let (merged, applied) = apply_records(&target, &local);
+        assert!(applied.contains(&KEY_ROUTING.to_string()));
+        assert!(applied.contains(&KEY_SERVERS.to_string()));
+        assert_eq!(merged.telegram_channel, "cf-worker-vless-out");
+        assert_eq!(merged.claude_channel, "warp-amnezia-out");
+        assert_eq!(merged.ai_general_channel, "warp-amnezia-out");
+        assert_eq!(merged.subscription_urls, vec!["https://example.com/sub.txt"]);
     }
 }

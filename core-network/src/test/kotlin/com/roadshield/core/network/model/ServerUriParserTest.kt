@@ -462,4 +462,35 @@ class ServerUriParserTest {
             },
         )
     }
+
+    @Test
+    fun `toShareUri roundtrips reality hy2 tuic trojan and ssh nodes`() {
+        val synId = listOf("11223344", "5566", "7788", "99aa", "bbccddeeff00").joinToString("-")
+        val uris =
+            listOf(
+                "vless://$synId@example.com:443?security=reality&sni=www.microsoft.com&pbk=KEYPUB123&sid=01ab&fp=chrome&flow=xtls-rprx-vision#DE%20Reality",
+                "hy2://pass123@hy.example.com:8443?sni=hy.example.com&obfs=salamander&obfs-password=obfs#NL%20Hy2",
+                "tuic://$synId:pass456@tuic.example.com:443?sni=tuic.example.com&congestion_control=bbr#FI%20TUIC",
+                "trojan://trpass@tr.example.com:443?sni=tr.example.com#SE%20Trojan",
+                "ssh://root:pw123@ssh.example.com:22#My%20SSH",
+            )
+        uris.forEach { raw ->
+            val parsed = ServerUriParser.parse(raw).getOrThrow()
+            val reencoded = ServerUriParser.toShareUri(parsed)
+            val reparsed = ServerUriParser.parse(reencoded).getOrThrow()
+            assertEquals(parsed.protocol, reparsed.protocol)
+            assertEquals(parsed.server, reparsed.server)
+            assertEquals(parsed.port, reparsed.port)
+            assertEquals(parsed.uuidOrPassword, reparsed.uuidOrPassword)
+        }
+    }
+
+    @Test
+    fun `catalog contains expanded live feeds and dns presets`() {
+        assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.size >= 19)
+        assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.size >= 20)
+        assertTrue(CleanServerCatalog.findSubscription("flarefeed-ru") != null)
+        assertTrue(CleanServerCatalog.findSubscription("subzio-hy2") != null)
+        assertTrue(CleanServerCatalog.findSubscription("aviamasters-ru") != null)
+    }
 }

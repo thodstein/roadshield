@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { renderQrSvg } from "../qr";
 import type { ClashProxyState, CleanCatalog, CustomServerNode, ProfileForm, RelayPreset, ScanResult, ServerPing } from "../types";
 import { buildShareUri, customTag, protocolBadge, regionFlag, tierForScore, tierStyle } from "../utils";
 
@@ -28,6 +29,9 @@ export function ServersTab(props: {
   onTogglePin: (id: string) => void;
   onRemoveServer: (id: string) => void;
   onImportUris: (overrideText?: string) => void;
+  onSaveSubUrl: (url: string) => void;
+  onRemoveSubUrl: (url: string) => void;
+  onRefreshCustomSub: (url: string) => void;
   onOpenRelayWizard: () => void;
   onNotify: (text: string) => void;
 }) {
@@ -36,6 +40,7 @@ export function ServersTab(props: {
   const [protoFilter, setProtoFilter] = useState<"all" | "reality" | "hy2" | "ws" | "trojan" | "other">("all");
   const [sortBy, setSortBy] = useState<"pinned" | "score" | "ping">("pinned");
   const [showWorkerDrawer, setShowWorkerDrawer] = useState(false);
+  const [qrNode, setQrNode] = useState<CustomServerNode | null>(null);
 
   const filteredServers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -91,12 +96,33 @@ export function ServersTab(props: {
             );
           })}
         </div>
-        <input
-          value={props.customSubUrl}
-          onChange={(e) => props.setCustomSubUrl(e.target.value)}
-          placeholder="Своя HTTPS-подписка (опционально)"
-          className="rs-input text-[10px]"
-        />
+        <div className="flex gap-1">
+          <input
+            value={props.customSubUrl}
+            onChange={(e) => props.setCustomSubUrl(e.target.value)}
+            placeholder="Своя HTTPS-подписка (опционально)"
+            className="rs-input flex-1 text-[10px]"
+          />
+          <button
+            type="button"
+            disabled={busy || !props.customSubUrl.trim().startsWith("https://")}
+            onClick={() => props.onSaveSubUrl(props.customSubUrl.trim())}
+            className="rs-btn shrink-0 text-[9px]"
+          >
+            + Сохранить
+          </button>
+        </div>
+        {profile.subscription_urls.length > 0 && (
+          <div className="space-y-1">
+            {profile.subscription_urls.map((url) => (
+              <div key={url} className="flex items-center gap-1 rounded-lg border border-rs-border/60 bg-rs-elevated/50 px-2 py-0.5 text-[9px]">
+                <span className="min-w-0 flex-1 truncate font-mono text-rs-muted">{url}</span>
+                <button type="button" disabled={busy} onClick={() => props.onRefreshCustomSub(url)} className="text-rs-accent">↻</button>
+                <button type="button" disabled={busy} onClick={() => props.onRemoveSubUrl(url)} className="text-rs-red">✕</button>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="flex gap-1.5">
           <button type="button" onClick={props.onDiscover} disabled={busy} className="rs-btn-primary flex-1">
             Найти и проверить
@@ -228,6 +254,14 @@ export function ServersTab(props: {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setQrNode(node)}
+                      className="rounded bg-rs-surface/70 px-1 py-0.5 text-[8px] text-rs-text hover:opacity-80"
+                      title="QR-код для переноса на телефон"
+                    >
+                      QR
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => props.onSelectPreferred(tag)}
                       disabled={busy}
                       className={`rounded px-2 py-0.5 text-[9px] font-semibold transition ${
@@ -333,6 +367,40 @@ export function ServersTab(props: {
           )}
         </section>
       </div>
+
+      {qrNode && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="rs-card w-full max-w-xs space-y-2.5 border-rs-accent/50 p-4 text-center">
+            <div className="flex items-center justify-between">
+              <h3 className="truncate text-xs font-bold text-rs-text">{qrNode.name}</h3>
+              <button type="button" onClick={() => setQrNode(null)} className="text-xs text-rs-muted hover:text-rs-text">✕</button>
+            </div>
+            <div className="flex justify-center rounded-xl bg-white p-2.5">
+              <img
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderQrSvg(buildShareUri(qrNode), 4, 2))}`}
+                alt={qrNode.name}
+                className="h-44 w-44"
+              />
+            </div>
+            <p className="font-mono text-[9px] text-rs-muted">{qrNode.server}:{qrNode.port}</p>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(buildShareUri(qrNode));
+                  props.onNotify(`URI скопирован: ${qrNode.name}`);
+                }}
+                className="rs-btn-primary flex-1 text-[10px]"
+              >
+                Копировать URI
+              </button>
+              <button type="button" onClick={() => setQrNode(null)} className="rs-btn flex-1 text-[10px]">
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

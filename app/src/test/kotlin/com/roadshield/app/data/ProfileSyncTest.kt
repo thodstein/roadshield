@@ -215,4 +215,14 @@ class ProfileSyncTest {
         assertTrue(applied.appliedKeys.contains("routing"))
         assertTrue(applied.profile.autoConnectOnBoot)
     }
+
+    @Test
+    fun `subscriptionUrls roundtrip through servers sync record`() {
+        val source = profile().copy(subscriptionUrls = listOf("https://example.com/sub1.txt"))
+        val encoded = ProfileSyncCodec.encodeRecords(source, null)
+        val base = profile().copy(subscriptionUrls = emptyList())
+        val applied = ProfileSyncCodec.applyRecords(base, mapOf("servers" to encoded.getValue("servers")))
+        assertTrue(applied.appliedKeys.contains("servers"))
+        assertEquals(listOf("https://example.com/sub1.txt"), applied.profile.subscriptionUrls)
+    }
 }

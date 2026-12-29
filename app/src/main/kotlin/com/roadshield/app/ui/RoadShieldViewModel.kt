@@ -47,6 +47,8 @@ class RoadShieldViewModel(
     val network = repository.network
     val lastSrsUpdate = repository.lastSrsUpdate
     val trafficStats = repository.trafficStats
+    val speedtest = repository.speedtest
+    val suggestFullTunnelWifi = repository.suggestFullTunnelWifi
     val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
 
     private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
@@ -118,6 +120,12 @@ class RoadShieldViewModel(
     fun resetTrafficStats() = repository.resetTrafficStats()
 
     fun refreshHotspotIp() = repository.refreshHotspotIp()
+
+    fun runSpeedtest() = repository.runSpeedtest()
+
+    fun dismissWifiSuggestion() = repository.dismissWifiSuggestion()
+
+    fun acceptWifiFullTunnel() = repository.acceptWifiFullTunnel()
 
     fun setAiGuard(
         openAi: Boolean,

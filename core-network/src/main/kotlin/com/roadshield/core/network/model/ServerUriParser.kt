@@ -523,4 +523,91 @@ object ServerUriParser {
         val shortHex = digest.take(4).joinToString("") { "%02x".format(it) }
         return "$prefix-$shortHex"
     }
+
+    /** Formats a [CustomServerNode] back into a standard share URI compatible with QR import. */
+    fun toShareUri(node: CustomServerNode): String {
+        val enc = { s: String -> java.net.URLEncoder.encode(s, StandardCharsets.UTF_8.name()) }
+        val frag = enc(node.name)
+        val host = if (node.server.contains(':') && !node.server.startsWith('[')) "[${node.server}]" else node.server
+        return when (node.protocol) {
+            ServerProtocol.VLESS_REALITY -> {
+                val params =
+                    buildList {
+                        add("security=reality")
+                        add("sni=${enc(node.sni)}")
+                        add("pbk=${enc(node.publicKey)}")
+                        add("fp=${enc(sanitizeUtlsFingerprint(node.fingerprint))}")
+                        if (node.shortId.isNotBlank()) add("sid=${enc(node.shortId)}")
+                        if (node.grpcServiceName.isNotBlank()) {
+                            add("type=grpc")
+                            add("serviceName=${enc(node.grpcServiceName)}")
+                        } else {
+                            add("type=tcp")
+                            if (node.flow.isNotBlank()) add("flow=${enc(node.flow)}")
+                        }
+                    }.joinToString("&")
+                "vless://${enc(node.uuidOrPassword)}@$host:${node.port}?$params#$frag"
+            }
+            ServerProtocol.VLESS_WS -> {
+                val sni = node.sni.ifBlank { node.wsHost.ifBlank { node.server } }
+                val type = if (node.httpUpgrade) "httpupgrade" else "ws"
+                val params =
+                    listOf(
+                        "security=tls",
+                        "sni=${enc(sni)}",
+                        "type=$type",
+                        "host=${enc(node.wsHost.ifBlank { sni })}",
+                        "path=${enc(node.wsPath.ifBlank { "/" })}",
+                        "fp=${enc(sanitizeUtlsFingerprint(node.fingerprint))}",
+                    ).joinToString("&")
+                "vless://${enc(node.uuidOrPassword)}@$host:${node.port}?$params#$frag"
+            }
+            ServerProtocol.HYSTERIA2 -> {
+                val params =
+                    buildList {
+                        add("sni=${enc(node.sni.ifBlank { node.server })}")
+                        if (node.obfsType.isNotBlank() && node.obfsPassword.isNotBlank()) {
+                            add("obfs=${enc(node.obfsType)}")
+                            add("obfs-password=${enc(node.obfsPassword)}")
+                        }
+                    }.joinToString("&")
+                "hy2://${enc(node.uuidOrPassword)}@$host:${node.port}?$params#$frag"
+            }
+            ServerProtocol.TUIC -> {
+                val params =
+                    listOf(
+                        "sni=${enc(node.sni.ifBlank { node.server })}",
+                        "congestion_control=${enc(node.congestionControl.ifBlank { "bbr" })}",
+                    ).joinToString("&")
+                "tuic://${node.uuidOrPassword}@$host:${node.port}?$params#$frag"
+            }
+            ServerProtocol.TROJAN -> {
+                val params =
+                    buildList {
+                        add("sni=${enc(node.sni.ifBlank { node.server })}")
+                        if (node.wsPath.isNotBlank() && node.wsPath != "/") {
+                            add("type=ws")
+                            add("path=${enc(node.wsPath)}")
+                        }
+                    }.joinToString("&")
+                "trojan://${enc(node.uuidOrPassword)}@$host:${node.port}?$params#$frag"
+            }
+            ServerProtocol.SHADOWSOCKS -> {
+                val creds =
+                    Base64.getEncoder().encodeToString("${node.ssMethod}:${node.uuidOrPassword}".toByteArray(StandardCharsets.UTF_8))
+                "ss://$creds@$host:${node.port}#$frag"
+            }
+            ServerProtocol.SOCKS5 -> {
+                val auth = if (node.uuidOrPassword.isNotBlank()) "${node.uuidOrPassword}@" else ""
+                "socks5://$auth$host:${node.port}#$frag"
+            }
+            ServerProtocol.HTTP_PROXY -> {
+                val scheme = if (node.sni.isNotBlank()) "https-proxy" else "http-proxy"
+                val auth = if (node.uuidOrPassword.isNotBlank()) "${node.uuidOrPassword}@" else ""
+                "$scheme://$auth$host:${node.port}#$frag"
+            }
+            ServerProtocol.SSH -> "ssh://${node.uuidOrPassword}@$host:${node.port}#$frag"
+            ServerProtocol.WIREGUARD -> "${node.server}:${node.port}"
+        }
+    }
 }

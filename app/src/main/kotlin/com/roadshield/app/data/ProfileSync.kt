@@ -181,13 +181,19 @@ object ProfileSyncCodec {
         if (!networkProfilesJson.isNullOrBlank()) {
             records[KEY_NETWORK_PROFILES] = JsonPrimitive(networkProfilesJson)
         }
-        if (profile.extraWorkerRelays.isNotEmpty() || profile.customServers.isNotEmpty()) {
+        if (profile.extraWorkerRelays.isNotEmpty() || profile.customServers.isNotEmpty() || profile.subscriptionUrls.isNotEmpty()) {
             records[KEY_SERVERS] =
                 buildJsonObject {
                     put("extra_worker_relays", buildJsonArray { profile.extraWorkerRelays.forEach { add(JsonPrimitive(it)) } })
                     put(
                         "custom_servers",
                         json.encodeToJsonElement(ListSerializer(CustomServerNode.serializer()), profile.customServers),
+                    )
+                    put(
+                        "subscription_urls",
+                        buildJsonArray {
+                            profile.subscriptionUrls.take(32).forEach { add(JsonPrimitive(it)) }
+                        },
                     )
                 }
         }
@@ -500,8 +506,16 @@ object ProfileSyncCodec {
                     obj["custom_servers"]?.let { element ->
                         json.decodeFromJsonElement(ListSerializer(CustomServerNode.serializer()), element)
                     } ?: updated.customServers
+                val subUrls =
+                    obj["subscription_urls"]
+                        ?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }
+                        ?.filter { it.startsWith("https://") && it.length <= 512 && it.none(Char::isWhitespace) }
+                        ?.distinct()
+                        ?.take(32)
+                        ?: updated.subscriptionUrls
                 require(servers.size <= 64 && servers.all { it.validate().isEmpty() })
-                updated = updated.copy(extraWorkerRelays = relays, customServers = servers)
+                updated = updated.copy(extraWorkerRelays = relays, customServers = servers, subscriptionUrls = subUrls)
                 applied += KEY_SERVERS
             }
         }

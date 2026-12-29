@@ -145,7 +145,28 @@ export function RoutesTab(props: {
             </button>
             <button type="button" onClick={() => props.onAddProcess("process_proxy", "Antigravity.exe")} className="rs-btn text-[10px]">+ Antigravity</button>
             <button type="button" onClick={() => props.onAddProcess("process_proxy", "Telegram.exe")} className="rs-btn text-[10px]">+ Telegram</button>
-            <button type="button" onClick={() => props.onAddProcess("process_direct", "chrome.exe")} className="rs-btn text-[10px]">Direct Chrome</button>
+            <button
+              type="button"
+              onClick={() => {
+                for (const exe of ["Antigravity.exe", "Telegram.exe", "Cursor.exe", "Code.exe", "Windsurf.exe", "claude.exe"]) {
+                  props.onAddProcess("process_proxy", exe);
+                }
+              }}
+              className="rs-btn text-[10px]"
+            >
+              + AI / Dev VPN
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                for (const exe of ["yandex.exe", "browser.exe", "sberbank.exe", "vk.exe", "steam.exe", "qbittorrent.exe"]) {
+                  props.onAddProcess("process_direct", exe);
+                }
+              }}
+              className="rs-btn text-[10px]"
+            >
+              + РФ / Direct
+            </button>
           </div>
           {props.showProcesses && (
             <div className="space-y-1 rounded-xl border border-rs-border bg-rs-elevated/40 p-2">

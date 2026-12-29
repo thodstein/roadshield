@@ -37,7 +37,7 @@ fn build_http_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Optio
     Ok(ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/2.0.0")
+        .user_agent("RoadShield-Desktop/2.1.0")
         .build())
 }
 
@@ -171,7 +171,7 @@ pub fn compute_leak_verdict(
 pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
     let direct_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
-        .user_agent("RoadShield-Desktop/2.0.0")
+        .user_agent("RoadShield-Desktop/2.1.0")
         .build();
     let tunnel_agent = build_http_agent(proxy_port, proxy_user, proxy_pass);
 
@@ -444,6 +444,110 @@ pub fn fetch_srs_through_tunnel(
     url: &str,
 ) -> Result<Vec<u8>, String> {
     fetch_srs_through_tunnel_on_port(10808, proxy_user, proxy_pass, url)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpeedtestResult {
+    pub ok: bool,
+    pub ttfb_ms: u64,
+    pub download_mbps: f64,
+    pub bytes_read: u64,
+    pub duration_ms: u64,
+    pub endpoint: String,
+    pub error: Option<String>,
+}
+
+/// Downloads up to 3 MiB through the active local tunnel proxy to measure TTFB and throughput.
+pub fn run_tunnel_speedtest(
+    proxy_port: u16,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> SpeedtestResult {
+    const TARGET_BYTES: u64 = 3_000_000;
+    let proxy_url = match (proxy_user, proxy_pass) {
+        (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {
+            format!("http://{user}:{pass}@127.0.0.1:{proxy_port}")
+        }
+        _ => format!("http://127.0.0.1:{proxy_port}"),
+    };
+    let proxy = match ureq::Proxy::new(&proxy_url) {
+        Ok(p) => p,
+        Err(e) => {
+            return SpeedtestResult {
+                ok: false,
+                ttfb_ms: 0,
+                download_mbps: 0.0,
+                bytes_read: 0,
+                duration_ms: 0,
+                endpoint: String::new(),
+                error: Some(format!("Ошибка прокси: {e}")),
+            }
+        }
+    };
+    let agent = ureq::AgentBuilder::new()
+        .proxy(proxy)
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent("RoadShield-Desktop/2.1.0")
+        .build();
+    let targets = [
+        ("https://speed.cloudflare.com/__down?bytes=3000000", None),
+        ("https://ash-speed.hetzner.com/100MB.bin", Some("bytes=0-3145727")),
+    ];
+    let mut last_err = String::new();
+    for (url, range_hdr) in targets {
+        let mut req = agent.get(url);
+        if let Some(r) = range_hdr {
+            req = req.set("Range", r);
+        }
+        let started = std::time::Instant::now();
+        match req.call() {
+            Ok(resp) => {
+                let ttfb_ms = started.elapsed().as_millis() as u64;
+                let mut reader = resp.into_reader();
+                let mut buf = [0u8; 16 * 1024];
+                let mut total = 0u64;
+                let deadline = started + Duration::from_secs(12);
+                while total < TARGET_BYTES && std::time::Instant::now() < deadline {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => total += n as u64,
+                        Err(_) => break,
+                    }
+                }
+                let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+                if total > 0 {
+                    let mbps = (total as f64 * 8.0) / ((elapsed_ms as f64 / 1000.0) * 1_000_000.0);
+                    return SpeedtestResult {
+                        ok: true,
+                        ttfb_ms,
+                        download_mbps: (mbps * 10.0).round() / 10.0,
+                        bytes_read: total,
+                        duration_ms: elapsed_ms,
+                        endpoint: url.split('/').nth(2).unwrap_or(url).to_string(),
+                        error: None,
+                    };
+                }
+                last_err = "Пустой ответ от speedtest-сервера".into();
+            }
+            Err(e) => {
+                last_err = format!("{e}");
+            }
+        }
+    }
+    SpeedtestResult {
+        ok: false,
+        ttfb_ms: 0,
+        download_mbps: 0.0,
+        bytes_read: 0,
+        duration_ms: 0,
+        endpoint: String::new(),
+        error: Some(if last_err.is_empty() {
+            "Speedtest недоступен".into()
+        } else {
+            last_err
+        }),
+    }
 }
 
 /// Claude Safety Indicator: fail-closed on 403/451/Cloudflare Challenge for claude.ai and api.anthropic.com.

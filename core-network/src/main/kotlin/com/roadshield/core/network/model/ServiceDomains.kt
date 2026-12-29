@@ -203,6 +203,13 @@ object ServiceDomains {
             "glama.ai",
             "smithery.ai",
             "mcp.so",
+            "codex.openai.com",
+            "claude.site",
+            "lovable.app",
+            "ollama.ai",
+            "cursor.directory",
+            "warp.dev",
+            "zed.industries",
         )
 
     /** Developer tools, registries, cloud consoles, and VCS services (runtime only). */
@@ -290,6 +297,13 @@ object ServiceDomains {
             "cloud.google.com",
             "console.firebase.google.com",
             "developer.android.com",
+            "bun.sh",
+            "astral.sh",
+            "uv.astral.sh",
+            "jsr.io",
+            "turso.tech",
+            "upstash.com",
+            "convex.dev",
         )
 
     /** Productivity, collaboration, design, and security tools (runtime only). */

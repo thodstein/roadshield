@@ -323,6 +323,174 @@ impl NetworkAwareProfiles {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WarpRegistration {
+    pub private_key: String,
+    pub public_key: String,
+    pub peer_public_key: String,
+    pub ipv4: String,
+    pub ipv6: String,
+    pub reserved: [u8; 3],
+}
+
+pub const WARP_REG_URL: &str = "https://api.cloudflareclient.com/v0a5641/reg";
+const WARP_CLIENT_VERSION: &str = "a-6.38.9-5641";
+const WARP_USER_AGENT: &str = "1.1.1.1/6.38.9-5641 (Android 16.0.0)";
+
+fn decode_client_id_reserved(client_id_b64: &str) -> Result<[u8; 3], String> {
+    use base64::Engine;
+    let normalized = client_id_b64.trim().replace('-', "+").replace('_', "/");
+    let pad = (4 - normalized.len() % 4) % 4;
+    let padded = format!("{normalized}{}", "=".repeat(pad));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(padded)
+        .map_err(|_| "client_id не является корректным base64".to_string())?;
+    if bytes.len() < 3 {
+        return Err("client_id слишком короткий для reserved".into());
+    }
+    Ok([bytes[0], bytes[1], bytes[2]])
+}
+
+pub fn parse_warp_registration_response(
+    raw: &str,
+    private_key_b64: &str,
+    public_key_b64: &str,
+) -> Result<WarpRegistration, String> {
+    if raw.trim().is_empty() || raw.len() > 64 * 1024 {
+        return Err("Пустой или слишком большой ответ WARP".into());
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "Ответ WARP не является JSON".to_string())?;
+    let cfg = root
+        .get("config")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "В ответе WARP отсутствует config".to_string())?;
+    let addrs = cfg
+        .get("interface")
+        .and_then(|v| v.get("addresses"))
+        .ok_or_else(|| "В ответе WARP отсутствуют адреса".to_string())?;
+    let ipv4 = addrs
+        .get("v4")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "В ответе WARP отсутствует IPv4".to_string())?
+        .to_string();
+    let ipv6 = addrs
+        .get("v6")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "В ответе WARP отсутствует IPv6".to_string())?
+        .to_string();
+    let peer_public_key = cfg
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|p| p.get("public_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "В ответе WARP отсутствует peer public_key".to_string())?
+        .to_string();
+    let client_id = cfg
+        .get("client_id")
+        .or_else(|| root.get("client_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "В ответе WARP отсутствует client_id".to_string())?;
+    let reserved = decode_client_id_reserved(client_id)?;
+    Ok(WarpRegistration {
+        private_key: private_key_b64.to_string(),
+        public_key: public_key_b64.to_string(),
+        peer_public_key,
+        ipv4,
+        ipv6,
+        reserved,
+    })
+}
+
+fn format_utc_rfc3339_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3_600;
+    let m = (rem % 3_600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+pub fn register_warp_account() -> Result<WarpRegistration, String> {
+    use base64::Engine;
+    use rand::rngs::OsRng;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let public = PublicKey::from(&secret);
+    let priv_b64 = base64::engine::general_purpose::STANDARD.encode(secret.to_bytes());
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(public.to_bytes());
+    let body = serde_json::json!({
+        "key": pub_b64,
+        "install_id": "",
+        "fcm_token": "",
+        "tos": format_utc_rfc3339_now(),
+        "model": "PC",
+        "serial_number": "",
+        "locale": "en_US",
+        "os_version": "16",
+        "key_type": "curve25519",
+        "tunnel_type": "wireguard"
+    });
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(12))
+        .timeout(Duration::from_secs(20))
+        .build();
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        let resp = agent
+            .post(WARP_REG_URL)
+            .set("CF-Client-Version", WARP_CLIENT_VERSION)
+            .set("User-Agent", WARP_USER_AGENT)
+            .set("Content-Type", "application/json; charset=utf-8")
+            .send_json(body.clone());
+        match resp {
+            Ok(ok) => {
+                let text = ok
+                    .into_string()
+                    .map_err(|e| format!("Ошибка чтения ответа WARP: {e}"))?;
+                return parse_warp_registration_response(&text, &priv_b64, &pub_b64);
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                last_err = format!("Регистрация WARP отклонена: HTTP {code}");
+                if code != 429 && !(500..=599).contains(&code) {
+                    return Err(last_err);
+                }
+            }
+            Err(ureq::Error::Transport(e)) => {
+                last_err = format!("Ошибка сети при регистрации WARP: {e}");
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(1000 * (attempt + 1)));
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +568,21 @@ mod tests {
         let json = serde_json::to_string(&profiles).unwrap();
         let restored: NetworkAwareProfiles = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.records().len(), 2);
+    }
+
+    #[test]
+    fn warp_registration_parser_extracts_ipv6_peer_and_reserved() {
+        let sample = r#"{
+            "config": {
+                "client_id": "AQID",
+                "interface": { "addresses": { "v4": "172.16.0.2", "v6": "2606:4700:110:8a36::2" } },
+                "peers": [{ "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=" }]
+            }
+        }"#;
+        let reg = parse_warp_registration_response(sample, "PRIV==", "PUB==").expect("parse");
+        assert_eq!(reg.ipv4, "172.16.0.2");
+        assert_eq!(reg.ipv6, "2606:4700:110:8a36::2");
+        assert_eq!(reg.reserved, [1, 2, 3]);
+        assert!(parse_warp_registration_response("{}", "PRIV==", "PUB==").is_err());
     }
 }

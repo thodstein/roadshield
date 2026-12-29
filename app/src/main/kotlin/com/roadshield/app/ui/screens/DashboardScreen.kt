@@ -101,6 +101,8 @@ fun DashboardScreen(
     val lastError by vm.lastError.collectAsState()
     val busy by vm.busy.collectAsState()
     val lastHeal by vm.lastHealResult.collectAsState()
+    val speedtest by vm.speedtest.collectAsState()
+    val suggestWifi by vm.suggestFullTunnelWifi.collectAsState()
     var showHotspotPassword by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val copyToClipboard: (String) -> Unit = { text ->
@@ -191,6 +193,30 @@ fun DashboardScreen(
                         color = Color(0xFFFED7AA),
                     )
                     Button(onClick = onOpenWifi) { Text("Войти в Wi-Fi") }
+                }
+            }
+        }
+
+        suggestWifi?.let { wifiName ->
+            RsCard(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Незнакомый Wi-Fi: $wifiName", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        "Для защиты в публичной сети рекомендуется режим «Весь трафик».",
+                        fontSize = 11.sp,
+                        color = RoadShieldMuted,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { vm.acceptWifiFullTunnel() }, modifier = Modifier.weight(1f)) {
+                            Text("Весь трафик", fontSize = 11.sp)
+                        }
+                        OutlinedButton(onClick = { vm.dismissWifiSuggestion() }) {
+                            Text("Скрыть", fontSize = 11.sp)
+                        }
+                    }
                 }
             }
         }
@@ -370,6 +396,34 @@ fun DashboardScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("Серверы", fontSize = 11.sp)
+                    }
+                }
+                if (state == ConnectionState.CONNECTED) {
+                    OutlinedButton(
+                        onClick = { vm.runSpeedtest() },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Замер скорости (Speedtest)", fontSize = 11.sp)
+                    }
+                }
+                speedtest?.let { st ->
+                    Surface(
+                        color = (if (st.ok) RoadShieldGreen else RoadShieldYellow).copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (st.ok) {
+                                "↓ ${st.downloadMbps} Мбит/с • TTFB ${st.ttfbMs} мс • ${st.endpoint}"
+                            } else {
+                                "Speedtest: ${st.error ?: "ошибка"}"
+                            },
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (st.ok) RoadShieldGreen else RoadShieldYellow,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
                     }
                 }
                 Row(

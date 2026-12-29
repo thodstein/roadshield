@@ -148,6 +148,7 @@ export const parseProfileJson = (raw: string, prev: ProfileForm): ProfileForm =>
     auto_connect_untrusted_wifi: Boolean(parsed.auto_connect_untrusted_wifi ?? prev.auto_connect_untrusted_wifi),
     trusted_wifi_ssids: toCsv(parsed.trusted_wifi_ssids),
     kill_switch_enabled: Boolean(parsed.kill_switch_enabled ?? prev.kill_switch_enabled),
+    global_hotkey: String(parsed.global_hotkey ?? prev.global_hotkey),
     hotspot_user: String(parsed.hotspot_user ?? prev.hotspot_user),
     hotspot_password: String(parsed.hotspot_password ?? prev.hotspot_password),
     youtube_channel: String(parsed.youtube_channel ?? prev.youtube_channel),

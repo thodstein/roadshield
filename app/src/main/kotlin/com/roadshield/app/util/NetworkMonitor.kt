@@ -101,8 +101,21 @@ class NetworkMonitor(
                 isCellular -> "mobile"
                 else -> "other"
             }
-        // SSID requires location permission on Android 10+; without it a generic key is used.
-        val ssid: String? = null
+        // SSID is returned only when Wi-Fi transportInfo exposes it without extra runtime prompts.
+        val ssid: String? =
+            if (isWifi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    val info = capabilities.transportInfo as? android.net.wifi.WifiInfo
+                    info
+                        ?.ssid
+                        ?.trim()
+                        ?.removePrefix("\"")
+                        ?.removeSuffix("\"")
+                        ?.takeIf { it.isNotEmpty() && !it.equals("<unknown ssid>", ignoreCase = true) }
+                }.getOrNull()
+            } else {
+                null
+            }
         val networkKey =
             when {
                 isWifi -> "wifi:${ssid ?: "default"}"

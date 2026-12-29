@@ -39,6 +39,8 @@ export function SettingsTab(props: {
   onLoadProfile: () => void;
   onSetField: <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => void;
   onRunPreset: () => void;
+  onRegisterWarp: () => void;
+  onSetHotkey: (shortcut: string) => void;
   onRunDnsProbe: () => void;
   onSelectSmartDns: (host: string) => void;
   onSetSystemProxy: (mode: "Pac" | "Full" | "EnvOnly" | "Clear") => void;
@@ -69,6 +71,8 @@ export function SettingsTab(props: {
   backupPayload: string;
   onExportBackup: () => void;
   onImportBackup: () => void;
+  onDownloadRshieldFile: () => void;
+  onLoadRshieldFile: (b64: string) => void;
   quarantine: QuarantineEntry[];
   netProfiles: NetworkProfile[];
   showLogs: boolean;
@@ -209,6 +213,19 @@ export function SettingsTab(props: {
             <input type="checkbox" checked={props.killSwitchActive} onChange={(e) => props.onToggleKillSwitch(e.target.checked)} className="accent-rose-500" />
           </label>
           <label className="flex items-center justify-between text-[10px] text-rs-text">
+            <span>Глобальная клавиша</span>
+            <select
+              value={profile.global_hotkey}
+              onChange={(e) => props.onSetHotkey(e.target.value)}
+              className="rs-input w-36 py-0.5 text-[10px]"
+            >
+              <option value="Control+Alt+R">Ctrl+Alt+R</option>
+              <option value="Control+Shift+V">Ctrl+Shift+V</option>
+              <option value="Alt+Shift+R">Alt+Shift+R</option>
+              <option value="">Выкл</option>
+            </select>
+          </label>
+          <label className="flex items-center justify-between text-[10px] text-rs-text">
             <span>Автообновление подписок</span>
             <select
               value={profile.auto_refresh_hours}
@@ -307,7 +324,10 @@ export function SettingsTab(props: {
           <section className="rs-card space-y-1.5">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold text-rs-text">WARP + AmneziaWG</h2>
-              <button type="button" onClick={props.onRunPreset} className="rs-btn py-0.5 text-[10px]">Пресет</button>
+              <div className="flex gap-1">
+                <button type="button" onClick={props.onRegisterWarp} disabled={busy} className="rs-btn-primary py-0.5 text-[10px]">Новый WARP</button>
+                <button type="button" onClick={props.onRunPreset} className="rs-btn py-0.5 text-[10px]">Пресет</button>
+              </div>
             </div>
             <input type={props.showSecrets ? "text" : "password"} value={profile.warp_private_key} onChange={(e) => props.onSetField("warp_private_key", e.target.value)} placeholder="WARP private key" className="rs-input font-mono" />
             <input value={profile.warp_ipv6} onChange={(e) => props.onSetField("warp_ipv6", e.target.value)} placeholder="WARP IPv6" className="rs-input font-mono" />
@@ -358,6 +378,35 @@ export function SettingsTab(props: {
             <input type="password" value={props.backupPassword} onChange={(e) => props.setBackupPassword(e.target.value)} placeholder="Пароль .rshield" className="rs-input flex-1" />
             <button type="button" onClick={props.onExportBackup} className="rs-btn">Экспорт</button>
             <button type="button" onClick={props.onImportBackup} className="rs-btn">Импорт</button>
+          </div>
+          <div className="flex gap-1">
+            <button
+              type="button"
+              disabled={!props.backupBlob.trim()}
+              onClick={props.onDownloadRshieldFile}
+              className="rs-btn flex-1 text-[9px]"
+            >
+              Сохранить .rshield
+            </button>
+            <label className="rs-btn flex-1 cursor-pointer text-center text-[9px]">
+              Открыть .rshield
+              <input
+                type="file"
+                accept=".rshield,application/octet-stream"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  void file.arrayBuffer().then((buf) => {
+                    const bytes = new Uint8Array(buf);
+                    let bin = "";
+                    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                    props.onLoadRshieldFile(btoa(bin));
+                  });
+                }}
+              />
+            </label>
           </div>
           {(props.backupBlob || props.backupPayload) && (
             <textarea value={props.backupBlob} onChange={(e) => props.setBackupBlob(e.target.value)} rows={2} placeholder="base64 .rshield" className="rs-input font-mono text-[9px]" />
