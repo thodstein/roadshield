@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "roadshield-desktop"
-version = "2.1.1"
+version = "2.2.0"
 description = "RoadShield Desktop - Windows companion (Tauri v2)"
 authors = ["RoadShield"]
 edition = "2021"

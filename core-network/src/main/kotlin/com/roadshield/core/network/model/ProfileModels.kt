@@ -10,6 +10,9 @@ const val MIXED_INBOUND_PORT: Int = 10808
 const val PAC_SERVER_PORT: Int = 10809
 
 enum class RoutingMode {
+    /** "Только DNS (без VPN-туннеля)": hijacks DNS over DoH/DoT while keeping all traffic direct. */
+    DNS_ONLY,
+
     /** "Умный режим (Поездка)": only targeted domains/apps go through the tunnel. */
     SMART,
 
@@ -291,7 +294,7 @@ data class RoadShieldProfile(
         if (clashApiSecret.isBlank()) problems += "Clash API secret is empty"
         if (hotspotEnabled) problems += hotspot.validate()
         if (smartDns.dohHost.isNotBlank()) problems += smartDns.validate()
-        if (!hasValidWarp() && !hasValidWorker() && activeCustomServers().isEmpty()) {
+        if (routingMode != RoutingMode.DNS_ONLY && !hasValidWarp() && !hasValidWorker() && activeCustomServers().isEmpty()) {
             problems += "Настройте хотя бы один канал (WARP, Cloudflare Worker или пользовательский сервер)"
         }
         if (youtubeChannel != OutboundChannel.WARP && youtubeChannel != OutboundChannel.DIRECT) {

@@ -990,12 +990,29 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                             | "tag"
                             | "interface_name"
                             | "address"
+                            | "route_address"
                             | "mtu"
                             | "auto_route"
                             | "strict_route"
                             | "stack"
                     ) {
                         return Err(format!("tun.{key} is not allowed"));
+                    }
+                }
+                if let Some(routes) = inbound.get("route_address") {
+                    let routes = routes
+                        .as_array()
+                        .ok_or("tun.route_address must be an array")?;
+                    if routes.is_empty() || routes.len() > 32 {
+                        return Err("tun.route_address count invalid".into());
+                    }
+                    for item in routes {
+                        let cidr = item
+                            .as_str()
+                            .ok_or("tun.route_address entry must be a string")?;
+                        if !is_valid_ip_or_cidr(cidr) {
+                            return Err("tun.route_address contains invalid CIDR".into());
+                        }
                     }
                 }
             }

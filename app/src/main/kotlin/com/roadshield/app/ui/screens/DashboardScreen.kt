@@ -31,17 +31,13 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -86,6 +82,7 @@ fun DashboardScreen(
     onConnectRequested: () -> Unit,
     onOpenWifi: () -> Unit,
     onOpenServers: () -> Unit = {},
+    onOpenDns: () -> Unit = {},
 ) {
     val profile by vm.profile.collectAsState()
     val state by vm.connectionState.collectAsState()
@@ -102,10 +99,8 @@ fun DashboardScreen(
     val network by vm.network.collectAsState()
     val lastError by vm.lastError.collectAsState()
     val busy by vm.busy.collectAsState()
-    val lastHeal by vm.lastHealResult.collectAsState()
     val speedtest by vm.speedtest.collectAsState()
     val suggestWifi by vm.suggestFullTunnelWifi.collectAsState()
-    var showHotspotPassword by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val copyToClipboard: (String) -> Unit = { text ->
         val manager = context.getSystemService(android.content.ClipboardManager::class.java)
@@ -128,6 +123,7 @@ fun DashboardScreen(
         }
     }
 
+    val isDnsOnly = profile.routingMode == RoutingMode.DNS_ONLY
     val ringColor by animateColorAsState(
         targetValue =
             when (state) {
@@ -150,9 +146,17 @@ fun DashboardScreen(
         label = "pulseScale",
     )
 
+    val activeDnsHost = profile.smartDns.dohHost.ifBlank { "dns.comss.one" }
+    val activeDnsTitle =
+        CleanServerCatalog.CLEAN_SMART_DNS_PRESETS
+            .firstOrNull { it.host.equals(activeDnsHost, true) }
+            ?.title ?: activeDnsHost
+
     val selectedServerTitle =
         when {
-            profile.preferredServerTag.isBlank() -> "Авто (лучший маршрут)"
+            isDnsOnly -> "DNS: $activeDnsTitle"
+            profile.preferredServerTag.isBlank() || profile.preferredServerTag == "auto" ->
+                "Авто (${profile.customServers.count { it.enabled }} узлов)"
             profile.preferredServerTag == OutboundChannel.WARP.outboundTag -> "WARP + AmneziaWG"
             profile.preferredServerTag == OutboundChannel.WORKER.outboundTag -> "Cloudflare Worker"
             else ->
@@ -163,12 +167,32 @@ fun DashboardScreen(
                     ?: profile.preferredServerTag
         }
 
+    val statusText =
+        when (state) {
+            ConnectionState.DISCONNECTED -> "Отключено"
+            ConnectionState.CONNECTING -> "Подключение…"
+            ConnectionState.SEARCHING -> "Поиск маршрута…"
+            ConnectionState.CONNECTED ->
+                when (tunnelVerified) {
+                    true -> if (isDnsOnly) "Только DNS активен" else "VPN работает"
+                    false -> if (isDnsOnly) "DNS не отвечает" else "Нет выхода через туннель"
+                    null -> "Проверка связи…"
+                }
+        }
+
+    val modeHint =
+        when (profile.routingMode) {
+            RoutingMode.DNS_ONLY -> "Без VPN-туннеля: шифруется только DNS напрямую ($activeDnsTitle)."
+            RoutingMode.SMART -> "Умный VPN: AI, Telegram, Dev и YouTube через VPN; .ru и банки напрямую."
+            RoutingMode.FULL_TUNNEL -> "Полный VPN: весь трафик через туннель (отели, кафе, публичный Wi-Fi)."
+        }
+
     Column(
         modifier =
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         message?.let { text ->
@@ -176,29 +200,24 @@ fun DashboardScreen(
                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
             ) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(text, modifier = Modifier.weight(1f), fontSize = 12.sp)
-                    TextButton(onClick = { vm.clearMessage() }) { Text("OK") }
+                    TextButton(onClick = { vm.clearMessage() }) { Text("OK", fontSize = 12.sp) }
                 }
             }
         }
 
         if (network.captivePortal) {
-            RsCard(
-                containerColor = Color(0xFF431407),
-                borderColor = RoadShieldYellow,
-            ) {
-                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            RsCard(containerColor = Color(0xFF431407), borderColor = RoadShieldYellow) {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Warning, contentDescription = null, tint = RoadShieldYellow, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Требуется вход в Wi-Fi (Captive Portal)", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
+                        Text("Нужен вход в Wi-Fi", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
                     }
-                    Text(
-                        "Туннель приостановлен. После авторизации автоматически включится режим «Весь трафик».",
-                        fontSize = 12.sp,
-                        color = Color(0xFFFED7AA),
-                    )
                     Button(onClick = onOpenWifi) { Text("Войти в Wi-Fi") }
                 }
             }
@@ -209,49 +228,89 @@ fun DashboardScreen(
                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                 borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
             ) {
-                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Незнакомый Wi-Fi: $wifiName", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Text(
-                        "Для защиты в публичной сети рекомендуется режим «Весь трафик».",
-                        fontSize = 11.sp,
-                        color = RoadShieldMuted,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { vm.acceptWifiFullTunnel() }, modifier = Modifier.weight(1f)) {
-                            Text("Весь трафик", fontSize = 11.sp)
-                        }
-                        OutlinedButton(onClick = { vm.dismissWifiSuggestion() }) {
-                            Text("Скрыть", fontSize = 11.sp)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Новый Wi-Fi: $wifiName", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("Рекомендуем «Весь трафик»", fontSize = 11.sp, color = RoadShieldMuted)
+                    }
+                    Button(onClick = { vm.acceptWifiFullTunnel() }) { Text("Вкл.", fontSize = 11.sp) }
+                    TextButton(onClick = { vm.dismissWifiSuggestion() }) { Text("×", fontSize = 14.sp) }
+                }
+            }
+        }
+
+        // Clear 3-mode segmented switcher right at the top!
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        RoutingMode.DNS_ONLY to "Только DNS",
+                        RoutingMode.SMART to "Умный VPN",
+                        RoutingMode.FULL_TUNNEL to "Весь трафик",
+                    ).forEach { (mode, title) ->
+                        val active = profile.routingMode == mode
+                        Surface(
+                            modifier =
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { vm.setRoutingMode(mode) },
+                            color =
+                                if (active) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp),
+                            ) {
+                                Text(
+                                    title,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                 }
+                Text(
+                    modeHint,
+                    fontSize = 11.sp,
+                    color = RoadShieldMuted,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
             }
         }
 
         // Hero Power Card
         RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 20.dp, horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp, horizontal = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val statusText =
-                    when (state) {
-                        ConnectionState.DISCONNECTED -> "Отключено"
-                        ConnectionState.CONNECTING -> "Подключение…"
-                        ConnectionState.CONNECTED ->
-                            when (tunnelVerified) {
-                                true -> "Подключено и работает"
-                                false -> "Нет выхода через туннель"
-                                null -> "Проверка связи…"
-                            }
-                        ConnectionState.SEARCHING -> "Поиск маршрута…"
-                    }
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier =
                             Modifier
-                                .size(144.dp)
+                                .size(152.dp)
                                 .scale(if (state == ConnectionState.CONNECTING || state == ConnectionState.SEARCHING) pulseScale else 1f)
                                 .clip(CircleShape)
                                 .background(ringColor.copy(alpha = if (state == ConnectionState.CONNECTED) 0.16f else 0.10f)),
@@ -259,7 +318,7 @@ fun DashboardScreen(
                     Surface(
                         modifier =
                             Modifier
-                                .size(116.dp)
+                                .size(120.dp)
                                 .clip(CircleShape)
                                 .clickable {
                                     when (state) {
@@ -279,46 +338,59 @@ fun DashboardScreen(
                                 imageVector = if (state == ConnectionState.CONNECTED) Icons.Default.Check else Icons.Default.PlayArrow,
                                 contentDescription = statusText,
                                 tint = ringColor,
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(38.dp),
                             )
                             Text(
                                 text = if (state == ConnectionState.CONNECTED) "СТОП" else "СТАРТ",
-                                fontSize = 11.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = ringColor,
                             )
                         }
                     }
                 }
-                Text(statusText, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = ringColor)
-                if (state == ConnectionState.CONNECTED && !tunnelExitIp.isNullOrBlank()) {
+                Text(statusText, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = ringColor)
+
+                // Active endpoint/DNS pill
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier =
+                        Modifier.clickable {
+                            if (isDnsOnly) onOpenDns() else onOpenServers()
+                        },
+                ) {
                     Text(
-                        "Выход IP: $tunnelExitIp",
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = RoadShieldGreen,
+                        text =
+                            if (state == ConnectionState.CONNECTED) {
+                                channel.ifBlank { selectedServerTitle } + (activeLatency?.let { " • $it мс" } ?: "")
+                            } else {
+                                selectedServerTitle
+                            },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (state == ConnectionState.CONNECTED) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text(
-                            text = channel.ifBlank { selectedServerTitle } + (activeLatency?.let { " • $it мс" } ?: ""),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+
+                if (state == ConnectionState.CONNECTED && !tunnelExitIp.isNullOrBlank()) {
+                    Text(
+                        tunnelExitIp!!,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (tunnelVerified == true) RoadShieldGreen else RoadShieldYellow,
+                    )
+                }
+
+                if (state == ConnectionState.CONNECTED && !isDnsOnly) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        TelemetryCell("Сессия", "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60))
-                        TelemetryCell("Загрузка ↑", formatSpeed(uploadSpeed))
+                        TelemetryCell("Время", "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60))
+                        TelemetryCell("Отдача ↑", formatSpeed(uploadSpeed))
                         TelemetryCell("Приём ↓", formatSpeed(downloadSpeed))
                     }
                     if (speedHistory.size >= 2) {
@@ -327,7 +399,7 @@ fun DashboardScreen(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
-                                    .height(34.dp)
+                                    .height(30.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
                         ) {
@@ -357,13 +429,8 @@ fun DashboardScreen(
                             )
                         }
                     }
-                } else {
-                    Text(
-                        "Узел: $selectedServerTitle",
-                        color = RoadShieldMuted,
-                        fontSize = 12.sp,
-                    )
                 }
+
                 lastError?.let { error ->
                     Surface(
                         color = RoadShieldRed.copy(alpha = 0.12f),
@@ -371,115 +438,99 @@ fun DashboardScreen(
                         modifier =
                             Modifier.fillMaxWidth().clickable {
                                 copyToClipboard(error)
-                                vm.showMessage("Ошибка скопирована в буфер")
+                                vm.showMessage("Ошибка скопирована")
                             },
                     ) {
-                        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                error,
-                                color = RoadShieldRed,
-                                fontSize = 12.sp,
-                            )
-                            Text(
-                                "Нажмите, чтобы скопировать",
-                                color = RoadShieldRed.copy(alpha = 0.72f),
-                                fontSize = 10.sp,
-                            )
-                        }
+                        Text(
+                            error,
+                            color = RoadShieldRed,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
                     }
                 }
+
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
                         onClick = { vm.fixConnection() },
                         enabled = !busy,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Починить", fontSize = 11.sp)
+                        Spacer(Modifier.width(5.dp))
+                        Text("Починить", fontSize = 12.sp)
                     }
                     OutlinedButton(
-                        onClick = { vm.refreshHealth() },
+                        onClick = {
+                            if (isDnsOnly) {
+                                vm.probeAllSmartDns()
+                                onOpenDns()
+                            } else {
+                                vm.refreshHealth()
+                                vm.runAudit()
+                            }
+                        },
                         enabled = !busy,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).height(42.dp),
+                        shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Светофор", fontSize = 11.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenServers,
-                        enabled = !busy,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Серверы", fontSize = 11.sp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (isDnsOnly) "Тест DNS" else "Проверить", fontSize = 12.sp)
                     }
                 }
-                if (state == ConnectionState.CONNECTED) {
-                    OutlinedButton(
-                        onClick = { vm.runSpeedtest() },
-                        enabled = !busy,
+
+                if (state == ConnectionState.CONNECTED && !isDnsOnly) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        Text("Замер скорости (Speedtest)", fontSize = 11.sp)
+                        TextButton(onClick = { vm.runSpeedtest() }, enabled = !busy) {
+                            Text("Замер скорости", fontSize = 11.sp)
+                        }
+                        TextButton(onClick = onOpenServers) {
+                            Text("Сменить сервер", fontSize = 11.sp)
+                        }
+                        TextButton(onClick = onOpenDns) {
+                            Text("Выбрать DNS", fontSize = 11.sp)
+                        }
                     }
                 }
+
                 speedtest?.let { st ->
-                    Surface(
-                        color = (if (st.ok) RoadShieldGreen else RoadShieldYellow).copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
+                    Text(
+                        text =
                             if (st.ok) {
-                                "↓ ${st.downloadMbps} Мбит/с • TTFB ${st.ttfbMs} мс • ${st.endpoint}"
+                                "↓ %.1f Мбит/с • TTFB %d мс".format(st.downloadMbps, st.ttfbMs)
                             } else {
                                 "Speedtest: ${st.error ?: "ошибка"}"
                             },
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = if (st.ok) RoadShieldGreen else RoadShieldYellow,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = profile.transitMode,
-                        onClick = { vm.setTransitMode(!profile.transitMode) },
-                        label = { Text("Поезд (45с)", fontSize = 11.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilterChip(
-                        selected = profile.cloudflareFreeMode,
-                        onClick = { vm.setCloudflareFreeMode(!profile.cloudflareFreeMode) },
-                        label = { Text("Без Cloudflare", fontSize = 11.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                lastHeal?.let { heal ->
-                    Text(
-                        heal.message,
                         fontSize = 11.sp,
-                        color = if (heal.success) RoadShieldGreen else RoadShieldRed,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (st.ok) RoadShieldGreen else RoadShieldYellow,
                     )
                 }
             }
         }
 
-        // 1-Click Scenarios
+        // Quick shortcuts: DNS presets or scenarios
         RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Сценарии в 1 клик", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Сценарии в 1 тап", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Автонастройка", fontSize = 10.sp, color = RoadShieldMuted)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     listOf(
                         "train" to "🚆 Поезд",
@@ -487,319 +538,153 @@ fun DashboardScreen(
                         "hotel" to "🏨 Отель",
                         "home" to "🏠 Дом",
                     ).forEach { (id, label) ->
-                        FilterChip(
-                            selected = profile.activeScenario == id,
-                            onClick = { vm.applyScenario(id) },
-                            label = { Text(label, fontSize = 11.sp) },
-                        )
+                        val active = profile.activeScenario == id
+                        Surface(
+                            modifier =
+                                Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { vm.applyScenario(id) },
+                            color =
+                                if (active) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                                ),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Quick server & non-Cloudflare DNS selector cards
-        RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().clickable { onOpenServers() },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Выбор сервера", fontSize = 11.sp, color = RoadShieldMuted)
-                        Text(selectedServerTitle, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        // Compact 2x3 Service Health Grid
+        if (health.isNotEmpty() || !isDnsOnly) {
+            RsCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Доступность сервисов", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        if (health.isNotEmpty()) {
+                            val ok = health.count { it.status == HealthStatus.GREEN }
+                            Text(
+                                "$ok/${health.size}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (ok >= 5) RoadShieldGreen else if (ok > 0) RoadShieldYellow else RoadShieldRed,
+                            )
+                        }
+                    }
+                    if (health.isEmpty()) {
                         Text(
-                            "Чистых релеев: ${profile.extraWorkerRelays.size} • Узлов: ${profile.customServers.count { it.enabled }}/${profile.customServers.size}",
+                            "Нажмите «Проверить» выше, чтобы увидеть реальную задержку Telegram, Claude, ChatGPT, Gemini, HF и YouTube.",
                             fontSize = 11.sp,
                             color = RoadShieldMuted,
                         )
-                    }
-                    Text("Все →", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    FilterChip(
-                        selected = profile.preferredServerTag.isBlank() || profile.preferredServerTag == "auto",
-                        onClick = { vm.selectPreferredServer("auto") },
-                        label = { Text("Авто", fontSize = 11.sp) },
-                    )
-                    profile.customServers
-                        .filter { it.enabled }
-                        .take(6)
-                        .forEach { node ->
-                            val label =
-                                buildString {
-                                    if (node.region.isNotBlank()) append("${node.region} ")
-                                    append(node.name.take(14))
-                                    if (node.lastLatencyMs > 0) append(" ${node.lastLatencyMs}мс")
+                    } else {
+                        health.chunked(2).forEach { pair ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                pair.forEach { item ->
+                                    val dot =
+                                        when (item.status) {
+                                            HealthStatus.GREEN -> RoadShieldGreen
+                                            HealthStatus.YELLOW -> RoadShieldYellow
+                                            HealthStatus.RED -> RoadShieldRed
+                                        }
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(item.service.title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    if (item.latencyMs >= 0) "${item.latencyMs} мс" else "недост.",
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = RoadShieldMuted,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
-                            FilterChip(
-                                selected = profile.preferredServerTag == node.outboundTag,
-                                onClick = { vm.selectPreferredServer(node.outboundTag) },
-                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
-                            )
-                        }
-                    if (profile.hasValidWarp()) {
-                        FilterChip(
-                            selected = profile.preferredServerTag == OutboundChannel.WARP.outboundTag,
-                            onClick = { vm.selectPreferredServer(OutboundChannel.WARP.outboundTag) },
-                            label = { Text("WARP", fontSize = 11.sp) },
-                        )
-                    }
-                    if (profile.hasValidWorker()) {
-                        FilterChip(
-                            selected = profile.preferredServerTag == OutboundChannel.WORKER.outboundTag,
-                            onClick = { vm.selectPreferredServer(OutboundChannel.WORKER.outboundTag) },
-                            label = { Text("Worker", fontSize = 11.sp) },
-                        )
-                    }
-                }
-            }
-        }
-
-        RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                val activePreset =
-                    CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.firstOrNull {
-                        it.host.equals(profile.smartDns.dohHost, ignoreCase = true)
-                    }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("DNS (без Cloudflare)", fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    Text(
-                        activePreset?.title ?: profile.smartDns.dohHost.ifBlank { "не задан" },
-                        fontSize = 10.sp,
-                        color = RoadShieldMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.forEach { preset ->
-                        FilterChip(
-                            selected = profile.smartDns.dohHost.equals(preset.host, ignoreCase = true),
-                            onClick = { vm.updateSmartDns(preset.host) },
-                            label = { Text(preset.title.substringBefore(" "), fontSize = 10.sp) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // Traffic Light
-        RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Светофор сервисов", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    val greenCount = health.count { it.status == HealthStatus.GREEN }
-                    if (health.isNotEmpty()) {
-                        Surface(
-                            color = (if (greenCount >= 4) RoadShieldGreen else RoadShieldYellow).copy(alpha = 0.16f),
-                            shape = RoundedCornerShape(999.dp),
-                        ) {
-                            Text(
-                                "$greenCount/${health.size}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (greenCount >= 4) RoadShieldGreen else RoadShieldYellow,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
                         }
                     }
-                }
-                if (health.isEmpty()) {
-                    Text("Нажмите «Светофор» для проверки Telegram, Claude, ChatGPT, Gemini, Antigravity и Hugging Face", color = RoadShieldMuted, fontSize = 12.sp)
-                }
-                health.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        pair.forEach { result ->
-                            val dot =
-                                when (result.status) {
-                                    HealthStatus.GREEN -> RoadShieldGreen
-                                    HealthStatus.YELLOW -> RoadShieldYellow
-                                    HealthStatus.RED -> RoadShieldRed
-                                }
+                    claudeSafety?.let { safety ->
+                        if (!safety.safe) {
                             Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, dot.copy(alpha = 0.25f)),
-                                modifier = Modifier.weight(1f),
+                                color = RoadShieldRed.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
-                                    Spacer(Modifier.width(7.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Text(result.service.title, fontWeight = FontWeight.SemiBold, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(
-                                            if (result.latencyMs >= 0) "${result.latencyMs} мс" else "недост.",
-                                            fontSize = 10.sp,
-                                            color = dot,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
+                                    Text(
+                                        safety.warning ?: "Риск IP для Claude",
+                                        color = RoadShieldRed,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Button(onClick = { vm.switchClaudeRoute() }) {
+                                        Text("Сменить", fontSize = 10.sp)
                                     }
                                 }
                             }
                         }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
-                    }
-                }
-                claudeSafety?.let { safety ->
-                    val bg = if (safety.safe) RoadShieldGreen.copy(alpha = 0.12f) else RoadShieldRed.copy(alpha = 0.14f)
-                    val fg = if (safety.safe) RoadShieldGreen else RoadShieldRed
-                    Surface(color = bg, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                if (safety.safe) "Claude Safety: узел безопасен" else (safety.warning ?: "Высокий риск для аккаунта Claude"),
-                                color = fg,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (!safety.safe) {
-                                OutlinedButton(onClick = { vm.switchClaudeRoute() }) { Text("Сменить маршрут для Claude") }
-                            }
-                        }
                     }
                 }
             }
         }
 
-        // Mode & Hotspot Share
-        RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Режим и раздача", fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    FilterChip(
-                        selected = profile.routingMode == RoutingMode.SMART,
-                        onClick = { vm.setRoutingMode(RoutingMode.SMART) },
-                        label = { Text("Умный (Поездка)", fontSize = 12.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilterChip(
-                        selected = profile.routingMode == RoutingMode.FULL_TUNNEL,
-                        onClick = { vm.setRoutingMode(RoutingMode.FULL_TUNNEL) },
-                        label = { Text("Весь трафик", fontSize = 12.sp) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Роуминг / Экономия (Data Saver)", fontSize = 13.sp)
-                        Text("Блокировка рекламы DNS, без фоновых проверок", fontSize = 10.sp, color = RoadShieldMuted)
-                    }
-                    Switch(checked = profile.dataSaverEnabled, onCheckedChange = { vm.setDataSaver(it) })
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Прокси для ноутбука (Hotspot)", fontSize = 13.sp)
-                        Text("HTTP/SOCKS5 :${profile.hotspot.proxyPort} + proxy.pac", fontSize = 10.sp, color = RoadShieldMuted)
-                    }
-                    Switch(checked = profile.hotspotEnabled, onCheckedChange = { vm.setHotspotEnabled(it) })
-                }
-                if (profile.hotspotEnabled) {
-                    val hotspot = profile.hotspot
-                    val pacUrl = vm.pacUrl()
-                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Адрес: ${hotspot.phoneIp}:${hotspot.proxyPort}", fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                val shownPass = if (showHotspotPassword) hotspot.password else "••••••••"
-                                Text(
-                                    "${hotspot.username} : $shownPass",
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = { showHotspotPassword = !showHotspotPassword }) {
-                                    Text(if (showHotspotPassword) "Скрыть" else "Показать", fontSize = 11.sp)
-                                }
-                            }
-                            Text("PAC: $pacUrl", fontSize = 11.sp, color = RoadShieldMuted, fontFamily = FontFamily.Monospace)
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                AssistChip(
-                                    onClick = {
-                                        copyToClipboard(pacUrl)
-                                        vm.showMessage("PAC URL скопирован")
-                                    },
-                                    label = { Text("PAC URL", fontSize = 11.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                                )
-                                AssistChip(
-                                    onClick = {
-                                        copyToClipboard(vm.windowsProxyCommand())
-                                        vm.showMessage("Команда PowerShell скопирована")
-                                    },
-                                    label = { Text("Команда Windows", fontSize = 11.sp) },
-                                )
-                                AssistChip(
-                                    onClick = { vm.refreshHotspotIp() },
-                                    label = { Text("Обновить IP", fontSize = 11.sp) },
-                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // IP & DNS Audit
-        RsCard(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("IP & DNS Audit", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    OutlinedButton(onClick = { vm.runAudit() }, enabled = !busy) { Text("Запустить", fontSize = 12.sp) }
-                }
-                audit?.let { result ->
-                    val statusColor =
-                        when (result.leakStatus) {
-                            "PROTECTED" -> RoadShieldGreen
-                            "LEAK" -> RoadShieldRed
-                            else -> RoadShieldYellow
-                        }
-                    val statusLabel =
-                        when (result.leakStatus) {
-                            "PROTECTED" -> "ЗАЩИЩЕНО"
-                            "LEAK" -> "УТЕЧКА"
-                            else -> "ВНИМАНИЕ"
-                        }
-                    Surface(
-                        color = statusColor.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
+        // Audit card when available
+        audit?.let { res ->
+            RsCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("IP и DNS аудит", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            "$statusLabel • ${result.leakSummary}",
-                            color = statusColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            res.leakStatus,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color =
+                                when (res.leakStatus) {
+                                    "PROTECTED" -> RoadShieldGreen
+                                    "LEAK" -> RoadShieldRed
+                                    else -> RoadShieldYellow
+                                },
                         )
                     }
-                    AuditRow("Реальный IP (Direct)", result.directIp ?: "—")
-                    AuditRow(
-                        "Выход туннеля",
-                        result.exitIp?.let { "${it.ip} (${it.country ?: "?"}, ${it.org ?: "?"})" } ?: "—",
-                    )
-                    AuditRow("DNS-резолвер", result.dnsResolver ?: "—")
-                    result.error?.let { Text(it, color = RoadShieldYellow, fontSize = 11.sp) }
+                    if (res.leakSummary.isNotBlank()) {
+                        Text(res.leakSummary, fontSize = 11.sp, color = RoadShieldMuted)
+                    }
+                    Text("Прямой IP: ${res.directIp ?: "—"}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("Выход: ${res.exitIp?.let { "${it.ip} (${it.country ?: "?"})" } ?: "—"}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("DNS: ${res.dnsResolver ?: "—"}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
             }
         }
@@ -812,25 +697,14 @@ private fun TelemetryCell(
     value: String,
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
         Text(label, fontSize = 10.sp, color = RoadShieldMuted)
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
-    }
-}
-
-@Composable
-private fun AuditRow(
-    label: String,
-    value: String,
-) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, fontSize = 12.sp, color = RoadShieldMuted, modifier = Modifier.width(132.dp))
-        Text(value, fontSize = 12.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
     }
 }
 
 private fun formatSpeed(bytesPerSec: Long): String =
     when {
-        bytesPerSec >= 1024 * 1024 -> "%.1f МБ/с".format(bytesPerSec / (1024.0 * 1024.0))
-        bytesPerSec >= 1024 -> "${bytesPerSec / 1024} КБ/с"
+        bytesPerSec >= 1024L * 1024L -> "%.1f МБ/с".format(bytesPerSec / (1024.0 * 1024.0))
+        bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} КБ/с"
         else -> "$bytesPerSec Б/с"
     }

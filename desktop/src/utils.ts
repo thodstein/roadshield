@@ -159,6 +159,7 @@ export const parseProfileJson = (raw: string, prev: ProfileForm): ProfileForm =>
     process_proxy: toCsv(parsed.process_proxy),
     process_direct: toCsv(parsed.process_direct),
     full_tunnel_mode: Boolean(parsed.full_tunnel_mode ?? prev.full_tunnel_mode),
+    dns_only_mode: Boolean(parsed.dns_only_mode ?? prev.dns_only_mode),
     data_saver_enabled: Boolean(parsed.data_saver_enabled ?? prev.data_saver_enabled),
     ai_guard_openai: Boolean(parsed.ai_guard_openai ?? prev.ai_guard_openai),
     ai_guard_gemini: Boolean(parsed.ai_guard_gemini ?? prev.ai_guard_gemini),
@@ -189,8 +190,8 @@ export const buildProfilePayload = (p: ProfileForm) => ({
 });
 
 export const SCENARIOS: { id: "train" | "ai_pro" | "hotel" | "home"; icon: string; title: string; hint: string }[] = [
-  { id: "train", icon: "🚆", title: "Поезд", hint: "45с, TLS Frag, Data Saver" },
+  { id: "train", icon: "🚆", title: "Поезд", hint: "30с, TLS Frag, Data Saver" },
   { id: "ai_pro", icon: "🤖", title: "AI Pro", hint: "Comss DNS, AI Guard" },
   { id: "hotel", icon: "🏨", title: "Отель", hint: "Весь трафик, TLS Frag" },
-  { id: "home", icon: "🏠", title: "Дом", hint: "Умный, 3м, GeoIP RU" },
+  { id: "home", icon: "🏠", title: "Дом", hint: "Умный, 60с, GeoIP RU" },
 ];

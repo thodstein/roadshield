@@ -70,13 +70,14 @@ export default function App() {
   const [pings, setPings] = useState<Record<string, ServerPing>>({});
   const [catalog, setCatalog] = useState<CleanCatalog>({ relays: [], edge_ips: [], smart_dns: [], subscriptions: [] });
   const [selectedFeeds, setSelectedFeeds] = useState<string[]>([
-    "slxkware-white",
-    "zieng-vless",
+    "subzio-trojan",
     "flarefeed-ru",
-    "subzio-hy2",
+    "flarefeed-fastest",
+    "zieng-lite",
+    "zieng-vless",
+    "slxkware-white",
     "aviamasters-ru",
-    "igareck-mobile",
-    "igareck-black",
+    "subzio-hy2",
   ]);
   const [customSubUrl, setCustomSubUrl] = useState("");
   const [dpiOnly, setDpiOnly] = useState(true);
@@ -417,7 +418,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v2.1.1 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.2.0 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -552,6 +553,14 @@ export default function App() {
           onSelectPreferred={(tag) => void selectPreferred(tag)}
           onSelectSmartDns={(host) => void selectSmartDns(host)}
           onApplyScenario={(id) => void applyScenario(id)}
+          onSetRoutingMode={(mode) =>
+            void run("Режим работы", async () => {
+              const msg = await invoke<string>("set_routing_mode", { mode });
+              await reloadProfile();
+              await refresh();
+              pushToast(msg, "success");
+            })
+          }
           onPersistProfile={(next, notice) => void persistProfile(next, notice).catch((e) => pushToast(String(e), "error"))}
           onSetField={setField}
           onOpenTab={setTab}

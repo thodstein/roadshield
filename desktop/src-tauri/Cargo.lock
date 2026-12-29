@@ -2826,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "roadshield-desktop"
-version = "2.1.1"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

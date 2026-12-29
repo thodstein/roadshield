@@ -442,92 +442,12 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
 
 pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
     SubscriptionSourcePreset {
-        id: "slxkware-white",
-        name: "White Reality RU (компактный)",
-        region: "RU-WL",
-        url: "https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt",
-        description: "Компактный не перегруженный список VLESS Reality для белых списков",
-        protocols: "REALITY",
-    },
-    SubscriptionSourcePreset {
-        id: "zieng-vless",
-        name: "Curated Reality (топ)",
-        region: "EU/WL",
-        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
-        description: "Минимальный отборный пул Reality без наплыва",
-        protocols: "REALITY",
-    },
-    SubscriptionSourcePreset {
-        id: "igareck-white-cidr",
-        name: "Белые списки RU (Поезда/Моб.)",
-        region: "RU-TRAIN",
-        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-checked.txt",
-        description: "Проверенные узлы под белые списки мобильных сетей и поездов",
-        protocols: "REALITY / WHITE-LIST",
-    },
-    SubscriptionSourcePreset {
-        id: "igareck-black",
-        name: "Anti-DPI Reality (RU)",
+        id: "subzio-trojan",
+        name: "Subzio Trojan (без РФ)",
         region: "EU/GLOBAL",
-        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
-        description: "Проверенные узлы VLESS Reality для сетей с DPI/ТСПУ",
-        protocols: "REALITY",
-    },
-    SubscriptionSourcePreset {
-        id: "igareck-mobile",
-        name: "Mobile White-List",
-        region: "RU-MOB",
-        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-        description: "Мобильный обход белых списков (Reality + Hysteria2)",
-        protocols: "REALITY / HY2",
-    },
-    SubscriptionSourcePreset {
-        id: "igareck-multi-all",
-        name: "Мульти-протокол Anti-DPI",
-        region: "EU/GLOBAL",
-        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_SS+All_RUS.txt",
-        description: "Резервный микс Reality, Hysteria2 и Trojan без Cloudflare",
-        protocols: "REALITY / HY2 / TROJAN",
-    },
-    SubscriptionSourcePreset {
-        id: "zieng-universal",
-        name: "Universal Reality Pool",
-        region: "MULTI",
-        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
-        description: "Широкий пул VLESS Reality для автоматического отбора",
-        protocols: "REALITY",
-    },
-    SubscriptionSourcePreset {
-        id: "zieng-lite",
-        name: "Lite Reality (TCP+gRPC)",
-        region: "MULTI",
-        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
-        description: "Компактный пул Reality TCP/gRPC (проверен HTTP 200)",
-        protocols: "REALITY / GRPC",
-    },
-    SubscriptionSourcePreset {
-        id: "barry-far-sub1",
-        name: "Multi-Protocol Reality+Hy2",
-        region: "GLOBAL",
-        url: "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
-        description: "Сборник VLESS Reality (TCP/gRPC) и Hysteria2",
-        protocols: "REALITY / HY2",
-    },
-    SubscriptionSourcePreset {
-        id: "barry-far-trojan",
-        name: "Trojan TLS (без Cloudflare)",
-        region: "GLOBAL",
-        url: "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
-        description: "Большой пул Trojan TLS напрямую без Workers",
-        protocols: "TROJAN TLS",
-    },
-    SubscriptionSourcePreset {
-        id: "kort0881-vless",
-        name: "RU Daily Reality Pool",
-        region: "RU/GLOBAL",
-        url: "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/output/vless.txt",
-        description: "Ежедневная проверка из РФ (опциональный большой пул)",
-        protocols: "REALITY",
+        url: "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
+        description: "47 свежих Trojan TLS узлов без российских выходов",
+        protocols: "TROJAN",
     },
     SubscriptionSourcePreset {
         id: "flarefeed-ru",
@@ -546,12 +466,44 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         protocols: "REALITY / HY2 / TROJAN",
     },
     SubscriptionSourcePreset {
-        id: "flarefeed-hy2",
-        name: "FlareFeed Hysteria2",
-        region: "GLOBAL",
-        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
-        description: "Выделенный компактный пул из 50 Hysteria2 узлов",
-        protocols: "HY2",
+        id: "zieng-lite",
+        name: "Lite Reality (TCP+gRPC)",
+        region: "MULTI",
+        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt",
+        description: "Компактный пул Reality TCP/gRPC (проверен HTTP 200)",
+        protocols: "REALITY / GRPC",
+    },
+    SubscriptionSourcePreset {
+        id: "zieng-vless",
+        name: "Curated Reality (топ)",
+        region: "EU/WL",
+        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
+        description: "Минимальный отборный пул Reality без наплыва",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "slxkware-white",
+        name: "White Reality RU (компактный)",
+        region: "RU-WL",
+        url: "https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt",
+        description: "Компактный не перегруженный список VLESS Reality для белых списков",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "aviamasters-ru",
+        name: "AviaMasters RU (2ч check)",
+        region: "RU-2H",
+        url: "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+        description: "50 проверенных из РФ VLESS-конфигов (обновление каждые 2 часа)",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "igareck-white-cidr",
+        name: "Белые списки RU (Поезда/Моб.)",
+        region: "RU-TRAIN",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-checked.txt",
+        description: "Проверенные узлы под белые списки мобильных сетей и поездов",
+        protocols: "REALITY / WHITE-LIST",
     },
     SubscriptionSourcePreset {
         id: "subzio-hy2",
@@ -562,20 +514,20 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         protocols: "HY2",
     },
     SubscriptionSourcePreset {
-        id: "subzio-trojan",
-        name: "Subzio Trojan (без РФ)",
-        region: "EU/GLOBAL",
-        url: "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
-        description: "47 свежих Trojan TLS узлов без российских выходов",
-        protocols: "TROJAN",
+        id: "flarefeed-hy2",
+        name: "FlareFeed Hysteria2",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
+        description: "Выделенный компактный пул из 50 Hysteria2 узлов",
+        protocols: "HY2",
     },
     SubscriptionSourcePreset {
-        id: "aviamasters-ru",
-        name: "AviaMasters RU (2ч check)",
-        region: "RU-2H",
-        url: "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
-        description: "50 проверенных из РФ VLESS-конфигов (обновление каждые 2 часа)",
-        protocols: "REALITY",
+        id: "igareck-mobile",
+        name: "Mobile White-List",
+        region: "RU-MOB",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+        description: "Мобильный обход белых списков (Reality + Hysteria2)",
+        protocols: "REALITY / HY2",
     },
     SubscriptionSourcePreset {
         id: "igareck-white-all",
@@ -591,6 +543,54 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         region: "RU-MOB",
         url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS_mobile.txt",
         description: "99 проверенных узлов Reality под мобильных операторов РФ",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "barry-far-sub1",
+        name: "Multi-Protocol Reality+Hy2",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
+        description: "Сборник VLESS Reality (TCP/gRPC) и Hysteria2",
+        protocols: "REALITY / HY2",
+    },
+    SubscriptionSourcePreset {
+        id: "barry-far-trojan",
+        name: "Trojan TLS (без Cloudflare)",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
+        description: "Большой пул Trojan TLS напрямую без Workers",
+        protocols: "TROJAN TLS",
+    },
+    SubscriptionSourcePreset {
+        id: "igareck-multi-all",
+        name: "Мульти-протокол Anti-DPI",
+        region: "EU/GLOBAL",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_SS+All_RUS.txt",
+        description: "Резервный микс Reality, Hysteria2 и Trojan без Cloudflare",
+        protocols: "REALITY / HY2 / TROJAN",
+    },
+    SubscriptionSourcePreset {
+        id: "zieng-universal",
+        name: "Universal Reality Pool",
+        region: "MULTI",
+        url: "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
+        description: "Широкий пул VLESS Reality для автоматического отбора",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "kort0881-vless",
+        name: "RU Daily Reality Pool",
+        region: "RU/GLOBAL",
+        url: "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/output/vless.txt",
+        description: "Ежедневная проверка из РФ (опциональный большой пул)",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "igareck-black",
+        name: "Anti-DPI Reality (RU)",
+        region: "EU/GLOBAL",
+        url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
+        description: "Большой пул VLESS Reality для сетей с DPI/ТСПУ",
         protocols: "REALITY",
     },
 ];
@@ -2191,6 +2191,127 @@ fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64)
         }
         Err(_) => (None, false, -1),
     }
+}
+
+/// Runs a fast real-protocol handshake scan via an ephemeral non-TUN sing-box instance
+/// using Clash API `/proxies/<tag>/delay`. Eliminates false TCP-OK results from local proxies/DPI.
+pub fn singbox_batch_delay_scan(
+    sing_box: &Path,
+    workdir: &Path,
+    candidates: &[CustomServerNode],
+    max_scan: usize,
+) -> Vec<CustomServerNode> {
+    use serde_json::json;
+    let limit = max_scan.clamp(1, 48);
+    let mut active: Vec<(usize, CustomServerNode, serde_json::Value)> = Vec::new();
+    for (idx, node) in candidates.iter().take(limit).enumerate() {
+        let tag = format!("scan-{idx}");
+        if let Some(ob) = build_ephemeral_probe_outbound(node, &tag) {
+            active.push((idx, node.clone(), ob));
+        }
+    }
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let clash_port: u16 = 29255;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ephemeral_token = format!("rs-{}-{stamp:x}", std::process::id());
+    let mut outbounds: Vec<_> = active.iter().map(|(_, _, ob)| ob.clone()).collect();
+    outbounds.push(json!({ "type": "direct", "tag": "direct-out" }));
+    let cfg = json!({
+        "log": { "level": "error" },
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{clash_port}"),
+                "secret": ephemeral_token
+            }
+        },
+        "dns": {
+            "servers": [{ "type": "udp", "tag": "dns-boot", "server": "77.88.8.8" }],
+            "final": "dns-boot",
+            "strategy": "prefer_ipv4"
+        },
+        "inbounds": [{
+            "type": "mixed",
+            "tag": "in-scan",
+            "listen": "127.0.0.1",
+            "listen_port": 28255,
+            "set_system_proxy": false
+        }],
+        "outbounds": outbounds,
+        "route": { "default_domain_resolver": "dns-boot", "final": "direct-out" }
+    });
+    let tmp_cfg = std::env::temp_dir().join(format!("rs-bscan-{}-{stamp}.json", std::process::id()));
+    if std::fs::write(&tmp_cfg, cfg.to_string()).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut child) = Command::new(sing_box)
+        .arg("run")
+        .arg("-D")
+        .arg(workdir)
+        .arg("-c")
+        .arg(&tmp_cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        let _ = std::fs::remove_file(&tmp_cfg);
+        return Vec::new();
+    };
+    std::thread::sleep(Duration::from_millis(1400));
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .build();
+    let mut alive: Vec<CustomServerNode> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = active
+            .into_iter()
+            .map(|(idx, mut node, _)| {
+                let agent = agent.clone();
+                let auth = ephemeral_token.clone();
+                scope.spawn(move || {
+                    let tag = format!("scan-{idx}");
+                    let url = format!(
+                        "http://127.0.0.1:{clash_port}/proxies/{tag}/delay?timeout=4000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+                    );
+                    let resp = agent
+                        .get(&url)
+                        .set("Authorization", &format!("Bearer {auth}"))
+                        .call()
+                        .ok()?;
+                    let v = resp.into_json::<serde_json::Value>().ok()?;
+                    let delay = v.get("delay").and_then(|d| d.as_i64())?;
+                    if delay > 0 {
+                        node.last_latency_ms = delay;
+                        node.quality_score = score_node(&node, delay);
+                        Some(node)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(Some(node)) = h.join() {
+                alive.push(node);
+            }
+        }
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&tmp_cfg);
+    alive.sort_by(|a, b| {
+        b.quality_score
+            .cmp(&a.quality_score)
+            .then_with(|| a.last_latency_ms.cmp(&b.last_latency_ms))
+    });
+    alive
 }
 
 /// Deep-vets up to 16 candidate servers using an ephemeral non-TUN sing-box instance against

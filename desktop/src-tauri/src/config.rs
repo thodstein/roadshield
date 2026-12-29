@@ -516,6 +516,8 @@ pub struct ProfileInput {
     pub process_direct: Vec<String>,
     #[serde(default)]
     pub full_tunnel_mode: bool,
+    #[serde(default)]
+    pub dns_only_mode: bool,
     #[serde(default = "default_true")]
     pub data_saver_enabled: bool,
     #[serde(default = "default_true")]
@@ -638,6 +640,7 @@ impl ProfileInput {
             process_proxy: vec![],
             process_direct: vec![],
             full_tunnel_mode: false,
+            dns_only_mode: false,
             data_saver_enabled: true,
             ai_guard_openai: true,
             ai_guard_gemini: true,
@@ -723,7 +726,11 @@ impl ProfileInput {
         if self.hotspot_user.trim().is_empty() || self.hotspot_password.trim().is_empty() {
             problems.push("hotspot credentials are required".into());
         }
-        if !self.has_valid_warp() && !self.has_valid_worker() && self.active_custom_servers().is_empty() {
+        if !self.dns_only_mode
+            && !self.has_valid_warp()
+            && !self.has_valid_worker()
+            && self.active_custom_servers().is_empty()
+        {
             problems.push("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
         }
         for domain in self.custom_proxy_domains.iter().chain(self.custom_direct_domains.iter()) {
@@ -1618,7 +1625,89 @@ fn format_dns_address(host: &str) -> String {
     }
 }
 
+/// Generates a lightweight sing-box 1.15 config that hijacks DNS only (`172.19.0.2/32`)
+/// without routing general internet traffic through any VPN node.
+pub fn generate_dns_only_config(p: &ProfileInput) -> Result<String, String> {
+    let trimmed_dns = p.smart_dns_host.trim().to_ascii_lowercase();
+    let dns_host = if trimmed_dns.is_empty()
+        || trimmed_dns.contains('<')
+        || trimmed_dns.contains("dns.mullvad.net")
+    {
+        "dns.comss.one"
+    } else {
+        p.smart_dns_host.trim()
+    };
+    let doh_addr = format_dns_address(dns_host);
+    let mut removed = std::collections::HashMap::new();
+    let primary_dns = migrate_dns_server(
+        json!({
+            "tag": "dns-proxy",
+            "address": doh_addr,
+            "address_resolver": "dns-bootstrap"
+        }),
+        &mut removed,
+    )?
+    .ok_or_else(|| "invalid dns-only server address".to_string())?;
+    let mut direct_domains: Vec<&str> = Vec::new();
+    direct_domains.extend_from_slice(DIRECT_TLDS);
+    direct_domains.extend_from_slice(DIRECT_RU_SERVICES);
+    let cfg = json!({
+        "log": { "level": "info", "timestamp": true },
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:9090",
+                "secret": if p.clash_secret.trim().is_empty() || p.clash_secret.contains('<') {
+                    "dns-only-local-secret"
+                } else {
+                    p.clash_secret.as_str()
+                }
+            }
+        },
+        "dns": {
+            "servers": [
+                primary_dns,
+                { "type": "udp", "tag": "dns-direct", "server": "77.88.8.8" },
+                { "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8" }
+            ],
+            "rules": [
+                { "domain_suffix": direct_domains, "action": "route", "server": "dns-direct" }
+            ],
+            "final": "dns-proxy",
+            "strategy": "prefer_ipv4"
+        },
+        "inbounds": [
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "RoadShield-TUN",
+                "address": ["172.19.0.1/30"],
+                "route_address": ["172.19.0.2/32"],
+                "mtu": 1280,
+                "auto_route": true,
+                "strict_route": false,
+                "stack": "system"
+            }
+        ],
+        "outbounds": [
+            { "type": "direct", "tag": "direct-out" }
+        ],
+        "route": {
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-bootstrap",
+            "final": "direct-out",
+            "rules": [
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" }
+            ]
+        }
+    });
+    serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())
+}
+
 pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
+    if p.dns_only_mode {
+        return generate_dns_only_config(p);
+    }
     let mut effective = p.clone();
     let trimmed_dns = effective.smart_dns_host.trim().to_ascii_lowercase();
     if trimmed_dns.is_empty()
@@ -2144,6 +2233,7 @@ mod tests {
             process_proxy: vec!["antigravity-cli.exe".into()],
             process_direct: vec!["bank-client.exe".into()],
             full_tunnel_mode: false,
+            dns_only_mode: false,
             data_saver_enabled: true,
             ai_guard_openai: true,
             ai_guard_gemini: true,
@@ -2901,5 +2991,26 @@ mod tests {
         let primary_members = by_tag("primary-auto-out")["outbounds"].as_array().expect("members");
         assert_eq!(primary_members[0].as_str(), Some(reality.outbound_tag().as_str()));
         crate::service::validate_config_text(&text).expect("service validator must accept v1.5.0");
+    }
+
+    #[test]
+    fn dns_only_mode_generates_lightweight_tun_and_passes_validator() {
+        let mut p = test_profile();
+        p.dns_only_mode = true;
+        p.smart_dns_host = "dns.comss.one".into();
+        p.warp_private_key.clear();
+        p.worker_uuid.clear();
+        p.custom_servers.clear();
+        assert!(p.validate_for_runtime().is_empty());
+
+        let text = generate_runtime_config(&p).expect("dns-only config");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let tun = cfg["inbounds"].as_array().unwrap()[0].as_object().unwrap();
+        assert_eq!(tun["stack"], "system");
+        assert_eq!(tun["route_address"], json!(["172.19.0.2/32"]));
+        assert_eq!(cfg["dns"]["final"], "dns-proxy");
+        assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["outbounds"][0]["tag"], "direct-out");
+        crate::service::validate_config_text(&text).expect("service validator must accept dns-only");
     }
 }

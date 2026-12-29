@@ -1,18 +1,21 @@
 package com.roadshield.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,11 +43,13 @@ import androidx.compose.ui.unit.sp
 import com.roadshield.app.BuildConfig
 import com.roadshield.app.runtime.ConnectionState
 import com.roadshield.app.ui.screens.DashboardScreen
+import com.roadshield.app.ui.screens.DnsScreen
 import com.roadshield.app.ui.screens.RoutingScreen
 import com.roadshield.app.ui.screens.ServersScreen
 import com.roadshield.app.ui.screens.SettingsScreen
 import com.roadshield.app.ui.theme.RoadShieldGreen
 import com.roadshield.app.ui.theme.RoadShieldMuted
+import com.roadshield.app.ui.theme.RoadShieldRed
 import com.roadshield.app.ui.theme.RoadShieldYellow
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -56,11 +61,18 @@ fun RoadShieldApp(
     onRequestBiometric: () -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
+    var moreSubTab by remember { mutableIntStateOf(0) }
     val state by vm.connectionState.collectAsState()
-    val titles = listOf("RoadShield", "Серверы и каналы", "Маршрутизация", "Настройки")
+    val tunnelVerified by vm.tunnelVerified.collectAsState()
+    val titles = listOf("RoadShield", "DNS", "Серверы", "Ещё")
     val dotColor =
         when (state) {
-            ConnectionState.CONNECTED -> RoadShieldGreen
+            ConnectionState.CONNECTED ->
+                when (tunnelVerified) {
+                    true -> RoadShieldGreen
+                    false -> RoadShieldRed
+                    null -> RoadShieldYellow
+                }
             ConnectionState.CONNECTING, ConnectionState.SEARCHING -> RoadShieldYellow
             ConnectionState.DISCONNECTED -> RoadShieldMuted
         }
@@ -92,18 +104,13 @@ fun RoadShieldApp(
                         shape = RoundedCornerShape(999.dp),
                         modifier = Modifier.padding(end = 12.dp),
                     ) {
-                        Row(
+                        Text(
+                            "v${BuildConfig.VERSION_NAME}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "v${BuildConfig.VERSION_NAME}",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
+                        )
                     }
                 },
                 colors =
@@ -127,20 +134,20 @@ fun RoadShieldApp(
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { tab = 1 },
-                    icon = { Icon(Icons.Default.Star, contentDescription = "Серверы") },
-                    label = { Text("Серверы", fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.Lock, contentDescription = "DNS") },
+                    label = { Text("DNS", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
-                    icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Маршруты") },
-                    label = { Text("Маршруты", fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.Star, contentDescription = "Серверы") },
+                    label = { Text("Серверы", fontSize = 11.sp) },
                 )
                 NavigationBarItem(
                     selected = tab == 3,
                     onClick = { tab = 3 },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Настройки") },
-                    label = { Text("Настройки", fontSize = 11.sp) },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Ещё") },
+                    label = { Text("Ещё", fontSize = 11.sp) },
                 )
             }
         },
@@ -153,20 +160,61 @@ fun RoadShieldApp(
                         vm = vm,
                         onConnectRequested = onConnectRequested,
                         onOpenWifi = onOpenWifi,
-                        onOpenServers = { tab = 1 },
+                        onOpenServers = { tab = 2 },
+                        onOpenDns = { tab = 1 },
                     )
                 }
             1 ->
                 Box(contentModifier) {
-                    ServersScreen(vm = vm)
+                    DnsScreen(vm = vm, onConnectRequested = onConnectRequested)
                 }
             2 ->
                 Box(contentModifier) {
-                    RoutingScreen(vm = vm)
+                    ServersScreen(vm = vm)
                 }
             else ->
-                Box(contentModifier) {
-                    SettingsScreen(vm = vm, onRequestBiometric = onRequestBiometric)
+                Column(contentModifier) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf("Настройки", "Маршруты").forEachIndexed { idx, label ->
+                                val active = moreSubTab == idx
+                                Surface(
+                                    modifier =
+                                        Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { moreSubTab = idx },
+                                    color =
+                                        if (active) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                        },
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 8.dp)) {
+                                        Text(
+                                            label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        if (moreSubTab == 0) {
+                            SettingsScreen(vm = vm, onRequestBiometric = onRequestBiometric)
+                        } else {
+                            RoutingScreen(vm = vm)
+                        }
+                    }
                 }
         }
     }

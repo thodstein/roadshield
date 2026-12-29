@@ -606,8 +606,19 @@ class RoadShieldRepository(
             val preferWorker = networkProfiles.shouldStartWithWorker(snapshot.networkKey)
             val quarantined = quarantine.activeAddresses(System.currentTimeMillis())
             val selected =
-                withContext(Dispatchers.IO) {
-                    runConnectFailover(current, preferWorker, quarantined)
+                if (current.routingMode == RoutingMode.DNS_ONLY) {
+                    val host = current.smartDns.dohHost.ifBlank { "dns.comss.one" }
+                    ConnectSelection(
+                        label = "Только DNS • $host",
+                        channel = OutboundChannel.DIRECT,
+                        preferredTag = "",
+                        latencyMs = null,
+                        udpBlocked = false,
+                    )
+                } else {
+                    withContext(Dispatchers.IO) {
+                        runConnectFailover(current, preferWorker, quarantined)
+                    }
                 }
             val baseProfile =
                 when {
@@ -1074,7 +1085,108 @@ class RoadShieldRepository(
     // ---------------------------------------------------------------------
 
     fun setRoutingMode(mode: RoutingMode) {
-        updateProfile("Режим: ${if (mode == RoutingMode.SMART) "Умный (Поездка)" else "Весь трафик"}") { it.copy(routingMode = mode) }
+        val label =
+            when (mode) {
+                RoutingMode.DNS_ONLY -> "Только DNS (без VPN)"
+                RoutingMode.SMART -> "Умный VPN (Поездка)"
+                RoutingMode.FULL_TUNNEL -> "Весь трафик (VPN)"
+            }
+        updateProfile("Режим: $label") { it.copy(routingMode = mode) }
+    }
+
+    private val _smartDnsPings = MutableStateFlow<Map<String, ServerProbeStatus>>(emptyMap())
+    val smartDnsPings: StateFlow<Map<String, ServerProbeStatus>> = _smartDnsPings
+
+    /** Real RFC 8484 DoH POST + DoT TLS probe of all curated DNS presets. */
+    fun probeAllSmartDns() {
+        scope.launch {
+            _busy.value = true
+            try {
+                val results =
+                    withContext(Dispatchers.IO) {
+                        val query =
+                            byteArrayOf(
+                                0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
+                                'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+                                3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0,
+                                0x00, 0x01, 0x00, 0x01,
+                            )
+                        val client =
+                            OkHttpClient
+                                .Builder()
+                                .connectTimeout(3, TimeUnit.SECONDS)
+                                .readTimeout(4, TimeUnit.SECONDS)
+                                .build()
+                        val mediaType = "application/dns-message".toMediaType()
+                        coroutineScope {
+                            CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.map { preset ->
+                                async {
+                                    val host = preset.host.trim()
+                                    val started = System.nanoTime()
+                                    val status =
+                                        when {
+                                            host.startsWith("tls://", true) -> {
+                                                val rest = host.removePrefix("tls://").substringBefore('/')
+                                                val h = rest.substringBefore(':')
+                                                val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                                                probeTcpHost(h, p, 3000).copy(tag = host)
+                                            }
+                                            host.startsWith("quic://", true) -> {
+                                                val rest = host.removePrefix("quic://").substringBefore('/')
+                                                val h = rest.substringBefore(':')
+                                                val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                                                probeUdpQuic(h, p, 3000).copy(tag = host)
+                                            }
+                                            else -> {
+                                                val url = com.roadshield.core.network.model.SmartDnsConfig(host).dohUrl
+                                                runCatching {
+                                                    val body = query.toRequestBody(mediaType)
+                                                    val req =
+                                                        Request
+                                                            .Builder()
+                                                            .url(url)
+                                                            .header("Accept", "application/dns-message")
+                                                            .post(body)
+                                                            .build()
+                                                    client.newCall(req).execute().use { resp ->
+                                                        val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                                                        val bytes = resp.body?.bytes() ?: ByteArray(0)
+                                                        val valid =
+                                                            resp.isSuccessful &&
+                                                                bytes.size >= 12 &&
+                                                                bytes[0] == 0x42.toByte() &&
+                                                                bytes[1] == 0x42.toByte() &&
+                                                                (bytes[3].toInt() and 0x0F) == 0
+                                                        ServerProbeStatus(
+                                                            tag = host,
+                                                            reachable = valid,
+                                                            latencyMs = if (valid) ms else -1L,
+                                                            detail = if (valid) "$ms мс (DoH)" else "HTTP ${resp.code}",
+                                                        )
+                                                    }
+                                                }.getOrElse {
+                                                    ServerProbeStatus(tag = host, reachable = false, latencyMs = -1L, detail = "таймаут")
+                                                }
+                                            }
+                                        }
+                                    host to status
+                                }
+                            }.awaitAll().toMap()
+                        }
+                    }
+                _smartDnsPings.value = results
+                val best = results.values.filter { it.reachable }.minByOrNull { it.latencyMs }
+                _message.value =
+                    if (best != null) {
+                        "Проверено ${results.values.count { it.reachable }}/${results.size} DNS. Быстрый: ${best.tag} (${best.latencyMs} мс)"
+                    } else {
+                        "DNS-серверы не ответили (проверьте интернет)"
+                    }
+            } finally {
+                _busy.value = false
+            }
+        }
     }
 
     fun setDataSaver(enabled: Boolean) {
@@ -2066,6 +2178,30 @@ class RoadShieldRepository(
 
     private suspend fun quickProbeTunnelInternal() {
         val current = _profile.value
+        if (current.routingMode == RoutingMode.DNS_ONLY) {
+            val host = current.smartDns.dohHost.ifBlank { "dns.comss.one" }
+            val result =
+                withContext(Dispatchers.IO) {
+                    val query =
+                        byteArrayOf(
+                            0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                            7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
+                            'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+                            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0,
+                            0x00, 0x01, 0x00, 0x01,
+                        )
+                    runCatching {
+                        val url = com.roadshield.core.network.model.SmartDnsConfig(host).dohUrl
+                        val client = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS).build()
+                        val req = Request.Builder().url(url).header("Accept", "application/dns-message").post(query.toRequestBody("application/dns-message".toMediaType())).build()
+                        client.newCall(req).execute().use { resp ->
+                            (resp.isSuccessful) to "DNS: $host"
+                        }
+                    }.getOrDefault(false to null)
+                }
+            VpnRuntime.setTunnelProbeResult(result.first, result.second)
+            return
+        }
         val result =
             withContext(Dispatchers.IO) {
                 runCatching {

@@ -34,6 +34,7 @@ class RoadShieldViewModel(
     val uploadSpeedBps = repository.uploadSpeedBps
     val downloadSpeedBps = repository.downloadSpeedBps
     val serverPings = repository.serverPings
+    val smartDnsPings = repository.smartDnsPings
     val lastError = repository.lastError
     val logs = repository.logs
     val health = repository.health
@@ -221,6 +222,8 @@ class RoadShieldViewModel(
     ) = repository.updateWorkerConfig(host, uuid, proxyIp, server)
 
     fun updateSmartDns(host: String) = repository.updateSmartDns(host)
+
+    fun probeAllSmartDns() = repository.probeAllSmartDns()
 
     fun registerWarp() = repository.registerWarp()
 

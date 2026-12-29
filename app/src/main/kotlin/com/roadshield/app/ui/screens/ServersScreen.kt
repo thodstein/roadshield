@@ -85,6 +85,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
         mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
     }
     var showWorkerRelays by remember { mutableStateOf(false) }
+    var showFeedPicker by remember { mutableStateOf(false) }
     var qrNode by remember { mutableStateOf<com.roadshield.core.network.model.CustomServerNode?>(null) }
     var showRelayWizard by remember { mutableStateOf(false) }
     var relayMode by remember { mutableStateOf("deno") }
@@ -137,23 +138,35 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                     color = RoadShieldMuted,
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { src ->
-                        val active = src.id in selectedFeeds
-                        FilterChip(
-                            selected = active,
-                            onClick = {
-                                selectedFeeds = if (active) selectedFeeds - src.id else selectedFeeds + src.id
-                            },
-                            label = { Text(src.name, fontSize = 10.sp) },
+                    Text("Только DPI-стойкие", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    Switch(checked = dpiResistantOnly, onCheckedChange = { dpiResistantOnly = it })
+                    TextButton(onClick = { showFeedPicker = !showFeedPicker }) {
+                        Text(
+                            "Источники (${selectedFeeds.size}) ${if (showFeedPicker) "▴" else "▾"}",
+                            fontSize = 11.sp,
                         )
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Только DPI-стойкие (Reality / Hy2 / WG / Trojan)", modifier = Modifier.weight(1f), fontSize = 11.sp)
-                    Switch(checked = dpiResistantOnly, onCheckedChange = { dpiResistantOnly = it })
+                if (showFeedPicker) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { src ->
+                            val active = src.id in selectedFeeds
+                            FilterChip(
+                                selected = active,
+                                onClick = {
+                                    selectedFeeds = if (active) selectedFeeds - src.id else selectedFeeds + src.id
+                                },
+                                label = { Text(src.name, fontSize = 10.sp) },
+                            )
+                        }
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
@@ -167,7 +180,7 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Найти лучшие", fontSize = 12.sp)
+                        Text("Найти рабочие", fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = { vm.pingAllServers() },

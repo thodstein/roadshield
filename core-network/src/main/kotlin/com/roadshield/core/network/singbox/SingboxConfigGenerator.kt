@@ -63,10 +63,143 @@ class SingboxConfigGenerator(
             } else {
                 profile
             }
+        if (effectiveProfile.routingMode == RoutingMode.DNS_ONLY) {
+            return prettyJson.encodeToString(JsonObject.serializer(), buildDnsOnlyConfig(effectiveProfile))
+        }
         val legacyJson = buildRuntimeConfig(effectiveProfile)
         return SingboxConfigMigrator.migrateToCurrentSchema(
             prettyJson.encodeToString(JsonObject.serializer(), legacyJson),
         )
+    }
+
+    /**
+     * Builds a lightweight sing-box 1.15 configuration that hijacks DNS only (`172.19.0.2/32`)
+     * over the user's selected DoH/DoT/DoQ resolver while leaving all traffic direct.
+     */
+    private fun buildDnsOnlyConfig(profile: RoadShieldProfile): JsonObject {
+        val rawDns = profile.smartDns.dohUrl
+        val dnsUrl =
+            if (rawDns.isBlank() || rawDns.contains("dns.mullvad.net", ignoreCase = true)) {
+                "https://dns.comss.one/dns-query"
+            } else {
+                rawDns
+            }
+        val primaryDns =
+            buildJsonObject {
+                put("tag", "dns-proxy")
+                when {
+                    dnsUrl.startsWith("tls://", ignoreCase = true) -> {
+                        val rest = dnsUrl.removePrefix("tls://").substringBefore('/')
+                        val host = rest.substringBefore(':')
+                        val port = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                        put("type", "tls")
+                        put("server", host)
+                        put("server_port", port)
+                    }
+                    dnsUrl.startsWith("quic://", ignoreCase = true) -> {
+                        val rest = dnsUrl.removePrefix("quic://").substringBefore('/')
+                        val host = rest.substringBefore(':')
+                        val port = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                        put("type", "quic")
+                        put("server", host)
+                        put("server_port", port)
+                    }
+                    else -> {
+                        val rest = dnsUrl.removePrefix("https://").removePrefix("http://")
+                        val slash = rest.indexOf('/')
+                        val authority = if (slash >= 0) rest.substring(0, slash) else rest
+                        val path = if (slash >= 0) rest.substring(slash) else "/dns-query"
+                        val host = authority.substringBefore(':')
+                        val port = authority.substringAfter(':', "").toIntOrNull()
+                        put("type", "https")
+                        put("server", host)
+                        if (port != null && port in 1..65535) put("server_port", port)
+                        put("path", path.ifBlank { "/dns-query" })
+                    }
+                }
+                put("domain_resolver", "dns-bootstrap")
+            }
+        return buildJsonObject {
+            putJsonObject("log") {
+                put("level", "info")
+                put("timestamp", true)
+            }
+            putJsonObject("experimental") {
+                putJsonObject("clash_api") {
+                    put("external_controller", CLASH_API_CONTROLLER)
+                    put("secret", profile.clashApiSecret)
+                }
+            }
+            putJsonObject("dns") {
+                putJsonArray("servers") {
+                    add(primaryDns)
+                    add(
+                        buildJsonObject {
+                            put("type", "udp")
+                            put("tag", "dns-direct")
+                            put("server", "77.88.8.8")
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("type", "udp")
+                            put("tag", "dns-bootstrap")
+                            put("server", "77.88.8.8")
+                        },
+                    )
+                }
+                putJsonArray("rules") {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") {
+                                (ServiceDomains.DIRECT_TLDS + ServiceDomains.DIRECT_RU_SERVICES).forEach { add(it) }
+                            }
+                            put("action", "route")
+                            put("server", "dns-direct")
+                        },
+                    )
+                }
+                put("final", "dns-proxy")
+                put("strategy", "prefer_ipv4")
+            }
+            putJsonArray("inbounds") {
+                add(
+                    buildJsonObject {
+                        put("type", "tun")
+                        put("tag", "tun-in")
+                        put("interface_name", "RoadShield-TUN")
+                        putJsonArray("address") { add("172.19.0.1/30") }
+                        putJsonArray("route_address") { add("172.19.0.2/32") }
+                        put("mtu", 1280)
+                        put("auto_route", true)
+                        put("strict_route", false)
+                        put("stack", "system")
+                    },
+                )
+            }
+            putJsonArray("outbounds") {
+                add(
+                    buildJsonObject {
+                        put("type", "direct")
+                        put("tag", "direct-out")
+                    },
+                )
+            }
+            putJsonObject("route") {
+                put("auto_detect_interface", true)
+                put("default_domain_resolver", "dns-bootstrap")
+                put("final", "direct-out")
+                putJsonArray("rules") {
+                    add(buildJsonObject { put("action", "sniff") })
+                    add(
+                        buildJsonObject {
+                            put("protocol", "dns")
+                            put("action", "hijack-dns")
+                        },
+                    )
+                }
+            }
+        }
     }
 
     private fun buildRuntimeConfig(profile: RoadShieldProfile): JsonObject =

@@ -493,4 +493,25 @@ class ServerUriParserTest {
         assertTrue(CleanServerCatalog.findSubscription("subzio-hy2") != null)
         assertTrue(CleanServerCatalog.findSubscription("aviamasters-ru") != null)
     }
+
+    @Test
+    fun `dns only mode generates lightweight tun without vpn servers`() {
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker = WorkerConfig(),
+                smartDns = SmartDnsConfig(dohHost = "dns.comss.one"),
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                clashApiSecret = "test-secret",
+                routingMode = com.roadshield.core.network.model.RoutingMode.DNS_ONLY,
+            )
+        assertTrue(profile.validateForRuntime().isEmpty())
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val tun = root["inbounds"]!!.jsonArray.single().jsonObject
+        assertEquals("system", tun["stack"]!!.jsonPrimitive.content)
+        assertEquals(listOf("172.19.0.2/32"), tun["route_address"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals("dns-proxy", root["dns"]!!.jsonObject["final"]!!.jsonPrimitive.content)
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject["tag"]!!.jsonPrimitive.content }
+        assertEquals(listOf("direct-out"), outbounds)
+    }
 }

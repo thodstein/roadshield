@@ -150,6 +150,7 @@ export type ProfileForm = {
   process_proxy: string;
   process_direct: string;
   full_tunnel_mode: boolean;
+  dns_only_mode: boolean;
   data_saver_enabled: boolean;
   ai_guard_openai: boolean;
   ai_guard_gemini: boolean;
@@ -250,6 +251,7 @@ export const initialProfile: ProfileForm = {
   process_proxy: "Antigravity.exe",
   process_direct: "",
   full_tunnel_mode: false,
+  dns_only_mode: false,
   data_saver_enabled: true,
   ai_guard_openai: true,
   ai_guard_gemini: true,

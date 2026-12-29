@@ -416,22 +416,24 @@ fn validate_real_profile(profile: &ProfileInput) -> Result<(), String> {
     if !problems.is_empty() {
         return Err(problems.join("; "));
     }
-    let checked = [
-        ("warp_private_key", profile.warp_private_key.as_str()),
-        ("warp_ipv6", profile.warp_ipv6.as_str()),
-        ("warp_server", profile.warp_server.as_str()),
-        ("worker_server", profile.worker_server.as_str()),
-        ("worker_uuid", profile.worker_uuid.as_str()),
-        ("worker_domain", profile.worker_domain.as_str()),
-        ("proxy_ip", profile.proxy_ip.as_str()),
-        ("smart_dns_host", profile.smart_dns_host.as_str()),
-        ("clash_secret", profile.clash_secret.as_str()),
-        ("hotspot_user", profile.hotspot_user.as_str()),
-        ("hotspot_password", profile.hotspot_password.as_str()),
-    ];
-    for (name, value) in checked {
-        if value.contains('<') || value.contains('>') {
-            return Err(format!("поле {name} содержит плейсхолдер; укажите реальное значение"));
+    if !profile.dns_only_mode {
+        let checked = [
+            ("warp_private_key", profile.warp_private_key.as_str()),
+            ("warp_ipv6", profile.warp_ipv6.as_str()),
+            ("warp_server", profile.warp_server.as_str()),
+            ("worker_server", profile.worker_server.as_str()),
+            ("worker_uuid", profile.worker_uuid.as_str()),
+            ("worker_domain", profile.worker_domain.as_str()),
+            ("proxy_ip", profile.proxy_ip.as_str()),
+            ("smart_dns_host", profile.smart_dns_host.as_str()),
+            ("clash_secret", profile.clash_secret.as_str()),
+            ("hotspot_user", profile.hotspot_user.as_str()),
+            ("hotspot_password", profile.hotspot_password.as_str()),
+        ];
+        for (name, value) in checked {
+            if value.contains('<') || value.contains('>') {
+                return Err(format!("поле {name} содержит плейсхолдер; укажите реальное значение"));
+            }
         }
     }
     Ok(())
@@ -1057,7 +1059,17 @@ fn ensure_config_from_profile(state: &SidecarState) -> Result<(PathBuf, String),
     let profile: ProfileInput =
         serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
     validate_real_profile(&profile)?;
-    let (effective, active_label) = select_connect_channel(&profile);
+    let (effective, active_label) = if profile.dns_only_mode {
+        let host = if profile.smart_dns_host.trim().is_empty() {
+            "dns.comss.one"
+        } else {
+            profile.smart_dns_host.trim()
+        };
+        let label = format!("Только DNS • {host}");
+        (profile, label)
+    } else {
+        select_connect_channel(&profile)
+    };
     let mut config_text = config::generate_runtime_config(&effective)?;
     // Automatically pick free local ports if 10808/9090 are occupied (e.g. by another proxy like xray).
     let mixed_port = pick_free_local_port(10808, 10818, 10838);
@@ -2038,20 +2050,30 @@ async fn discover_quality_servers(
             .map(|(id, url)| (id.as_str(), url.as_str()))
             .collect();
         let (alive_nodes, fetched_count) =
-            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 16);
-        let alive_count = alive_nodes.len();
-        let (final_nodes, dirty_hosts) = if do_deep && !alive_nodes.is_empty() {
+            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 32);
+        let handshake_alive = if let Some(ref sb) = sidecar {
+            let workdir = sb
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(app_data_dir);
+            let scanned = servers::singbox_batch_delay_scan(sb, &workdir, &alive_nodes, 32);
+            if !scanned.is_empty() { scanned } else { alive_nodes }
+        } else {
+            alive_nodes
+        };
+        let alive_count = handshake_alive.len();
+        let (final_nodes, dirty_hosts) = if do_deep && !handshake_alive.is_empty() {
             if let Some(sb) = sidecar {
                 let workdir = sb
                     .parent()
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(app_data_dir);
-                servers::deep_vet_with_singbox(&sb, &workdir, &alive_nodes)?
+                servers::deep_vet_with_singbox(&sb, &workdir, &handshake_alive)?
             } else {
-                (alive_nodes, Vec::new())
+                (handshake_alive, Vec::new())
             }
         } else {
-            (alive_nodes, Vec::new())
+            (handshake_alive, Vec::new())
         };
         let quarantined_count = dirty_hosts.len();
         if !dirty_hosts.is_empty() {
@@ -2146,9 +2168,72 @@ async fn clean_dead_servers() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn set_routing_mode(state: State<'_, SidecarState>, mode: String) -> Result<String, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let label = match mode.as_str() {
+        "dns_only" => {
+            profile.dns_only_mode = true;
+            profile.full_tunnel_mode = false;
+            "Только DNS (без VPN)"
+        }
+        "full" => {
+            profile.dns_only_mode = false;
+            profile.full_tunnel_mode = true;
+            "Весь трафик (VPN)"
+        }
+        "smart" => {
+            profile.dns_only_mode = false;
+            profile.full_tunnel_mode = false;
+            "Умный VPN"
+        }
+        other => return Err(format!("Неизвестный режим: {other}")),
+    };
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+    if is_tunnel_running_now(state.inner()) {
+        if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+            if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let _ = service_reply("TUNNEL_STOP");
+            }
+        }
+        if let Ok(mut guard) = state.child.lock() {
+            let _ = stop_locked(&mut guard, state.inner());
+        }
+        let _ = do_toggle(state.inner())?;
+    }
+    Ok(format!("Режим: {label}"))
+}
+
+#[tauri::command]
 async fn quick_probe_tunnel(state: State<'_, SidecarState>) -> Result<serde_json::Value, String> {
     if !is_tunnel_running_now(state.inner()) {
         return Ok(serde_json::json!({ "ok": false, "latency_ms": -1, "exit_ip": null, "detail": "Туннель не запущен" }));
+    }
+    if let Ok(raw) = load_profile_raw() {
+        if let Ok(profile) = serde_json::from_str::<ProfileInput>(&raw) {
+            if profile.dns_only_mode {
+                let dns_host = if profile.smart_dns_host.trim().is_empty() {
+                    "dns.comss.one".to_string()
+                } else {
+                    profile.smart_dns_host.trim().to_string()
+                };
+                return tauri::async_runtime::spawn_blocking(move || {
+                    let ping = servers::probe_dns_rfc8484(&dns_host, None, None, None, 4000);
+                    serde_json::json!({
+                        "ok": ping.reachable,
+                        "latency_ms": ping.latency_ms,
+                        "exit_ip": format!("DNS: {}", ping.tag),
+                        "detail": if ping.reachable {
+                            format!("Только DNS работает • {}", ping.detail)
+                        } else {
+                            format!("DNS не отвечает: {}", ping.detail)
+                        },
+                    })
+                })
+                .await
+                .map_err(|e| format!("dns probe failed: {e}"));
+            }
+        }
     }
     let port = state.mixed_port.load(Ordering::Relaxed);
     let (user, pass) = resolve_proxy_credentials(None, None);
@@ -3837,6 +3922,7 @@ pub fn run() {
             vet_existing_servers,
             clean_dead_servers,
             quick_probe_tunnel,
+            set_routing_mode,
             get_quarantine,
             clear_quarantine,
             get_network_profiles,

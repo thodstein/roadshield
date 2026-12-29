@@ -44,6 +44,7 @@ export function HomeTab(props: {
   onSelectPreferred: (tag: string) => void;
   onSelectSmartDns: (host: string) => void;
   onApplyScenario: (id: "train" | "ai_pro" | "hotel" | "home") => void;
+  onSetRoutingMode: (mode: "dns_only" | "smart" | "full") => void;
   onPersistProfile: (next: ProfileForm, notice?: string) => void;
   onSetField: <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => void;
   onOpenTab: (tab: "servers" | "settings") => void;
@@ -145,9 +146,11 @@ export function HomeTab(props: {
             <p className="mt-0.5 text-[11px] text-rs-muted">
               {status.running
                 ? `${status.active_channel} • ${formatTimer(status.uptime_seconds)}`
-                : !profile.preferred_server_tag || profile.preferred_server_tag === "auto"
-                  ? `Авто urltest (${profile.custom_servers.length} узлов)`
-                  : `Выбран: ${profile.preferred_server_tag}`}
+                : profile.dns_only_mode
+                  ? `Только DNS: ${profile.smart_dns_host || "dns.comss.one"} (без VPN)`
+                  : !profile.preferred_server_tag || profile.preferred_server_tag === "auto"
+                    ? `Авто urltest (${profile.custom_servers.length} узлов)`
+                    : `Выбран: ${profile.preferred_server_tag}`}
             </p>
             {status.running && (
               <div className="mt-2 space-y-1">
@@ -349,23 +352,42 @@ export function HomeTab(props: {
           <div className="flex gap-1.5">
             <button
               type="button"
-              onClick={() => props.onPersistProfile({ ...profile, full_tunnel_mode: false }, "Режим: Умный (Поездка)")}
+              disabled={busy}
+              onClick={() => props.onSetRoutingMode("dns_only")}
               className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
-                !profile.full_tunnel_mode ? "bg-rs-accent text-slate-950" : "border border-rs-border bg-rs-elevated text-rs-muted"
+                profile.dns_only_mode ? "bg-rs-accent font-semibold text-slate-950" : "border border-rs-border bg-rs-elevated text-rs-muted"
               }`}
             >
-              Умный
+              Только DNS
             </button>
             <button
               type="button"
-              onClick={() => props.onPersistProfile({ ...profile, full_tunnel_mode: true }, "Режим: Весь трафик")}
+              disabled={busy}
+              onClick={() => props.onSetRoutingMode("smart")}
               className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
-                profile.full_tunnel_mode ? "bg-rs-accent text-slate-950" : "border border-rs-border bg-rs-elevated text-rs-muted"
+                !profile.dns_only_mode && !profile.full_tunnel_mode ? "bg-rs-accent font-semibold text-slate-950" : "border border-rs-border bg-rs-elevated text-rs-muted"
+              }`}
+            >
+              Умный VPN
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => props.onSetRoutingMode("full")}
+              className={`flex-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                !profile.dns_only_mode && profile.full_tunnel_mode ? "bg-rs-accent font-semibold text-slate-950" : "border border-rs-border bg-rs-elevated text-rs-muted"
               }`}
             >
               Весь трафик
             </button>
           </div>
+          <p className="text-[10px] text-rs-muted">
+            {profile.dns_only_mode
+              ? `Без VPN-туннеля: шифруется только DNS напрямую (${profile.smart_dns_host || "dns.comss.one"}).`
+              : profile.full_tunnel_mode
+                ? "Полный VPN: весь трафик через туннель."
+                : "Умный VPN: AI, Telegram, Dev и YouTube через VPN; .ru напрямую."}
+          </p>
           <label className="flex items-center justify-between text-[11px] text-rs-text">
             <span>Роуминг / Экономия (Data Saver)</span>
             <input

@@ -482,7 +482,6 @@ class RoadShieldVpnService :
             }
         }
         if (!hasV4) builder.addAddress("172.19.0.1", 30)
-        if (!hasV6) runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
         var hasV4Route = false
         var hasV6Route = false
         forEachRoute(options.inet4RouteAddress) { prefix ->
@@ -505,14 +504,22 @@ class RoadShieldVpnService :
                 hasV6Route = true
             }
         }
-        if (options.autoRoute && !hasV4Route) runCatching { builder.addRoute("0.0.0.0", 0) }
-        if (options.autoRoute && !hasV6Route) runCatching { builder.addRoute("::", 0) }
+        // Only add full default routes when sing-box did not specify selective routes (e.g. DNS_ONLY uses 172.19.0.2/32).
+        if (options.autoRoute && !hasV4Route && !hasV6Route) {
+            runCatching { builder.addRoute("0.0.0.0", 0) }
+            if (!hasV6) runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
+            runCatching { builder.addRoute("::", 0) }
+        } else if (!hasV6 && hasV6Route) {
+            runCatching { builder.addAddress("fdfe:dcba:9876::1", 126) }
+        }
         var dnsCount = 0
         forEachString(options.dnsServerAddress) { dns ->
             dnsCount++
             runCatching { builder.addDnsServer(dns) }
         }
-        if (dnsCount == 0) builder.addDnsServer("77.88.8.8")
+        if (dnsCount == 0) {
+            builder.addDnsServer(if (hasV4Route && !hasV6Route) "172.19.0.2" else "77.88.8.8")
+        }
         var allowedCount = 0
         forEachString(options.includePackage) { pkg ->
             if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) allowedCount++
