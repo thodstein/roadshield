@@ -38,6 +38,7 @@ class RoadShieldViewModel(
     val lastError = repository.lastError
     val logs = repository.logs
     val health = repository.health
+    val healthChecking = repository.healthChecking
     val claudeSafety = repository.claudeSafety
     val audit = repository.audit
     val snifferDomains = repository.snifferDomains
@@ -223,7 +224,9 @@ class RoadShieldViewModel(
 
     fun updateSmartDns(host: String) = repository.updateSmartDns(host)
 
-    fun probeAllSmartDns() = repository.probeAllSmartDns()
+    fun probeAllSmartDns() = repository.probeAllSmartDns(autoSelectBest = false)
+
+    fun selectBestSmartDns() = repository.probeAllSmartDns(autoSelectBest = true)
 
     fun registerWarp() = repository.registerWarp()
 

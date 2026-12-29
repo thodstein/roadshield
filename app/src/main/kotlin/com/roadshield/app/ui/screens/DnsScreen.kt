@@ -208,6 +208,14 @@ fun DnsScreen(
                         Text("Тест", fontSize = 12.sp)
                     }
                 }
+                OutlinedButton(
+                    onClick = { vm.selectBestSmartDns() },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().height(38.dp),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("Автовыбор лучшего DNS (приоритет AI ✓)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
 
@@ -291,6 +299,33 @@ fun DnsScreen(
                                         else -> RoadShieldRed
                                     },
                             )
+                            if (ping.detail.contains("AI ✓")) {
+                                Surface(
+                                    color = RoadShieldGreen.copy(alpha = 0.18f),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        "AI ✓",
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = RoadShieldGreen,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            } else if (ping.detail.contains("CL ✗")) {
+                                Surface(
+                                    color = RoadShieldYellow.copy(alpha = 0.2f),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        "CL ✗",
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = RoadShieldYellow,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
                         }
                         if (selected) {
                             Icon(

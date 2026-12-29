@@ -156,6 +156,9 @@ class RoadShieldRepository(
     private val _health = MutableStateFlow<List<ServiceCheckResult>>(emptyList())
     val health: StateFlow<List<ServiceCheckResult>> = _health
 
+    private val _healthChecking = MutableStateFlow(false)
+    val healthChecking: StateFlow<Boolean> = _healthChecking
+
     private val _claudeSafety = MutableStateFlow<ClaudeSafetyResult?>(null)
     val claudeSafety: StateFlow<ClaudeSafetyResult?> = _claudeSafety
 
@@ -295,7 +298,7 @@ class RoadShieldRepository(
                     kotlinx.coroutines.delay(2_200L)
                     if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
                         runCatching { quickProbeTunnelInternal() }
-                        if (!_profile.value.dataSaverEnabled) {
+                        if (_profile.value.routingMode != RoutingMode.DNS_ONLY) {
                             runCatching { refreshHealthInternal() }
                         }
                     }
@@ -686,6 +689,7 @@ class RoadShieldRepository(
             }
             logBuffer.append("sing-box runtime config generated (${configJson.length} bytes, channel=${selected.label})")
             recordCurrentNetworkProfile(effectiveProfile, selected.channel, selected.udpBlocked)
+            VpnRuntime.setActiveProxyPort(if (effectiveProfile.routingMode == RoutingMode.DNS_ONLY) null else effectiveProfile.hotspot.proxyPort)
             VpnRuntime.setState(ConnectionState.CONNECTING)
             // Only non-secret fields are needed by the service (split tunneling, hotspot/PAC settings).
             val profileJson = json.encodeToString(RoadShieldProfile.serializer(), sanitize(effectiveProfile))
@@ -907,20 +911,32 @@ class RoadShieldRepository(
     // Diagnostics: Traffic Light, Claude Safety, Heal, IP & DNS Audit, Sniffer
     // ---------------------------------------------------------------------
 
-    private fun buildHealthChecker(profile: RoadShieldProfile = _profile.value): ServiceHealthChecker =
-        ServiceHealthChecker(
+    private fun activeProxyPort(profile: RoadShieldProfile = _profile.value): Int =
+        VpnRuntime.activeProxyPort.value ?: profile.hotspot.proxyPort
+
+    private fun buildHealthChecker(profile: RoadShieldProfile = _profile.value): ServiceHealthChecker {
+        val useDirect =
+            profile.routingMode == RoutingMode.DNS_ONLY ||
+                VpnRuntime.state.value != ConnectionState.CONNECTED
+        return ServiceHealthChecker(
             probe =
                 OkHttpHttpProbe(
+                    proxyPort = activeProxyPort(profile),
                     proxyUser = profile.hotspot.username,
                     proxyPassword = profile.hotspot.password,
+                    direct = useDirect,
                 ),
         )
+    }
 
     fun refreshHealth() {
         scope.launch {
             _busy.value = true
             try {
-                refreshHealthInternal()
+                if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                    launch { runCatching { quickProbeTunnelInternal() } }
+                }
+                refreshHealthInternal(announce = true)
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Throwable) {
@@ -932,36 +948,55 @@ class RoadShieldRepository(
         }
     }
 
-    private suspend fun refreshHealthInternal() {
-        withContext(Dispatchers.IO) {
-            val checker = buildHealthChecker()
-            _health.value = checker.checkAll()
-            val safety = checker.checkClaudeSafety()
-            _claudeSafety.value = safety
-            if (!safety.safe && VpnRuntime.state.value == ConnectionState.CONNECTED) {
-                val httpStatus = safety.claude.httpStatus ?: safety.api.httpStatus
-                val reason =
-                    when {
-                        httpStatus == 403 -> QuarantineReason.HTTP_403
-                        httpStatus == 451 -> QuarantineReason.HTTP_451
-                        safety.claude.detail.contains("Challenge", ignoreCase = true) ||
-                            safety.api.detail.contains("Challenge", ignoreCase = true) -> QuarantineReason.CLOUDFLARE_CHALLENGE
-                        else -> null
+    private suspend fun refreshHealthInternal(announce: Boolean = false) {
+        _healthChecking.value = true
+        try {
+            withContext(Dispatchers.IO) {
+                val checker = buildHealthChecker()
+                val results =
+                    checker.checkAllStreaming { partial ->
+                        _health.value = partial
                     }
-                if (reason != null) {
-                    val profile = _profile.value
-                    val dirtyTarget =
-                        if (profile.claudeChannel == OutboundChannel.WARP) {
-                            "${profile.warp.server}:${profile.warp.serverPort}"
-                        } else {
-                            profile.worker.proxyIp
+                _health.value = results
+                val safety = checker.checkClaudeSafety()
+                _claudeSafety.value = safety
+                if (announce) {
+                    val ok = results.count { it.status == HealthStatus.GREEN }
+                    val modeLabel =
+                        when {
+                            _profile.value.routingMode == RoutingMode.DNS_ONLY -> "напрямую + DNS"
+                            VpnRuntime.state.value == ConnectionState.CONNECTED -> "через VPN"
+                            else -> "напрямую"
                         }
-                    if (dirtyTarget.isNotBlank()) {
-                        quarantineAddress(dirtyTarget, reason)
-                        log("quarantine: added $dirtyTarget (${reason.code}) for 24h")
+                    _message.value = "Светофор ($modeLabel): $ok/${results.size} доступно"
+                }
+                if (!safety.safe && VpnRuntime.state.value == ConnectionState.CONNECTED && _profile.value.routingMode != RoutingMode.DNS_ONLY) {
+                    val httpStatus = safety.claude.httpStatus ?: safety.api.httpStatus
+                    val reason =
+                        when {
+                            httpStatus == 403 -> QuarantineReason.HTTP_403
+                            httpStatus == 451 -> QuarantineReason.HTTP_451
+                            safety.claude.detail.contains("Challenge", ignoreCase = true) ||
+                                safety.api.detail.contains("Challenge", ignoreCase = true) -> QuarantineReason.CLOUDFLARE_CHALLENGE
+                            else -> null
+                        }
+                    if (reason != null) {
+                        val profile = _profile.value
+                        val dirtyTarget =
+                            if (profile.claudeChannel == OutboundChannel.WARP) {
+                                "${profile.warp.server}:${profile.warp.serverPort}"
+                            } else {
+                                profile.worker.proxyIp
+                            }
+                        if (dirtyTarget.isNotBlank()) {
+                            quarantineAddress(dirtyTarget, reason)
+                            log("quarantine: added $dirtyTarget (${reason.code}) for 24h")
+                        }
                     }
                 }
             }
+        } finally {
+            _healthChecking.value = false
         }
     }
 
@@ -1028,6 +1063,7 @@ class RoadShieldRepository(
                 val current = _profile.value
                 val client: AuditHttpClient =
                     OkHttpAuditHttpClient(
+                        proxyPort = activeProxyPort(current),
                         proxyUser = current.hotspot.username,
                         proxyPassword = current.hotspot.password,
                     )
@@ -1097,21 +1133,13 @@ class RoadShieldRepository(
     private val _smartDnsPings = MutableStateFlow<Map<String, ServerProbeStatus>>(emptyMap())
     val smartDnsPings: StateFlow<Map<String, ServerProbeStatus>> = _smartDnsPings
 
-    /** Real RFC 8484 DoH POST + DoT TLS probe of all curated DNS presets. */
-    fun probeAllSmartDns() {
+    /** Real RFC 8484 DoH POST + RFC 7858 DoT TLS:853 probe with live AI-unblock detection. */
+    fun probeAllSmartDns(autoSelectBest: Boolean = false) {
         scope.launch {
             _busy.value = true
             try {
                 val results =
                     withContext(Dispatchers.IO) {
-                        val query =
-                            byteArrayOf(
-                                0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
-                                'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
-                                3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0,
-                                0x00, 0x01, 0x00, 0x01,
-                            )
                         val client =
                             OkHttpClient
                                 .Builder()
@@ -1123,14 +1151,13 @@ class RoadShieldRepository(
                             CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.map { preset ->
                                 async {
                                     val host = preset.host.trim()
-                                    val started = System.nanoTime()
                                     val status =
                                         when {
                                             host.startsWith("tls://", true) -> {
                                                 val rest = host.removePrefix("tls://").substringBefore('/')
                                                 val h = rest.substringBefore(':')
                                                 val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
-                                                probeTcpHost(h, p, 3000).copy(tag = host)
+                                                probeDotWithAiCheck(host, h, p)
                                             }
                                             host.startsWith("quic://", true) -> {
                                                 val rest = host.removePrefix("quic://").substringBefore('/')
@@ -1138,37 +1165,7 @@ class RoadShieldRepository(
                                                 val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
                                                 probeUdpQuic(h, p, 3000).copy(tag = host)
                                             }
-                                            else -> {
-                                                val url = com.roadshield.core.network.model.SmartDnsConfig(host).dohUrl
-                                                runCatching {
-                                                    val body = query.toRequestBody(mediaType)
-                                                    val req =
-                                                        Request
-                                                            .Builder()
-                                                            .url(url)
-                                                            .header("Accept", "application/dns-message")
-                                                            .post(body)
-                                                            .build()
-                                                    client.newCall(req).execute().use { resp ->
-                                                        val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-                                                        val bytes = resp.body?.bytes() ?: ByteArray(0)
-                                                        val valid =
-                                                            resp.isSuccessful &&
-                                                                bytes.size >= 12 &&
-                                                                bytes[0] == 0x42.toByte() &&
-                                                                bytes[1] == 0x42.toByte() &&
-                                                                (bytes[3].toInt() and 0x0F) == 0
-                                                        ServerProbeStatus(
-                                                            tag = host,
-                                                            reachable = valid,
-                                                            latencyMs = if (valid) ms else -1L,
-                                                            detail = if (valid) "$ms мс (DoH)" else "HTTP ${resp.code}",
-                                                        )
-                                                    }
-                                                }.getOrElse {
-                                                    ServerProbeStatus(tag = host, reachable = false, latencyMs = -1L, detail = "таймаут")
-                                                }
-                                            }
+                                            else -> probeDohWithAiCheck(client, mediaType, host)
                                         }
                                     host to status
                                 }
@@ -1176,16 +1173,231 @@ class RoadShieldRepository(
                         }
                     }
                 _smartDnsPings.value = results
-                val best = results.values.filter { it.reachable }.minByOrNull { it.latencyMs }
-                _message.value =
-                    if (best != null) {
-                        "Проверено ${results.values.count { it.reachable }}/${results.size} DNS. Быстрый: ${best.tag} (${best.latencyMs} мс)"
-                    } else {
-                        "DNS-серверы не ответили (проверьте интернет)"
-                    }
+                val reachable = results.values.filter { it.reachable }
+                val bestAi = reachable.filter { it.detail.contains("AI ✓") }.minByOrNull { it.latencyMs }
+                val bestFast = reachable.minByOrNull { it.latencyMs }
+                val chosen = bestAi ?: bestFast
+                if (autoSelectBest && chosen != null) {
+                    updateSmartDns(chosen.tag)
+                    val title =
+                        CleanServerCatalog.CLEAN_SMART_DNS_PRESETS
+                            .firstOrNull { it.host.equals(chosen.tag, true) }
+                            ?.title ?: chosen.tag
+                    _message.value = "Выбран лучший DNS: $title (${chosen.detail})"
+                } else {
+                    _message.value =
+                        if (chosen != null) {
+                            "Проверено ${reachable.size}/${results.size} DNS. Лучший: ${chosen.tag} (${chosen.detail})"
+                        } else {
+                            "DNS-серверы не ответили (проверьте интернет)"
+                        }
+                }
             } finally {
                 _busy.value = false
             }
+        }
+    }
+
+    private fun buildDnsAQuery(domain: String, txId: Int = 0x4242): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write((txId shr 8) and 0xFF)
+        out.write(txId and 0xFF)
+        out.write(byteArrayOf(0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+        domain.split('.').forEach { label ->
+            val b = label.toByteArray(Charsets.US_ASCII)
+            out.write(b.size and 0xFF)
+            out.write(b)
+        }
+        out.write(byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01))
+        return out.toByteArray()
+    }
+
+    private fun parseFirstARecord(bytes: ByteArray): String? {
+        if (bytes.size < 12) return null
+        val ancount = ((bytes[6].toInt() and 0xFF) shl 8) or (bytes[7].toInt() and 0xFF)
+        if (ancount <= 0) return null
+        var off = 12
+        while (off < bytes.size && bytes[off].toInt() != 0) {
+            val len = bytes[off].toInt() and 0xFF
+            if ((len and 0xC0) == 0xC0) {
+                off += 2
+                break
+            }
+            off += 1 + len
+        }
+        if (off < bytes.size && bytes[off].toInt() == 0) off += 1
+        off += 4 // qtype + qclass
+        for (i in 0 until ancount) {
+            if (off + 10 > bytes.size) break
+            val b = bytes[off].toInt() and 0xFF
+            if ((b and 0xC0) == 0xC0) {
+                off += 2
+            } else {
+                while (off < bytes.size && bytes[off].toInt() != 0) {
+                    off += 1 + (bytes[off].toInt() and 0xFF)
+                }
+                off += 1
+            }
+            if (off + 10 > bytes.size) break
+            val type = ((bytes[off].toInt() and 0xFF) shl 8) or (bytes[off + 1].toInt() and 0xFF)
+            val rdlen = ((bytes[off + 8].toInt() and 0xFF) shl 8) or (bytes[off + 9].toInt() and 0xFF)
+            off += 10
+            if (type == 1 && rdlen == 4 && off + 4 <= bytes.size) {
+                return "${bytes[off].toInt() and 0xFF}.${bytes[off + 1].toInt() and 0xFF}.${bytes[off + 2].toInt() and 0xFF}.${bytes[off + 3].toInt() and 0xFF}"
+            }
+            off += rdlen
+        }
+        return null
+    }
+
+    private fun isLikelyProxiedAiIp(
+        domain: String,
+        ip: String?,
+    ): Boolean {
+        if (ip.isNullOrBlank() || ip == "0.0.0.0") return false
+        return when (domain) {
+            "claude.ai" -> !ip.startsWith("160.79.104.")
+            "gemini.google.com" -> !ip.startsWith("142.251.") && !ip.startsWith("142.250.") && !ip.startsWith("172.217.")
+            else ->
+                !ip.startsWith("172.64.") &&
+                    !ip.startsWith("104.18.") &&
+                    !ip.startsWith("8.47.69.") &&
+                    !ip.startsWith("8.6.112.")
+        }
+    }
+
+    private fun formatDnsProbeDetail(
+        ms: Long,
+        proto: String,
+        claudeIp: String?,
+        aiProxied: Boolean,
+    ): String =
+        when {
+            claudeIp == "0.0.0.0" -> "$ms мс ($proto) • CL ✗"
+            aiProxied -> "$ms мс ($proto) • AI ✓"
+            else -> "$ms мс ($proto)"
+        }
+
+    private fun probeDotWithAiCheck(
+        tag: String,
+        host: String,
+        port: Int,
+    ): ServerProbeStatus =
+        runCatching {
+            val started = System.nanoTime()
+            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            val raw = java.net.Socket()
+            raw.connect(java.net.InetSocketAddress(host, port), 3500)
+            raw.soTimeout = 3500
+            val ssl = factory.createSocket(raw, host, port, true) as javax.net.ssl.SSLSocket
+            ssl.use { sock ->
+                sock.startHandshake()
+                val out = sock.getOutputStream()
+                val inp = sock.getInputStream()
+
+                fun query(domain: String, txId: Int): Pair<Boolean, String?> {
+                    val q = buildDnsAQuery(domain, txId)
+                    out.write((q.size shr 8) and 0xFF)
+                    out.write(q.size and 0xFF)
+                    out.write(q)
+                    out.flush()
+                    val hi = inp.read()
+                    val lo = inp.read()
+                    if (hi < 0 || lo < 0) return false to null
+                    val len = (hi shl 8) or lo
+                    if (len < 12 || len > 4096) return false to null
+                    val resp = ByteArray(len)
+                    var read = 0
+                    while (read < len) {
+                        val n = inp.read(resp, read, len - read)
+                        if (n <= 0) return false to null
+                        read += n
+                    }
+                    val ok = (resp[3].toInt() and 0x0F) == 0
+                    return ok to parseFirstARecord(resp)
+                }
+
+                val (cgOk, cgIp) = query("chatgpt.com", 0x4242)
+                val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                if (!cgOk) {
+                    return@runCatching ServerProbeStatus(tag = tag, reachable = false, latencyMs = -1L, detail = "DoT ошибка")
+                }
+                val clIp = runCatching { query("claude.ai", 0x4243).second }.getOrNull()
+                val gmIp = runCatching { query("gemini.google.com", 0x4244).second }.getOrNull()
+                val aiProxied =
+                    isLikelyProxiedAiIp("chatgpt.com", cgIp) ||
+                        isLikelyProxiedAiIp("claude.ai", clIp) ||
+                        isLikelyProxiedAiIp("gemini.google.com", gmIp)
+                ServerProbeStatus(
+                    tag = tag,
+                    reachable = true,
+                    latencyMs = ms,
+                    detail = formatDnsProbeDetail(ms, "DoT", clIp, aiProxied),
+                )
+            }
+        }.getOrElse {
+            probeTcpHost(host, port, 2500).let { tcp ->
+                if (tcp.reachable) {
+                    tcp.copy(tag = tag, detail = "${tcp.latencyMs} мс (DoT TCP)")
+                } else {
+                    ServerProbeStatus(tag = tag, reachable = false, latencyMs = -1L, detail = "таймаут")
+                }
+            }
+        }
+
+    private fun probeDohWithAiCheck(
+        client: OkHttpClient,
+        mediaType: okhttp3.MediaType,
+        host: String,
+    ): ServerProbeStatus {
+        val url = com.roadshield.core.network.model.SmartDnsConfig(host).dohUrl
+        val started = System.nanoTime()
+
+        fun queryDoh(domain: String, txId: Int): Pair<Int, String?> {
+            val body = buildDnsAQuery(domain, txId).toRequestBody(mediaType)
+            val req =
+                Request
+                    .Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-message")
+                    .post(body)
+                    .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return resp.code to null
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                val valid =
+                    bytes.size >= 12 &&
+                        bytes[0] == ((txId shr 8) and 0xFF).toByte() &&
+                        bytes[1] == (txId and 0xFF).toByte() &&
+                        (bytes[3].toInt() and 0x0F) == 0
+                return if (valid) 200 to parseFirstARecord(bytes) else resp.code to null
+            }
+        }
+
+        return runCatching {
+            val (code, cgIp) = queryDoh("chatgpt.com", 0x4242)
+            val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+            if (code == 505) {
+                val h = host.removePrefix("https://").removePrefix("http://").substringBefore('/').substringBefore(':')
+                return@runCatching probeTcpHost(h, 443, 2500).copy(tag = host, detail = "$ms мс (HTTP/2 DoH)")
+            }
+            if (code != 200) {
+                return@runCatching ServerProbeStatus(tag = host, reachable = false, latencyMs = -1L, detail = "HTTP $code")
+            }
+            val clIp = runCatching { queryDoh("claude.ai", 0x4243).second }.getOrNull()
+            val gmIp = runCatching { queryDoh("gemini.google.com", 0x4244).second }.getOrNull()
+            val aiProxied =
+                isLikelyProxiedAiIp("chatgpt.com", cgIp) ||
+                    isLikelyProxiedAiIp("claude.ai", clIp) ||
+                    isLikelyProxiedAiIp("gemini.google.com", gmIp)
+            ServerProbeStatus(
+                tag = host,
+                reachable = true,
+                latencyMs = ms,
+                detail = formatDnsProbeDetail(ms, "DoH", clIp, aiProxied),
+            )
+        }.getOrElse {
+            ServerProbeStatus(tag = host, reachable = false, latencyMs = -1L, detail = "таймаут")
         }
     }
 
@@ -1253,7 +1465,7 @@ class RoadShieldRepository(
                         val proxyClient =
                             OkHttpClient
                                 .Builder()
-                                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", current.hotspot.proxyPort)))
+                                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current))))
                                 .proxyAuthenticator { _, response ->
                                     response.request
                                         .newBuilder()
@@ -2179,25 +2391,34 @@ class RoadShieldRepository(
     private suspend fun quickProbeTunnelInternal() {
         val current = _profile.value
         if (current.routingMode == RoutingMode.DNS_ONLY) {
-            val host = current.smartDns.dohHost.ifBlank { "dns.comss.one" }
+            val host = current.smartDns.dohHost.ifBlank { "tls://dns.malw.link:853" }.trim()
             val result =
                 withContext(Dispatchers.IO) {
-                    val query =
-                        byteArrayOf(
-                            0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                            7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
-                            'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
-                            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0,
-                            0x00, 0x01, 0x00, 0x01,
-                        )
-                    runCatching {
-                        val url = com.roadshield.core.network.model.SmartDnsConfig(host).dohUrl
-                        val client = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).readTimeout(4, TimeUnit.SECONDS).build()
-                        val req = Request.Builder().url(url).header("Accept", "application/dns-message").post(query.toRequestBody("application/dns-message".toMediaType())).build()
-                        client.newCall(req).execute().use { resp ->
-                            (resp.isSuccessful) to "DNS: $host"
+                    val status =
+                        when {
+                            host.startsWith("tls://", true) -> {
+                                val rest = host.removePrefix("tls://").substringBefore('/')
+                                val h = rest.substringBefore(':')
+                                val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                                probeDotWithAiCheck(host, h, p)
+                            }
+                            host.startsWith("quic://", true) -> {
+                                val rest = host.removePrefix("quic://").substringBefore('/')
+                                val h = rest.substringBefore(':')
+                                val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                                probeUdpQuic(h, p, 3000).copy(tag = host)
+                            }
+                            else -> {
+                                val client =
+                                    OkHttpClient
+                                        .Builder()
+                                        .connectTimeout(3, TimeUnit.SECONDS)
+                                        .readTimeout(4, TimeUnit.SECONDS)
+                                        .build()
+                                probeDohWithAiCheck(client, "application/dns-message".toMediaType(), host)
+                            }
                         }
-                    }.getOrDefault(false to null)
+                    status.reachable to "DNS: $host"
                 }
             VpnRuntime.setTunnelProbeResult(result.first, result.second)
             return
@@ -2205,7 +2426,7 @@ class RoadShieldRepository(
         val result =
             withContext(Dispatchers.IO) {
                 runCatching {
-                    val proxy = java.net.Proxy(java.net.Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", current.hotspot.proxyPort))
+                    val proxy = java.net.Proxy(java.net.Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", activeProxyPort(current)))
                     val client =
                         OkHttpClient
                             .Builder()
@@ -2709,7 +2930,7 @@ class RoadShieldRepository(
                 val tunnelClient =
                     OkHttpClient
                         .Builder()
-                        .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", current.hotspot.proxyPort)))
+                        .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current))))
                         .proxyAuthenticator { _, response ->
                             response.request
                                 .newBuilder()

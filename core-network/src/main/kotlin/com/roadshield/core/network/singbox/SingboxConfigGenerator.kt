@@ -119,6 +119,20 @@ class SingboxConfigGenerator(
                 }
                 put("domain_resolver", "dns-bootstrap")
             }
+        val fallbackHost =
+            if (dnsUrl.contains("malw.link", ignoreCase = true)) {
+                "tls://dns.comss.one:853"
+            } else {
+                "tls://dns.malw.link:853"
+            }
+        val fallbackDns =
+            buildJsonObject {
+                put("tag", "dns-proxy-fallback")
+                put("type", "tls")
+                put("server", fallbackHost.removePrefix("tls://").substringBefore(':'))
+                put("server_port", 853)
+                put("domain_resolver", "dns-bootstrap")
+            }
         return buildJsonObject {
             putJsonObject("log") {
                 put("level", "info")
@@ -133,6 +147,7 @@ class SingboxConfigGenerator(
             putJsonObject("dns") {
                 putJsonArray("servers") {
                     add(primaryDns)
+                    add(fallbackDns)
                     add(
                         buildJsonObject {
                             put("type", "udp")
@@ -220,7 +235,7 @@ class SingboxConfigGenerator(
                 }
             }
             put("dns", buildRuntimeDns(profile))
-            put("inbounds", buildInbounds(profile))
+            put("inbounds", buildRuntimeInbounds(profile))
             put("outbounds", buildRuntimeOutbounds(profile))
             put("route", buildRuntimeRoute(profile))
         }
@@ -890,6 +905,7 @@ class SingboxConfigGenerator(
                 put("server_name", worker.domain)
                 if (tlsFragment) {
                     put("fragment", true)
+                    put("record_fragment", true)
                     put("fragment_fallback_delay", "500ms")
                 }
                 putJsonObject("utls") {
@@ -955,6 +971,7 @@ class SingboxConfigGenerator(
                         put("server_name", sniHost)
                         if (tlsFragment) {
                             put("fragment", true)
+                            put("record_fragment", true)
                             put("fragment_fallback_delay", "500ms")
                         }
                         putJsonObject("utls") {
@@ -1025,6 +1042,7 @@ class SingboxConfigGenerator(
                         put("server_name", node.sni.ifBlank { node.server })
                         if (tlsFragment) {
                             put("fragment", true)
+                            put("record_fragment", true)
                             put("fragment_fallback_delay", "500ms")
                         }
                         putJsonObject("utls") {
@@ -1226,6 +1244,46 @@ class SingboxConfigGenerator(
             put("final", "dns-direct")
             put("strategy", "prefer_ipv4")
             put("independent_cache", true)
+        }
+
+    /**
+     * Runtime inbounds always expose a local authenticated mixed proxy so the in-app Traffic Light,
+     * IP/DNS Audit, Speedtest, and quick tunnel probe work even when LAN hotspot sharing is off.
+     */
+    private fun buildRuntimeInbounds(profile: RoadShieldProfile): JsonArray =
+        buildJsonArray {
+            add(
+                buildJsonObject {
+                    put("type", "tun")
+                    put("tag", "tun-in")
+                    put("interface_name", "RoadShield-TUN")
+                    putJsonArray("address") {
+                        add("172.19.0.1/30")
+                        add("fdfe:dcba:9876::1/126")
+                    }
+                    put("mtu", 1280)
+                    put("auto_route", true)
+                    put("strict_route", true)
+                    put("stack", "system")
+                },
+            )
+            add(
+                buildJsonObject {
+                    put("type", "mixed")
+                    put("tag", "mixed-lan-in")
+                    put("listen", if (profile.hotspotEnabled) "0.0.0.0" else "127.0.0.1")
+                    put("listen_port", profile.hotspot.proxyPort)
+                    putJsonArray("users") {
+                        add(
+                            buildJsonObject {
+                                put("username", profile.hotspot.username)
+                                put("password", profile.hotspot.password)
+                            },
+                        )
+                    }
+                    put("set_system_proxy", false)
+                },
+            )
         }
 
     private fun buildInbounds(profile: RoadShieldProfile): JsonArray =

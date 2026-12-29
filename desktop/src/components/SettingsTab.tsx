@@ -42,6 +42,7 @@ export function SettingsTab(props: {
   onRegisterWarp: () => void;
   onSetHotkey: (shortcut: string) => void;
   onRunDnsProbe: () => void;
+  onAutoSelectBestDns: () => void;
   onSelectSmartDns: (host: string) => void;
   onSetSystemProxy: (mode: "Pac" | "Full" | "EnvOnly" | "Clear") => void;
   onCopyPac: () => void;
@@ -258,11 +259,16 @@ export function SettingsTab(props: {
 
       <div className="rs-grid-wide">
         <section className="rs-card space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-1">
             <h2 className="text-xs font-semibold text-rs-text">Smart DNS (DoH / DoT / DoQ)</h2>
-            <button type="button" onClick={props.onRunDnsProbe} disabled={busy} className="rs-btn py-0.5 text-[10px]">
-              Пинг DNS
-            </button>
+            <div className="flex gap-1">
+              <button type="button" onClick={props.onAutoSelectBestDns} disabled={busy} className="rs-btn-primary py-0.5 text-[10px]">
+                Лучший DNS
+              </button>
+              <button type="button" onClick={props.onRunDnsProbe} disabled={busy} className="rs-btn py-0.5 text-[10px]">
+                Пинг DNS
+              </button>
+            </div>
           </div>
           <div className="flex flex-wrap gap-1">
             {catalog.smart_dns.map((dns) => {

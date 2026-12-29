@@ -85,22 +85,27 @@ class OkHttpHttpProbe(
     proxyPort: Int = 10808,
     proxyUser: String? = null,
     proxyPassword: String? = null,
+    direct: Boolean = false,
 ) : HttpProbe {
     private val baseClient: OkHttpClient =
         OkHttpClient
             .Builder()
-            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort)))
-            .proxyAuthenticator { _, response ->
-                if (proxyUser != null && proxyPassword != null) {
-                    response.request
-                        .newBuilder()
-                        .header("Proxy-Authorization", Credentials.basic(proxyUser, proxyPassword))
-                        .build()
-                } else {
-                    null
+            .apply {
+                if (!direct) {
+                    proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost, proxyPort)))
+                    proxyAuthenticator { _, response ->
+                        if (proxyUser != null && proxyPassword != null) {
+                            response.request
+                                .newBuilder()
+                                .header("Proxy-Authorization", Credentials.basic(proxyUser, proxyPassword))
+                                .build()
+                        } else {
+                            null
+                        }
+                    }
                 }
-            }.connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            }.connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
             .followRedirects(false)
             .retryOnConnectionFailure(false)
             .build()
@@ -119,7 +124,7 @@ class OkHttpHttpProbe(
             Request
                 .Builder()
                 .url(url)
-                .header("User-Agent", "RoadShield/1.2.1 (health check)")
+                .header("User-Agent", "RoadShield/2.3.0 (health check)")
                 .header("Accept", "text/html,application/json")
                 .method(method, null)
                 .build()
@@ -165,6 +170,25 @@ class ServiceHealthChecker(
                 .map { service ->
                     async(Dispatchers.IO) { check(service) }
                 }.awaitAll()
+        }
+
+    /** Parallel health check that emits partial ordered snapshots as each service completes. */
+    fun checkAllStreaming(onSnapshot: (List<ServiceCheckResult>) -> Unit): List<ServiceCheckResult> =
+        runBlocking {
+            val lock = Any()
+            val results = java.util.concurrent.ConcurrentHashMap<TargetService, ServiceCheckResult>()
+            val order = TargetService.entries
+            order
+                .map { service ->
+                    async(Dispatchers.IO) {
+                        val res = check(service)
+                        results[service] = res
+                        val snapshot = synchronized(lock) { order.mapNotNull { results[it] } }
+                        onSnapshot(snapshot)
+                        res
+                    }
+                }.awaitAll()
+            order.mapNotNull { results[it] }
         }
 
     /** Extended Claude check: claude.ai + api.anthropic.com, fail-closed on 403/451/challenge. */

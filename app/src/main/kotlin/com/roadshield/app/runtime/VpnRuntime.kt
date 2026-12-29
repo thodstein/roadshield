@@ -36,6 +36,9 @@ object VpnRuntime {
     private val _tunnelExitIp = MutableStateFlow<String?>(null)
     val tunnelExitIp: StateFlow<String?> = _tunnelExitIp
 
+    private val _activeProxyPort = MutableStateFlow<Int?>(null)
+    val activeProxyPort: StateFlow<Int?> = _activeProxyPort
+
     private val _uploadBytes = MutableStateFlow(0L)
     val uploadBytes: StateFlow<Long> = _uploadBytes
 
@@ -65,7 +68,12 @@ object VpnRuntime {
             _activeLatencyMs.value = null
             _tunnelVerified.value = null
             _tunnelExitIp.value = null
+            _activeProxyPort.value = null
         }
+    }
+
+    fun setActiveProxyPort(port: Int?) {
+        _activeProxyPort.value = port
     }
 
     fun setTunnelProbeResult(
@@ -93,6 +101,7 @@ object VpnRuntime {
             _activeLatencyMs.value = null
             _tunnelVerified.value = null
             _tunnelExitIp.value = null
+            _activeProxyPort.value = null
         }
     }
 

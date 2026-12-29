@@ -93,6 +93,7 @@ fun DashboardScreen(
     val uploadSpeed by vm.uploadSpeedBps.collectAsState()
     val downloadSpeed by vm.downloadSpeedBps.collectAsState()
     val health by vm.health.collectAsState()
+    val healthChecking by vm.healthChecking.collectAsState()
     val claudeSafety by vm.claudeSafety.collectAsState()
     val audit by vm.audit.collectAsState()
     val message by vm.message.collectAsState()
@@ -468,19 +469,26 @@ fun DashboardScreen(
                         onClick = {
                             if (isDnsOnly) {
                                 vm.probeAllSmartDns()
-                                onOpenDns()
+                                vm.refreshHealth()
                             } else {
                                 vm.refreshHealth()
                                 vm.runAudit()
                             }
                         },
-                        enabled = !busy,
+                        enabled = !busy && !healthChecking,
                         modifier = Modifier.weight(1f).height(42.dp),
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text(if (isDnsOnly) "Тест DNS" else "Проверить", fontSize = 12.sp)
+                        Text(
+                            when {
+                                healthChecking -> "Проверка…"
+                                isDnsOnly -> "Проверить DNS"
+                                else -> "Проверить"
+                            },
+                            fontSize = 12.sp,
+                        )
                     }
                 }
 
@@ -569,16 +577,20 @@ fun DashboardScreen(
             }
         }
 
-        // Compact 2x3 Service Health Grid
-        if (health.isNotEmpty() || !isDnsOnly) {
-            RsCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Доступность сервисов", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        // Compact 2x3 Service Health Grid (always visible; updates progressively)
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (healthChecking) "Доступность сервисов • проверка…" else "Доступность сервисов",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (health.isNotEmpty()) {
                             val ok = health.count { it.status == HealthStatus.GREEN }
                             Text(
@@ -588,51 +600,62 @@ fun DashboardScreen(
                                 color = if (ok >= 5) RoadShieldGreen else if (ok > 0) RoadShieldYellow else RoadShieldRed,
                             )
                         }
+                        TextButton(
+                            onClick = { vm.refreshHealth() },
+                            enabled = !busy && !healthChecking,
+                        ) {
+                            Text(if (healthChecking) "…" else "Обновить", fontSize = 11.sp)
+                        }
                     }
-                    if (health.isEmpty()) {
-                        Text(
-                            "Нажмите «Проверить» выше, чтобы увидеть реальную задержку Telegram, Claude, ChatGPT, Gemini, HF и YouTube.",
-                            fontSize = 11.sp,
-                            color = RoadShieldMuted,
-                        )
-                    } else {
-                        health.chunked(2).forEach { pair ->
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                pair.forEach { item ->
-                                    val dot =
-                                        when (item.status) {
-                                            HealthStatus.GREEN -> RoadShieldGreen
-                                            HealthStatus.YELLOW -> RoadShieldYellow
-                                            HealthStatus.RED -> RoadShieldRed
-                                        }
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.weight(1f),
+                }
+                if (health.isEmpty()) {
+                    Text(
+                        if (healthChecking) {
+                            "Проверяем Telegram, Claude, ChatGPT, Gemini, HF и YouTube…"
+                        } else {
+                            "Нажмите «Обновить» или «Проверить», чтобы увидеть реальную задержку сервисов."
+                        },
+                        fontSize = 11.sp,
+                        color = RoadShieldMuted,
+                    )
+                } else {
+                    health.chunked(2).forEach { pair ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEach { item ->
+                                val dot =
+                                    when (item.status) {
+                                        HealthStatus.GREEN -> RoadShieldGreen
+                                        HealthStatus.YELLOW -> RoadShieldYellow
+                                        HealthStatus.RED -> RoadShieldRed
+                                    }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
-                                            Column(Modifier.weight(1f)) {
-                                                Text(item.service.title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Text(
-                                                    if (item.latencyMs >= 0) "${item.latencyMs} мс" else "недост.",
-                                                    fontSize = 10.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    color = RoadShieldMuted,
-                                                )
-                                            }
+                                        Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(item.service.title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                if (item.latencyMs >= 0) "${item.latencyMs} мс" else "недост.",
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = RoadShieldMuted,
+                                            )
                                         }
                                     }
                                 }
-                                if (pair.size == 1) Spacer(Modifier.weight(1f))
                             }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
-                    claudeSafety?.let { safety ->
+                }
+                claudeSafety?.let { safety ->
                         if (!safety.safe) {
                             Surface(
                                 color = RoadShieldRed.copy(alpha = 0.14f),
@@ -657,7 +680,6 @@ fun DashboardScreen(
                             }
                         }
                     }
-                }
             }
         }
 

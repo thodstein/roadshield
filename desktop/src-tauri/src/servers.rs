@@ -349,14 +349,49 @@ pub const CLEAN_CLOUDFLARE_EDGE_IPS: &[&str] = &[
 
 pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
     SmartDnsPreset {
+        host: "tls://dns.malw.link:853",
+        title: "Malw.link AI+SNI (DoT:853)",
+        description: "Проксирует ChatGPT/Claude/Gemini/Notion/Spotify без VPN (проверено 200/302)",
+    },
+    SmartDnsPreset {
         host: "dns.comss.one",
         title: "Comss AI Unblock",
-        description: "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare",
+        description: "Быстрый DoH без Cloudflare (HTTP/2 200)",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.comss.one:853",
+        title: "Comss.one DoT (TLS:853)",
+        description: "Зашифрованный DoT Comss (~380 мс из РФ)",
+    },
+    SmartDnsPreset {
+        host: "xbox-dns.ru",
+        title: "Xbox DNS (Gemini/Xbox)",
+        description: "Проксирует Gemini и Xbox Live (внимание: claude.ai → 0.0.0.0)",
+    },
+    SmartDnsPreset {
+        host: "tls://xbox-dns.ru:853",
+        title: "Xbox DNS DoT (TLS:853)",
+        description: "DoT для Xbox Live и Gemini (без Claude)",
+    },
+    SmartDnsPreset {
+        host: "doh.libredns.gr/noads",
+        title: "LibreDNS AdBlock (EU)",
+        description: "Сверхбыстрый европейский DoH без рекламы (~194 мс)",
+    },
+    SmartDnsPreset {
+        host: "dns.malw.link",
+        title: "Malw.link AI+SNI (DoH)",
+        description: "HTTP/2 DoH + SNI-прокси для AI, Notion и Spotify",
     },
     SmartDnsPreset {
         host: "freedns.controld.com",
         title: "Control D (Чистый)",
         description: "Независимый канадский DoH без логов (HTTP/2 200)",
+    },
+    SmartDnsPreset {
+        host: "sky.rethinkdns.com",
+        title: "RethinkDNS",
+        description: "Открытый DoH с низкой задержкой (HTTP 200)",
     },
     SmartDnsPreset {
         host: "dns.quad9.net",
@@ -392,6 +427,16 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
         host: "doh.dns.sb",
         title: "DNS.SB (Европа)",
         description: "Независимый европейский zero-log DoH (проверен HTTP/2 200)",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.sb:853",
+        title: "DNS.SB DoT (TLS:853)",
+        description: "Зашифрованный европейский DoT без логов",
+    },
+    SmartDnsPreset {
+        host: "dns.brahma.world",
+        title: "Brahma World DoH",
+        description: "Независимый публичный DoH (HTTP 200)",
     },
     SmartDnsPreset {
         host: "dns.google",
@@ -450,6 +495,14 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         protocols: "TROJAN",
     },
     SubscriptionSourcePreset {
+        id: "flarefeed-trojan",
+        name: "FlareFeed Trojan (40)",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/trojan.txt",
+        description: "Компактный свежий пул из 40 Trojan TLS узлов",
+        protocols: "TROJAN",
+    },
+    SubscriptionSourcePreset {
         id: "flarefeed-ru",
         name: "FlareFeed RU (топ компакт)",
         region: "RU-CHK",
@@ -464,6 +517,22 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/fastest.txt",
         description: "Отсортированный по задержке топ-100 (Reality / Hy2 / Trojan)",
         protocols: "REALITY / HY2 / TROJAN",
+    },
+    SubscriptionSourcePreset {
+        id: "flarefeed-top500",
+        name: "FlareFeed Top-500 (Reality)",
+        region: "MULTI",
+        url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/Top500.txt",
+        description: "248 проверенных узлов (221 Reality, 4 Hy2, 7 Trojan)",
+        protocols: "REALITY / HY2 / TROJAN",
+    },
+    SubscriptionSourcePreset {
+        id: "aviamasters-verified",
+        name: "AviaMasters Verified (438)",
+        region: "RU-2H",
+        url: "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
+        description: "438 проверенных из РФ узлов (112 Reality, 14 Trojan, 2 Hy2)",
+        protocols: "REALITY / TROJAN / HY2",
     },
     SubscriptionSourcePreset {
         id: "zieng-lite",
@@ -520,6 +589,14 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         url: "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
         description: "Выделенный компактный пул из 50 Hysteria2 узлов",
         protocols: "HY2",
+    },
+    SubscriptionSourcePreset {
+        id: "whoahaow-bypass",
+        name: "Bypass-All Reality (1651)",
+        region: "EU/RU-BP",
+        url: "https://raw.githubusercontent.com/whoahaow/rjsxrd/refs/heads/main/githubmirror/bypass/bypass-all.txt",
+        description: "Большой пул обхода (936 Reality, 16 Hy2, 5 Trojan)",
+        protocols: "REALITY / HY2 / TROJAN",
     },
     SubscriptionSourcePreset {
         id: "igareck-mobile",
@@ -591,6 +668,14 @@ pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
         region: "EU/GLOBAL",
         url: "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
         description: "Большой пул VLESS Reality для сетей с DPI/ТСПУ",
+        protocols: "REALITY",
+    },
+    SubscriptionSourcePreset {
+        id: "aneek0-goida",
+        name: "Goida Mirror Reality (резерв)",
+        region: "GLOBAL",
+        url: "https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt",
+        description: "Огромный резервный пул VLESS Reality (3688+ узлов)",
         protocols: "REALITY",
     },
 ];
@@ -675,10 +760,13 @@ pub fn score_node(node: &CustomServerNode, rtt_ms: i64) -> u8 {
             | "igareck-white-all"
             | "igareck-black-mobile"
             | "flarefeed-ru"
+            | "flarefeed-trojan"
+            | "flarefeed-top500"
             | "flarefeed-hy2"
             | "subzio-hy2"
             | "subzio-trojan"
             | "aviamasters-ru"
+            | "aviamasters-verified"
     ) {
         points += 5;
     }
@@ -2141,12 +2229,30 @@ pub fn probe_dns_rfc8484(
                 },
             }
         }
+        Ok(r) if r.status() == 505 => {
+            let (host, port) = split_host_port_default(clean, 443);
+            let mut ping = probe_tcp(&host, port, timeout_ms);
+            ping.tag = trimmed.to_string();
+            if ping.reachable {
+                ping.detail = format!("{} мс (HTTP/2 DoH)", ping.latency_ms);
+            }
+            ping
+        }
         Ok(r) => ServerPing {
             tag: trimmed.to_string(),
             reachable: false,
             latency_ms: -1,
             detail: format!("HTTP {}", r.status()),
         },
+        Err(ureq::Error::Status(505, _)) => {
+            let (host, port) = split_host_port_default(clean, 443);
+            let mut ping = probe_tcp(&host, port, timeout_ms);
+            ping.tag = trimmed.to_string();
+            if ping.reachable {
+                ping.detail = format!("{} мс (HTTP/2 DoH)", ping.latency_ms);
+            }
+            ping
+        }
         Err(ureq::Error::Status(code, _)) => ServerPing {
             tag: trimmed.to_string(),
             reachable: false,
@@ -2572,7 +2678,11 @@ mod tests {
 
         let cat = clean_catalog();
         assert!(cat.subscriptions.iter().any(|s| s.id == "igareck-white-cidr"));
+        assert!(cat.subscriptions.iter().any(|s| s.id == "aviamasters-verified"));
+        assert!(cat.subscriptions.iter().any(|s| s.id == "flarefeed-trojan"));
         assert!(cat.smart_dns.iter().any(|d| d.host == "dns.comss.one"));
+        assert!(cat.smart_dns.iter().any(|d| d.host == "tls://dns.malw.link:853"));
+        assert!(cat.smart_dns.iter().any(|d| d.host == "doh.libredns.gr/noads"));
     }
 
     #[test]

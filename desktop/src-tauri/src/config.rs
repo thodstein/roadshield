@@ -1377,6 +1377,7 @@ fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks:
     tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": "chrome" }));
     if p.tls_fragment_enabled {
         tls.insert("fragment".into(), json!(true));
+        tls.insert("record_fragment".into(), json!(true));
         tls.insert("fragment_fallback_delay".into(), json!("500ms"));
     }
     json!({
@@ -1447,6 +1448,7 @@ fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
             if tls_fragment {
                 tls.insert("fragment".into(), json!(true));
+                tls.insert("record_fragment".into(), json!(true));
                 tls.insert("fragment_fallback_delay".into(), json!("500ms"));
             }
             json!({
@@ -1506,6 +1508,7 @@ fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
             if tls_fragment {
                 tls.insert("fragment".into(), json!(true));
+                tls.insert("record_fragment".into(), json!(true));
                 tls.insert("fragment_fallback_delay".into(), json!("500ms"));
             }
             obj.insert("tls".into(), Value::Object(tls));
@@ -1648,6 +1651,25 @@ pub fn generate_dns_only_config(p: &ProfileInput) -> Result<String, String> {
         &mut removed,
     )?
     .ok_or_else(|| "invalid dns-only server address".to_string())?;
+    let fallback_dns_host = if dns_host.to_ascii_lowercase().contains("malw.link") {
+        "tls://dns.comss.one:853"
+    } else {
+        "tls://dns.malw.link:853"
+    };
+    let mut dns_servers = vec![primary_dns];
+    if let Ok(Some(fb)) = migrate_dns_server(
+        json!({
+            "tag": "dns-proxy-fallback",
+            "address": format_dns_address(fallback_dns_host),
+            "address_resolver": "dns-bootstrap"
+        }),
+        &mut removed,
+    ) {
+        dns_servers.push(fb);
+    }
+    dns_servers.push(json!({ "type": "udp", "tag": "dns-direct", "server": "77.88.8.8" }));
+    dns_servers.push(json!({ "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8" }));
+
     let mut direct_domains: Vec<&str> = Vec::new();
     direct_domains.extend_from_slice(DIRECT_TLDS);
     direct_domains.extend_from_slice(DIRECT_RU_SERVICES);
@@ -1664,11 +1686,7 @@ pub fn generate_dns_only_config(p: &ProfileInput) -> Result<String, String> {
             }
         },
         "dns": {
-            "servers": [
-                primary_dns,
-                { "type": "udp", "tag": "dns-direct", "server": "77.88.8.8" },
-                { "type": "udp", "tag": "dns-bootstrap", "server": "77.88.8.8" }
-            ],
+            "servers": dns_servers,
             "rules": [
                 { "domain_suffix": direct_domains, "action": "route", "server": "dns-direct" }
             ],
@@ -2986,7 +3004,9 @@ mod tests {
         let outbounds = cfg["outbounds"].as_array().expect("outbounds");
         let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
         assert_eq!(by_tag(&ws.outbound_tag())["tls"]["fragment"], true);
+        assert_eq!(by_tag(&ws.outbound_tag())["tls"]["record_fragment"], true);
         assert_eq!(by_tag("cf-worker-vless-out")["tls"]["fragment"], true);
+        assert_eq!(by_tag("cf-worker-vless-out")["tls"]["record_fragment"], true);
         assert!(by_tag(&reality.outbound_tag())["tls"].get("fragment").is_none());
         let primary_members = by_tag("primary-auto-out")["outbounds"].as_array().expect("members");
         assert_eq!(primary_members[0].as_str(), Some(reality.outbound_tag().as_str()));

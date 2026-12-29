@@ -27,6 +27,7 @@ import com.roadshield.app.runtime.VpnRuntime
 import com.roadshield.app.widget.RoadShieldWidgetProvider
 import com.roadshield.core.health.PacServer
 import com.roadshield.core.network.model.RoadShieldProfile
+import com.roadshield.core.network.model.RoutingMode
 import com.roadshield.core.network.pac.PacGenerator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -182,14 +183,36 @@ class RoadShieldVpnService :
                 lastConfigJson = configJson
                 VpnRuntime.resetTraffic()
                 VpnRuntime.setActiveChannel(requestedChannel, requestedLatency)
+                VpnRuntime.setActiveProxyPort(if (profile.routingMode == RoutingMode.DNS_ONLY) null else profile.hotspot.proxyPort)
                 VpnRuntime.setState(ConnectionState.CONNECTED)
-                VpnRuntime.appendLog("vpn: libbox started ($requestedChannel)")
+                VpnRuntime.appendLog("vpn: libbox started ($requestedChannel, proxyPort=${if (profile.routingMode == RoutingMode.DNS_ONLY) "none" else profile.hotspot.proxyPort})")
                 val statusLabel = if (requestedLatency != null) "$requestedChannel • ${requestedLatency} мс" else requestedChannel
                 updateNotification("Подключено", "Активный канал: $statusLabel")
                 RoadShieldWidgetProvider.updateAll(this@RoadShieldVpnService)
                 startPacServerIfNeeded(profile)
                 startStatsLoop(statusLabel)
                 startWatchdogLoop(profile)
+                if (profile.routingMode != RoutingMode.DNS_ONLY && profile.clashApiSecret.isNotBlank()) {
+                    scope.launch(Dispatchers.IO) {
+                        delay(700L)
+                        runCatching {
+                            val encoded = java.net.URLEncoder.encode("primary-auto-out", "UTF-8")
+                            val url = java.net.URL("http://127.0.0.1:9090/proxies/$encoded/delay?timeout=4000&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
+                            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                                requestMethod = "GET"
+                                connectTimeout = 3000
+                                readTimeout = 5000
+                                setRequestProperty("Authorization", "Bearer ${profile.clashApiSecret}")
+                            }
+                            try {
+                                val code = conn.responseCode
+                                VpnRuntime.appendLog("vpn: initial urltest retest HTTP $code")
+                            } finally {
+                                conn.disconnect()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -518,7 +541,7 @@ class RoadShieldVpnService :
             runCatching { builder.addDnsServer(dns) }
         }
         if (dnsCount == 0) {
-            builder.addDnsServer(if (hasV4Route && !hasV6Route) "172.19.0.2" else "77.88.8.8")
+            builder.addDnsServer("172.19.0.2")
         }
         var allowedCount = 0
         forEachString(options.includePackage) { pkg ->
@@ -536,7 +559,7 @@ class RoadShieldVpnService :
         val pfd = builder.establish() ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
         runCatching { tunInterface?.close() }
         tunInterface = pfd
-        VpnRuntime.appendLog("vpn: tun established fd=${pfd.fd} mtu=${if (options.mtu > 0) options.mtu else 1280}")
+        VpnRuntime.appendLog("vpn: tun established fd=${pfd.fd} mtu=${if (options.mtu > 0) options.mtu else 1280} v4=$hasV4 v6=$hasV6 r4=$hasV4Route r6=$hasV6Route dns=$dnsCount")
         return pfd.fd
     }
 

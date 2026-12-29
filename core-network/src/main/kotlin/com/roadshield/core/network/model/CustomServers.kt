@@ -260,6 +260,9 @@ object ServerQualityScorer {
             "subzio-hy2",
             "subzio-trojan",
             "aviamasters-ru",
+            "aviamasters-verified",
+            "flarefeed-trojan",
+            "flarefeed-top500",
         )
     private val WEAK_NON_TLS_PORTS = setOf(80, 8080, 2052, 2082, 2086, 2095)
 
@@ -303,8 +306,15 @@ object CleanServerCatalog {
 
     val CLEAN_SMART_DNS_PRESETS: List<SmartDnsPreset> =
         listOf(
-            SmartDnsPreset("dns.comss.one", "Comss AI Unblock", "Разблокировка ChatGPT/Claude/Gemini/Notion/JetBrains без Cloudflare"),
+            SmartDnsPreset("tls://dns.malw.link:853", "Malw.link AI+SNI (DoT:853)", "Проксирует ChatGPT/Claude/Gemini/Notion/Spotify без VPN (проверено 200/302)"),
+            SmartDnsPreset("dns.comss.one", "Comss AI Unblock", "Быстрый DoH без Cloudflare (HTTP/2 200)"),
+            SmartDnsPreset("tls://dns.comss.one:853", "Comss.one DoT (TLS:853)", "Зашифрованный DoT Comss (~380 мс из РФ)"),
+            SmartDnsPreset("xbox-dns.ru", "Xbox DNS (Gemini/Xbox)", "Проксирует Gemini и Xbox Live (внимание: claude.ai → 0.0.0.0)"),
+            SmartDnsPreset("tls://xbox-dns.ru:853", "Xbox DNS DoT (TLS:853)", "DoT для Xbox Live и Gemini (без Claude)"),
+            SmartDnsPreset("doh.libredns.gr/noads", "LibreDNS AdBlock (EU)", "Сверхбыстрый европейский DoH без рекламы (~194 мс)"),
+            SmartDnsPreset("dns.malw.link", "Malw.link AI+SNI (DoH)", "HTTP/2 DoH + SNI-прокси для AI, Notion и Spotify"),
             SmartDnsPreset("freedns.controld.com", "Control D (Чистый)", "Независимый канадский DoH без логов (HTTP/2 200)"),
+            SmartDnsPreset("sky.rethinkdns.com", "RethinkDNS", "Открытый DoH с низкой задержкой (HTTP 200)"),
             SmartDnsPreset("dns.quad9.net", "Quad9 (Швейцария)", "Швейцарский некоммерческий DNS с защитой от угроз"),
             SmartDnsPreset("anycast.uncensoreddns.org", "UncensoredDNS", "Независимый датский DoH без цензуры и логов"),
             SmartDnsPreset("dns.switch.ch", "SWITCH (Швейцария)", "Швейцарский академический DoH без логов"),
@@ -312,6 +322,8 @@ object CleanServerCatalog {
             SmartDnsPreset("unfiltered.adguard-dns.com", "AdGuard Чистый", "Независимый DoH без фильтрации (проверен HTTP/2 200)"),
             SmartDnsPreset("dns.adguard-dns.com", "AdGuard AdBlock", "Блокировка рекламы и трекеров (через туннель)"),
             SmartDnsPreset("doh.dns.sb", "DNS.SB (Европа)", "Независимый европейский zero-log DoH (через туннель)"),
+            SmartDnsPreset("tls://dns.sb:853", "DNS.SB DoT (TLS:853)", "Зашифрованный европейский DoT без логов"),
+            SmartDnsPreset("dns.brahma.world", "Brahma World DoH", "Независимый публичный DoH (HTTP 200)"),
             SmartDnsPreset("dns.google", "Google DoH", "Стабильный глобальный резерв"),
             SmartDnsPreset("dns.nextdns.io", "NextDNS", "Облачный DoH с низкой задержкой"),
             SmartDnsPreset("1.1.1.1", "Cloudflare (резерв)", "Резервный anycast DNS"),
@@ -335,6 +347,14 @@ object CleanServerCatalog {
                 protocols = "TROJAN",
             ),
             SubscriptionSourcePreset(
+                id = "flarefeed-trojan",
+                name = "FlareFeed Trojan (40)",
+                region = "GLOBAL",
+                url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/trojan.txt",
+                description = "Компактный свежий пул из 40 Trojan TLS узлов",
+                protocols = "TROJAN",
+            ),
+            SubscriptionSourcePreset(
                 id = "flarefeed-ru",
                 name = "FlareFeed RU (топ компакт)",
                 region = "RU-CHK",
@@ -349,6 +369,22 @@ object CleanServerCatalog {
                 url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/fastest.txt",
                 description = "Отсортированный по задержке топ-100 (Reality / Hy2 / Trojan)",
                 protocols = "REALITY / HY2 / TROJAN",
+            ),
+            SubscriptionSourcePreset(
+                id = "flarefeed-top500",
+                name = "FlareFeed Top-500 (Reality)",
+                region = "MULTI",
+                url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/Top500.txt",
+                description = "248 проверенных узлов (221 Reality, 4 Hy2, 7 Trojan)",
+                protocols = "REALITY / HY2 / TROJAN",
+            ),
+            SubscriptionSourcePreset(
+                id = "aviamasters-verified",
+                name = "AviaMasters Verified (438)",
+                region = "RU-2H",
+                url = "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
+                description = "438 проверенных из РФ узлов (112 Reality, 14 Trojan, 2 Hy2)",
+                protocols = "REALITY / TROJAN / HY2",
             ),
             SubscriptionSourcePreset(
                 id = "zieng-lite",
@@ -405,6 +441,14 @@ object CleanServerCatalog {
                 url = "https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/hysteria2.txt",
                 description = "Выделенный компактный пул из 50 Hysteria2 узлов",
                 protocols = "HY2",
+            ),
+            SubscriptionSourcePreset(
+                id = "whoahaow-bypass",
+                name = "Bypass-All Reality (1651)",
+                region = "EU/RU-BP",
+                url = "https://raw.githubusercontent.com/whoahaow/rjsxrd/refs/heads/main/githubmirror/bypass/bypass-all.txt",
+                description = "Большой пул обхода (936 Reality, 16 Hy2, 5 Trojan)",
+                protocols = "REALITY / HY2 / TROJAN",
             ),
             SubscriptionSourcePreset(
                 id = "igareck-mobile",
@@ -476,6 +520,14 @@ object CleanServerCatalog {
                 region = "EU/GLOBAL",
                 url = "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
                 description = "Большой пул VLESS Reality для сетей с DPI/ТСПУ",
+                protocols = "REALITY",
+            ),
+            SubscriptionSourcePreset(
+                id = "aneek0-goida",
+                name = "Goida Mirror Reality (резерв)",
+                region = "GLOBAL",
+                url = "https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt",
+                description = "Огромный резервный пул VLESS Reality (3688+ узлов)",
                 protocols = "REALITY",
             ),
         )

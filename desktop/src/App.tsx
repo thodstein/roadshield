@@ -71,8 +71,11 @@ export default function App() {
   const [catalog, setCatalog] = useState<CleanCatalog>({ relays: [], edge_ips: [], smart_dns: [], subscriptions: [] });
   const [selectedFeeds, setSelectedFeeds] = useState<string[]>([
     "subzio-trojan",
+    "flarefeed-trojan",
     "flarefeed-ru",
     "flarefeed-fastest",
+    "flarefeed-top500",
+    "aviamasters-verified",
     "zieng-lite",
     "zieng-vless",
     "slxkware-white",
@@ -418,7 +421,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v2.2.0 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.3.0 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -806,7 +809,22 @@ export default function App() {
               for (const item of list) map[item.tag] = item;
               setSmartDnsPings(map);
               const best = list.find((item) => item.reachable);
-              pushToast(best ? `Быстрейший DNS: ${best.tag} (${best.latency_ms} мс)` : "DNS-серверы не ответили", "info");
+              pushToast(best ? `Быстрейший DNS: ${best.tag} (${best.detail || `${best.latency_ms} мс`})` : "DNS-серверы не ответили", "info");
+            })
+          }
+          onAutoSelectBestDns={() =>
+            void run("Автовыбор DNS", async () => {
+              const list = await invoke<ServerPing[]>("probe_smart_dns_presets");
+              const map: Record<string, ServerPing> = {};
+              for (const item of list) map[item.tag] = item;
+              setSmartDnsPings(map);
+              const best = list.find((item) => item.reachable && item.tag.includes("malw.link")) || list.find((item) => item.reachable);
+              if (!best) {
+                pushToast("DNS-серверы не ответили", "error");
+                return;
+              }
+              await selectSmartDns(best.tag);
+              pushToast(`Автовыбран DNS: ${best.tag} (${best.detail || `${best.latency_ms} мс`})`, "success");
             })
           }
           onSelectSmartDns={(host) => void selectSmartDns(host)}
