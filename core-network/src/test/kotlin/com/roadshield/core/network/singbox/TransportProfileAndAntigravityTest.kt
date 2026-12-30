@@ -2,6 +2,7 @@ package com.roadshield.core.network.singbox
 
 import com.roadshield.core.network.model.AmneziaPreset
 import com.roadshield.core.network.model.DnsRoutingMode
+import com.roadshield.core.network.model.HotspotConfig
 import com.roadshield.core.network.model.RoadShieldProfile
 import com.roadshield.core.network.model.ServiceDomains
 import com.roadshield.core.network.model.TlsFragmentPreset
@@ -33,11 +34,13 @@ class TransportProfileAndAntigravityTest {
                 ),
             worker =
                 WorkerConfig(
+                    server = "103.31.4.1",
                     domain = "worker.example.com",
                     uuid = "11111111-2222-3333-4444-555555555555",
                     proxyIp = "139.100.227.28",
                 ),
             clashApiSecret = "test-secret",
+            hotspot = HotspotConfig(password = "test-hotspot-pass"),
         )
 
     @Test
