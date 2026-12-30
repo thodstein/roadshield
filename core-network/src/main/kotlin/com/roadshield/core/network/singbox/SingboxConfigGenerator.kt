@@ -185,7 +185,7 @@ class SingboxConfigGenerator(
                         put("interface_name", "RoadShield-TUN")
                         putJsonArray("address") { add("172.19.0.1/30") }
                         putJsonArray("route_address") { add("172.19.0.2/32") }
-                        put("mtu", 1280)
+                        put("mtu", 1400)
                         put("auto_route", true)
                         put("strict_route", false)
                         put("stack", "system")
@@ -205,7 +205,12 @@ class SingboxConfigGenerator(
                 put("default_domain_resolver", "dns-bootstrap")
                 put("final", "direct-out")
                 putJsonArray("rules") {
-                    add(buildJsonObject { put("action", "sniff") })
+                    add(
+                        buildJsonObject {
+                            put("action", "sniff")
+                            put("timeout", "100ms")
+                        },
+                    )
                     add(
                         buildJsonObject {
                             put("protocol", "dns")
@@ -364,7 +369,12 @@ class SingboxConfigGenerator(
                 },
             )
             putJsonArray("rules") {
-                add(buildJsonObject { put("action", "sniff") })
+                add(
+                    buildJsonObject {
+                        put("action", "sniff")
+                        put("timeout", "100ms")
+                    },
+                )
                 add(
                     buildJsonObject {
                         put("protocol", "dns")
@@ -594,8 +604,8 @@ class SingboxConfigGenerator(
                     if (!cfFreeActive && hasWarp) add(warpTag)
                 }
 
-            val urltestInterval = if (profile.transitMode) "30s" else "60s"
-            val urltestTolerance = if (profile.transitMode) 80 else 120
+            val urltestInterval = if (profile.transitMode) "1m" else "3m"
+            val urltestTolerance = if (profile.transitMode) 120 else 150
 
             val preferredTag =
                 profile.preferredServerTag
@@ -617,6 +627,7 @@ class SingboxConfigGenerator(
                     put("url", "https://detectportal.firefox.com/canonical.html")
                     put("interval", urltestInterval)
                     put("tolerance", urltestTolerance)
+                    put("idle_timeout", "30m")
                     put("interrupt_exist_connections", false)
                 },
             )
@@ -706,6 +717,7 @@ class SingboxConfigGenerator(
                         put("url", "https://detectportal.firefox.com/canonical.html")
                         put("interval", urltestInterval)
                         put("tolerance", urltestTolerance)
+                        put("idle_timeout", "30m")
                         put("interrupt_exist_connections", false)
                     },
                 )
@@ -905,8 +917,7 @@ class SingboxConfigGenerator(
                 put("server_name", worker.domain)
                 if (tlsFragment) {
                     put("fragment", true)
-                    put("record_fragment", true)
-                    put("fragment_fallback_delay", "500ms")
+                    put("fragment_fallback_delay", "200ms")
                 }
                 putJsonObject("utls") {
                     put("enabled", true)
@@ -971,8 +982,7 @@ class SingboxConfigGenerator(
                         put("server_name", sniHost)
                         if (tlsFragment) {
                             put("fragment", true)
-                            put("record_fragment", true)
-                            put("fragment_fallback_delay", "500ms")
+                            put("fragment_fallback_delay", "200ms")
                         }
                         putJsonObject("utls") {
                             put("enabled", true)
@@ -1042,8 +1052,7 @@ class SingboxConfigGenerator(
                         put("server_name", node.sni.ifBlank { node.server })
                         if (tlsFragment) {
                             put("fragment", true)
-                            put("record_fragment", true)
-                            put("fragment_fallback_delay", "500ms")
+                            put("fragment_fallback_delay", "200ms")
                         }
                         putJsonObject("utls") {
                             put("enabled", true)
@@ -1261,7 +1270,7 @@ class SingboxConfigGenerator(
                         add("172.19.0.1/30")
                         add("fdfe:dcba:9876::1/126")
                     }
-                    put("mtu", 1280)
+                    put("mtu", 1400)
                     put("auto_route", true)
                     put("strict_route", true)
                     put("stack", "system")

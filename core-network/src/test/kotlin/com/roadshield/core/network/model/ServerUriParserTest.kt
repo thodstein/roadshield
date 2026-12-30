@@ -286,7 +286,7 @@ class ServerUriParserTest {
         val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
 
         val primary = byTag.getValue("primary-auto-out")
-        assertEquals("30s", primary["interval"]!!.jsonPrimitive.content)
+        assertEquals("1m", primary["interval"]!!.jsonPrimitive.content)
         val primaryMembers = primary["outbounds"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertTrue(primaryMembers.none { it == "warp-amnezia-out" || it.startsWith("cf-worker-") })
 

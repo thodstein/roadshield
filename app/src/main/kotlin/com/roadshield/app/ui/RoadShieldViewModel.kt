@@ -204,6 +204,8 @@ class RoadShieldViewModel(
 
     fun cleanDeadServers() = repository.vetServersViaClashApi(removeDead = true)
 
+    fun autoPickFastestServer() = repository.autoPickFastestServer()
+
     fun addSubscriptionUrl(url: String) = repository.addSubscriptionUrl(url)
 
     fun removeSubscriptionUrl(url: String) = repository.removeSubscriptionUrl(url)

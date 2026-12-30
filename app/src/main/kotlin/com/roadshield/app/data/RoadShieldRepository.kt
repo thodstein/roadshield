@@ -2554,6 +2554,129 @@ class RoadShieldRepository(
         }
     }
 
+    /**
+     * Benchmarks real download throughput (512 KB) on up to 4 live nodes via Clash API selector
+     * and switches `primary-auto-out` / `preferredServerTag` to the fastest server by Mbps.
+     */
+    fun autoPickFastestServer() {
+        val current = _profile.value
+        if (VpnRuntime.state.value != ConnectionState.CONNECTED || current.routingMode == RoutingMode.DNS_ONLY) {
+            _message.value = "Сначала подключите VPN, чтобы замерить реальную скорость узлов"
+            return
+        }
+        val secret = current.clashApiSecret
+        val nodes = current.activeCustomServers()
+        if (nodes.isEmpty()) {
+            _message.value = "Сначала найдите серверы на вкладке «Серверы»"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            try {
+                val winner =
+                    withContext(Dispatchers.IO) {
+                        val clashClient =
+                            OkHttpClient
+                                .Builder()
+                                .connectTimeout(3, TimeUnit.SECONDS)
+                                .readTimeout(5, TimeUnit.SECONDS)
+                                .build()
+                        val proxyClient =
+                            OkHttpClient
+                                .Builder()
+                                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current))))
+                                .proxyAuthenticator { _, response ->
+                                    response.request
+                                        .newBuilder()
+                                        .header(
+                                            "Proxy-Authorization",
+                                            okhttp3.Credentials.basic(current.hotspot.username, current.hotspot.password),
+                                        ).build()
+                                }.connectTimeout(4, TimeUnit.SECONDS)
+                                .readTimeout(8, TimeUnit.SECONDS)
+                                .callTimeout(9, TimeUnit.SECONDS)
+                                .build()
+                        val probeUrl = java.net.URLEncoder.encode("https://detectportal.firefox.com/canonical.html", "UTF-8")
+                        val alive =
+                            coroutineScope {
+                                nodes.take(12).map { node ->
+                                    async {
+                                        val encoded = java.net.URLEncoder.encode(node.outboundTag, "UTF-8")
+                                        val req =
+                                            Request
+                                                .Builder()
+                                                .url("http://127.0.0.1:9090/proxies/$encoded/delay?timeout=3500&url=$probeUrl")
+                                                .header("Authorization", "Bearer $secret")
+                                                .build()
+                                        val delayMs =
+                                            runCatching {
+                                                clashClient.newCall(req).execute().use { resp ->
+                                                    if (!resp.isSuccessful) return@use -1L
+                                                    val body = resp.body?.string().orEmpty()
+                                                    (json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject)
+                                                        ?.get("delay")
+                                                        ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() }
+                                                        ?: -1L
+                                                }
+                                            }.getOrDefault(-1L)
+                                        if (delayMs > 0) node to delayMs else null
+                                    }
+                                }.awaitAll().filterNotNull().sortedBy { it.second }
+                            }
+                        if (alive.isEmpty()) return@withContext null
+                        val candidates = alive.take(4)
+                        val groupEnc = java.net.URLEncoder.encode("primary-auto-out", "UTF-8")
+                        var best: Triple<CustomServerNode, Long, Double>? = null
+                        for ((node, delayMs) in candidates) {
+                            runCatching {
+                                val switchReq =
+                                    Request
+                                        .Builder()
+                                        .url("http://127.0.0.1:9090/proxies/$groupEnc")
+                                        .header("Authorization", "Bearer $secret")
+                                        .put("""{"name":"${node.outboundTag}"}""".toRequestBody("application/json".toMediaType()))
+                                        .build()
+                                clashClient.newCall(switchReq).execute().close()
+                                val started = System.nanoTime()
+                                var bytes = 0L
+                                val dlReq =
+                                    Request
+                                        .Builder()
+                                        .url("https://speed.cloudflare.com/__down?bytes=524288")
+                                        .build()
+                                proxyClient.newCall(dlReq).execute().use { resp ->
+                                    if (!resp.isSuccessful) return@runCatching
+                                    val src = resp.body?.source() ?: return@runCatching
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val n = src.read(buf)
+                                        if (n <= 0) break
+                                        bytes += n
+                                    }
+                                }
+                                val secs = ((System.nanoTime() - started) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val mbps = (bytes * 8.0) / secs / 1_000_000.0
+                                if (bytes >= 64 * 1024 && (best == null || mbps > best.third)) {
+                                    best = Triple(node, delayMs, mbps)
+                                }
+                            }
+                        }
+                        best ?: Triple(alive.first().first, alive.first().second, 0.0)
+                    }
+                if (winner == null) {
+                    _message.value = "Нет живых узлов для замера — обновите список на «Серверах»"
+                } else {
+                    val (node, delayMs, mbps) = winner
+                    selectPreferredServer(node.outboundTag)
+                    val speedText = if (mbps > 0.0) "%.1f Мбит/с".format(mbps) else "$delayMs мс"
+                    _message.value = "Выбран самый быстрый узел: ${node.name} ($speedText)"
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
     private fun probeCustomServer(
         node: CustomServerNode,
         timeoutMs: Int,

@@ -488,7 +488,7 @@ class RoadShieldVpnService :
 
     override fun openTun(options: TunOptions): Int {
         if (prepare(this) != null) throw IllegalStateException("android: missing vpn permission")
-        val mtu = if (options.mtu > 0) options.mtu else 1280
+        val mtu = if (options.mtu > 0) options.mtu else 1400
         // Matches SagerNet/sing-box-for-android VPNService.openTun: do not call setBlocking(false).
         val builder =
             Builder()

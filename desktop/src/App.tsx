@@ -421,7 +421,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v2.4.0 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.4.1 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>

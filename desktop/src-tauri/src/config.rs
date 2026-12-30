@@ -655,7 +655,7 @@ impl ProfileInput {
             custom_servers: vec![],
             subscription_urls: vec![],
             preferred_server_tag: String::new(),
-            transit_mode: true,
+            transit_mode: false,
             cloudflare_free_mode: false,
             bypass_ai_extended: true,
             bypass_dev_cloud: true,
@@ -1377,8 +1377,7 @@ fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks:
     tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": "chrome" }));
     if p.tls_fragment_enabled {
         tls.insert("fragment".into(), json!(true));
-        tls.insert("record_fragment".into(), json!(true));
-        tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+        tls.insert("fragment_fallback_delay".into(), json!("200ms"));
     }
     json!({
         "type": "vless",
@@ -1448,8 +1447,7 @@ fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
             if tls_fragment {
                 tls.insert("fragment".into(), json!(true));
-                tls.insert("record_fragment".into(), json!(true));
-                tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+                tls.insert("fragment_fallback_delay".into(), json!("200ms"));
             }
             json!({
                 "type": "vless",
@@ -1508,8 +1506,7 @@ fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
             if tls_fragment {
                 tls.insert("fragment".into(), json!(true));
-                tls.insert("record_fragment".into(), json!(true));
-                tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+                tls.insert("fragment_fallback_delay".into(), json!("200ms"));
             }
             obj.insert("tls".into(), Value::Object(tls));
             if !node.ws_path.is_empty() {
@@ -1700,7 +1697,7 @@ pub fn generate_dns_only_config(p: &ProfileInput) -> Result<String, String> {
                 "interface_name": "RoadShield-TUN",
                 "address": ["172.19.0.1/30"],
                 "route_address": ["172.19.0.2/32"],
-                "mtu": 1280,
+                "mtu": 1400,
                 "auto_route": true,
                 "strict_route": false,
                 "stack": "system"
@@ -1714,7 +1711,7 @@ pub fn generate_dns_only_config(p: &ProfileInput) -> Result<String, String> {
             "default_domain_resolver": "dns-bootstrap",
             "final": "direct-out",
             "rules": [
-                { "action": "sniff" },
+                { "action": "sniff", "timeout": "100ms" },
                 { "protocol": "dns", "action": "hijack-dns" }
             ]
         }
@@ -1800,8 +1797,8 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         return Err("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
     }
     let urltest_base_tags: &[String] = if cf_free_active { &custom_tags } else { &proxy_tags };
-    let urltest_interval = if effective.transit_mode { "30s" } else { "60s" };
-    let urltest_tolerance = if effective.transit_mode { 80 } else { 120 };
+    let urltest_interval = if effective.transit_mode { "1m" } else { "3m" };
+    let urltest_tolerance = if effective.transit_mode { 120 } else { 150 };
 
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
@@ -1828,6 +1825,24 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     }
     let legacy = generate_config(&scaffold)?;
     let mut value: Value = serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+    if let Some(inbounds) = value.get_mut("inbounds").and_then(Value::as_array_mut) {
+        for inbound in inbounds.iter_mut() {
+            if inbound.get("type").and_then(Value::as_str) == Some("tun") {
+                inbound["mtu"] = json!(1400);
+            }
+        }
+    }
+    if let Some(rules) = value
+        .get_mut("route")
+        .and_then(|r| r.get_mut("rules"))
+        .and_then(Value::as_array_mut)
+    {
+        for rule in rules.iter_mut() {
+            if rule.get("action").and_then(Value::as_str) == Some("sniff") {
+                rule["timeout"] = json!("100ms");
+            }
+        }
+    }
 
     let primary_tag = "primary-auto-out";
     let non_worker_auto_tag = "non-worker-auto-out";
@@ -1995,6 +2010,7 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
             "url": "https://detectportal.firefox.com/canonical.html",
             "interval": urltest_interval,
             "tolerance": urltest_tolerance,
+            "idle_timeout": "30m",
             "interrupt_exist_connections": false
         }),
     ];
@@ -2006,6 +2022,7 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
             "url": "https://detectportal.firefox.com/canonical.html",
             "interval": urltest_interval,
             "tolerance": urltest_tolerance,
+            "idle_timeout": "30m",
             "interrupt_exist_connections": false
         }));
     }
@@ -2266,7 +2283,7 @@ mod tests {
             custom_servers: vec![],
             subscription_urls: vec![],
             preferred_server_tag: String::new(),
-            transit_mode: true,
+            transit_mode: false,
             cloudflare_free_mode: false,
             bypass_ai_extended: true,
             bypass_dev_cloud: true,
@@ -2577,6 +2594,7 @@ mod tests {
                 for item in arr.iter_mut() {
                     if item.get("type").and_then(Value::as_str) == Some("tun") {
                         item["stack"] = json!("system");
+                        item["mtu"] = json!(1400);
                     }
                 }
             }
@@ -2599,7 +2617,10 @@ mod tests {
             .filter(|r| r.get("domain_suffix") != Some(&json!(AUDIT_DOMAINS)))
             .filter(|r| r.get("rule_set") != Some(&json!(["rs-geoip-ru"])))
             .map(|r| {
-                if r.get("outbound").and_then(Value::as_str) == Some("direct-out")
+                if r.get("action").and_then(Value::as_str) == Some("sniff") {
+                    assert_eq!(r["timeout"], "100ms");
+                    json!({ "action": "sniff" })
+                } else if r.get("outbound").and_then(Value::as_str) == Some("direct-out")
                     && r.get("domain_suffix").is_some()
                 {
                     let mut c = r.clone();
@@ -2901,7 +2922,7 @@ mod tests {
         let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
 
         let primary = by_tag("primary-auto-out");
-        assert_eq!(primary["interval"], "30s");
+        assert_eq!(primary["interval"], "1m");
         assert!(primary["outbounds"]
             .as_array()
             .unwrap()
@@ -3004,9 +3025,7 @@ mod tests {
         let outbounds = cfg["outbounds"].as_array().expect("outbounds");
         let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
         assert_eq!(by_tag(&ws.outbound_tag())["tls"]["fragment"], true);
-        assert_eq!(by_tag(&ws.outbound_tag())["tls"]["record_fragment"], true);
         assert_eq!(by_tag("cf-worker-vless-out")["tls"]["fragment"], true);
-        assert_eq!(by_tag("cf-worker-vless-out")["tls"]["record_fragment"], true);
         assert!(by_tag(&reality.outbound_tag())["tls"].get("fragment").is_none());
         let primary_members = by_tag("primary-auto-out")["outbounds"].as_array().expect("members");
         assert_eq!(primary_members[0].as_str(), Some(reality.outbound_tag().as_str()));

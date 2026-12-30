@@ -497,14 +497,14 @@ fun DashboardScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                     ) {
-                        TextButton(onClick = { vm.runSpeedtest() }, enabled = !busy) {
-                            Text("Замер скорости", fontSize = 11.sp)
+                        TextButton(onClick = { vm.autoPickFastestServer() }, enabled = !busy) {
+                            Text("Быстрый узел", fontSize = 11.sp)
                         }
-                        TextButton(onClick = onOpenServers) {
-                            Text("Сменить сервер", fontSize = 11.sp)
+                        TextButton(onClick = { vm.runSpeedtest() }, enabled = !busy) {
+                            Text("Скорость", fontSize = 11.sp)
                         }
                         TextButton(onClick = onOpenDns) {
-                            Text("Выбрать DNS", fontSize = 11.sp)
+                            Text("DNS", fontSize = 11.sp)
                         }
                     }
                 }
