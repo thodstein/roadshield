@@ -117,6 +117,79 @@ mod imp {
         Ok(result == UserConsentVerificationResult::Verified)
     }
 
+    /// Spawns a background Win32 message-only window listening for WM_POWERBROADCAST
+    /// (PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND) so RoadShield automatically
+    /// verifies and reconnects the tunnel after Windows sleep/hibernation (TZ §11.4).
+    pub fn spawn_power_resume_listener<F>(on_resume: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        use std::sync::{Arc, OnceLock};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+            TranslateMessage, HWND_MESSAGE, MSG, WM_POWERBROADCAST, WNDCLASSW,
+        };
+
+        const PBT_APMRESUMESUSPEND: usize = 0x0007;
+        const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+        static RESUME_CALLBACK: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
+        let _ = RESUME_CALLBACK.set(Arc::new(on_resume));
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_POWERBROADCAST
+                && (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)
+            {
+                if let Some(cb) = RESUME_CALLBACK.get() {
+                    let cb = Arc::clone(cb);
+                    std::thread::spawn(move || cb());
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        std::thread::spawn(|| unsafe {
+            let class_name: Vec<u16> = "RoadShieldPowerListener\0".encode_utf16().collect();
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -157,6 +230,12 @@ mod imp {
     pub fn verify_windows_hello(_reason: &str) -> Result<bool, String> {
         Err("Windows Hello is only available on Windows".into())
     }
+
+    pub fn spawn_power_resume_listener<F>(_on_resume: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+    }
 }
 
-pub use imp::{protect_secret_base64, unprotect_secret_base64, verify_windows_hello};
+pub use imp::{protect_secret_base64, spawn_power_resume_listener, unprotect_secret_base64, verify_windows_hello};

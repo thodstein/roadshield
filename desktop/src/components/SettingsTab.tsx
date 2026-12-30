@@ -181,6 +181,73 @@ export function SettingsTab(props: {
             <span>TLS Fragment (анти-ТСПУ)</span>
             <input type="checkbox" checked={profile.tls_fragment_enabled} onChange={(e) => props.onSetField("tls_fragment_enabled", e.target.checked)} className="accent-sky-400" />
           </label>
+          <div className="space-y-1.5 rounded-xl border border-rs-border bg-rs-elevated/40 p-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold text-rs-text">Профиль сети (Wi-Fi / 4G-5G)</span>
+              <select
+                value={profile.transport_override}
+                onChange={(e) => props.onSetField("transport_override", e.target.value as "auto" | "wifi" | "mobile")}
+                className="rs-input w-28 py-0.5 text-[10px]"
+              >
+                <option value="auto">Авто</option>
+                <option value="wifi">Wi-Fi</option>
+                <option value="mobile">Мобильная</option>
+              </select>
+            </div>
+            {(["wifi_profile", "mobile_profile"] as const).map((key) => {
+              const tp = profile[key];
+              const label = key === "wifi_profile" ? "Wi-Fi" : "4G/5G";
+              const updateTp = (patch: Partial<typeof tp>) => props.onSetField(key, { ...tp, ...patch });
+              return (
+                <div key={key} className="space-y-1 rounded-lg border border-rs-border/60 bg-rs-surface/70 p-1.5 text-[10px]">
+                  <div className="flex items-center justify-between font-semibold text-rs-text">
+                    <span>{label}</span>
+                    <select
+                      value={tp.tun_mtu}
+                      onChange={(e) => updateTp({ tun_mtu: Number(e.target.value) })}
+                      className="rs-input w-24 py-0.5 text-[9px]"
+                    >
+                      <option value={1280}>MTU 1280</option>
+                      <option value={1360}>MTU 1360</option>
+                      <option value={1400}>MTU 1400</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 text-[9px] text-rs-muted">
+                    <label className="flex items-center gap-1">
+                      <input type="checkbox" checked={tp.block_quic} onChange={(e) => updateTp({ block_quic: e.target.checked })} className="accent-sky-400" />
+                      Блок QUIC
+                    </label>
+                    <label className="flex items-center gap-1">
+                      <input type="checkbox" checked={tp.ipv4_only_mode} onChange={(e) => updateTp({ ipv4_only_mode: e.target.checked })} className="accent-sky-400" />
+                      IPv4-only
+                    </label>
+                    <label className="flex items-center gap-1">
+                      <input type="checkbox" checked={tp.fake_ip_enabled} onChange={(e) => updateTp({ fake_ip_enabled: e.target.checked })} className="accent-sky-400" />
+                      FakeIP DNS
+                    </label>
+                    <label className="flex items-center gap-1">
+                      <input
+                        type="checkbox"
+                        checked={tp.dns_routing_mode === "smart_direct_dot"}
+                        onChange={(e) => updateTp({ dns_routing_mode: e.target.checked ? "smart_direct_dot" : "tunneled" })}
+                        className="accent-sky-400"
+                      />
+                      Smart DoT
+                    </label>
+                  </div>
+                  <select
+                    value={tp.tls_fragment_preset}
+                    onChange={(e) => updateTp({ tls_fragment_preset: e.target.value as "clean" | "balanced" | "strong" })}
+                    className="rs-input w-full py-0.5 text-[9px]"
+                  >
+                    <option value="clean">TLS Frag: Чистый (макс. скорость)</option>
+                    <option value="balanced">TLS Frag: Баланс (200 мс)</option>
+                    <option value="strong">TLS Frag: Жёсткий DPI (RecordFrag)</option>
+                  </select>
+                </div>
+              );
+            })}
+          </div>
           <label className="flex items-center justify-between text-[10px] text-rs-text">
             <span>Автоподключение на незнакомом Wi-Fi</span>
             <input type="checkbox" checked={profile.auto_connect_untrusted_wifi} onChange={(e) => props.onSetField("auto_connect_untrusted_wifi", e.target.checked)} className="accent-sky-400" />

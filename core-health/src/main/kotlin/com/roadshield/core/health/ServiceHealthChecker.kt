@@ -157,12 +157,39 @@ class OkHttpHttpProbe(
     }
 }
 
-/** Parallel health checks of the 5 target services + Claude Safety Indicator (ТЗ §5). */
+data class SiteTroubleshootResult(
+    val domain: String,
+    val directStatus: Int? = null,
+    val directLatencyMs: Long = -1,
+    val directError: String? = null,
+    val proxyStatus: Int? = null,
+    val proxyLatencyMs: Long = -1,
+    val proxyError: String? = null,
+    val routedOutbound: String = "unknown",
+    val verdict: String,
+    val suggestion: String,
+)
+
+/** Parallel health checks of the target services + Claude Safety + Antigravity API depth (ТЗ §5). */
 class ServiceHealthChecker(
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val probe: HttpProbe,
 ) {
-    fun check(service: TargetService): ServiceCheckResult = classify(service, probe.execute(service.url, "GET", timeoutMs))
+    fun check(service: TargetService): ServiceCheckResult {
+        val primary = classify(service, probe.execute(service.url, "GET", timeoutMs))
+        if (service == TargetService.ANTIGRAVITY && primary.status == HealthStatus.GREEN) {
+            val apiProbe = probe.execute(ANTIGRAVITY_API_URL, "GET", timeoutMs)
+            val apiRes = classify(service, apiProbe, customUrl = ANTIGRAVITY_API_URL)
+            if (apiRes.status != HealthStatus.GREEN) {
+                return primary.copy(
+                    status = HealthStatus.YELLOW,
+                    detail = "Лендинг OK (${primary.latencyMs} мс), API Antigravity недоступен — включите Google Auth / проверьте маршрут",
+                )
+            }
+            return primary.copy(detail = "Веб + API OK, ${primary.latencyMs} мс")
+        }
+        return primary
+    }
 
     fun checkAll(): List<ServiceCheckResult> =
         runBlocking {
@@ -288,6 +315,65 @@ class ServiceHealthChecker(
         const val DEFAULT_TIMEOUT_MS: Long = 8_000
         const val SLOW_LATENCY_MS: Long = 1_500
         const val CLAUDE_API_URL: String = "https://api.anthropic.com/v1/models"
+        const val ANTIGRAVITY_API_URL: String = "https://antigravity-unleash.goog/"
+
+        /** Diagnoses why a specific domain may fail or hang by comparing direct vs tunneled HTTP probes. */
+        fun diagnoseSite(
+            rawDomain: String,
+            routedOutbound: String,
+            directProbe: HttpProbe,
+            proxyProbe: HttpProbe?,
+            timeoutMs: Long = 6_000,
+        ): SiteTroubleshootResult {
+            val domain =
+                rawDomain
+                    .trim()
+                    .lowercase()
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .substringBefore('/')
+                    .substringBefore(':')
+            val url = "https://$domain/"
+            val d = directProbe.execute(url, "GET", timeoutMs)
+            val p = proxyProbe?.execute(url, "GET", timeoutMs)
+            val dCode = (d as? ProbeResult.Response)?.statusCode
+            val dLat = (d as? ProbeResult.Response)?.latencyMs ?: -1L
+            val dErr = (d as? ProbeResult.NetworkError)?.message
+            val pCode = (p as? ProbeResult.Response)?.statusCode
+            val pLat = (p as? ProbeResult.Response)?.latencyMs ?: -1L
+            val pErr = (p as? ProbeResult.NetworkError)?.message
+            val isDirectOk = dCode != null && dCode in listOf(200, 301, 302, 401, 404)
+            val isProxyOk = pCode != null && pCode in listOf(200, 301, 302, 401, 404)
+            val (verdict, suggestion) =
+                when {
+                    proxyProbe == null && !isDirectOk ->
+                        "Сайт не открывается напрямую" to "Подключите VPN и добавьте $domain в прокси"
+                    isProxyOk && !isDirectOk && routedOutbound == "direct-out" ->
+                        "Заблокирован напрямую, через VPN работает (HTTP $pCode)" to "Добавьте $domain в туннель (+ В туннель)"
+                    !isProxyOk && isDirectOk && routedOutbound != "direct-out" ->
+                        "Напрямую OK (HTTP $dCode), через VPN ошибка" to "Добавьте $domain в Direct или смените узел"
+                    !isProxyOk && !isDirectOk && proxyProbe != null ->
+                        "Не отвечает ни напрямую, ни через VPN" to "Смените узел, попробуйте MTU 1280, IPv4-only и блок QUIC"
+                    isProxyOk && pLat > 1800 ->
+                        "Медленно через VPN (${pLat} мс)" to "Попробуйте «Быстрый узел», блок QUIC или DNS Smart DoT"
+                    isProxyOk ->
+                        "Через VPN открывается (HTTP $pCode, ${pLat} мс)" to "Если сайт висит в браузере — включите блок QUIC и MTU 1280"
+                    else ->
+                        "Напрямую открывается (HTTP $dCode, ${dLat} мс)" to "Проблема может быть в QUIC/IPv6 или поддоменах API — проверьте сниффер"
+                }
+            return SiteTroubleshootResult(
+                domain = domain,
+                directStatus = dCode,
+                directLatencyMs = dLat,
+                directError = dErr,
+                proxyStatus = pCode,
+                proxyLatencyMs = pLat,
+                proxyError = pErr,
+                routedOutbound = routedOutbound,
+                verdict = verdict,
+                suggestion = suggestion,
+            )
+        }
 
         fun isCloudflareChallenge(response: ProbeResult.Response): Boolean {
             if (response.cfMitigated?.equals("challenge", ignoreCase = true) == true) return true

@@ -32,8 +32,12 @@ class HealConnectionUseCaseTest {
         val index = AtomicInteger(0)
         return ServiceHealthChecker { url, _, _ ->
             synchronized(calls) { calls += url }
-            val code = if (index.getAndIncrement() < healthyCount) 200 else 403
-            ProbeResult.Response(code, 100)
+            if (url == ServiceHealthChecker.ANTIGRAVITY_API_URL) {
+                ProbeResult.Response(200, 80)
+            } else {
+                val code = if (index.getAndIncrement() < healthyCount) 200 else 403
+                ProbeResult.Response(code, 100)
+            }
         }
     }
 

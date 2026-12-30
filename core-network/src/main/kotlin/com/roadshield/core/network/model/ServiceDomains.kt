@@ -495,6 +495,39 @@ object ServiceDomains {
             "ubigi.com",
         )
 
+    /** Google Antigravity backend/API/IDE endpoints (always proxied in runtime configs; legacy generate() untouched). */
+    val ANTIGRAVITY_API_DOMAINS: List<String> =
+        listOf(
+            "antigravity-unleash.goog",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+            "businessaicode.googleapis.com",
+            "aiplatform.googleapis.com",
+        )
+
+    /** Google OAuth & media domains for Antigravity Web / Flow / Gemini sign-in (ON by default, toggleable). */
+    val GOOGLE_AUTH_MEDIA_DOMAINS: List<String> =
+        listOf(
+            "accounts.google.com",
+            "oauth2.googleapis.com",
+            "sts.googleapis.com",
+            "auth.cloud.google",
+            "storage.googleapis.com",
+            "lh3.googleusercontent.com",
+        )
+
+    /** 2-tap pinned shortcuts inside Live Domain Sniffer (TZ §4 Google Flow + Antigravity). */
+    val SNIFFER_QUICK_DOMAINS: List<String> =
+        listOf(
+            "lh3.googleusercontent.com",
+            "storage.googleapis.com",
+            "accounts.google.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+        )
+
     /** Non-.ru domains of Russian services/CDNs kept direct even in Full Tunnel mode (runtime only). */
     val DIRECT_RU_SERVICES: List<String> =
         listOf(

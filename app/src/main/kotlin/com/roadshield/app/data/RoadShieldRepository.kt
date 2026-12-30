@@ -212,6 +212,9 @@ class RoadShieldRepository(
     private val _speedtest = MutableStateFlow<SpeedtestResult?>(null)
     val speedtest: StateFlow<SpeedtestResult?> = _speedtest
 
+    private val _siteTroubleshoot = MutableStateFlow<com.roadshield.core.health.SiteTroubleshootResult?>(null)
+    val siteTroubleshoot: StateFlow<com.roadshield.core.health.SiteTroubleshootResult?> = _siteTroubleshoot
+
     private val _suggestFullTunnelWifi = MutableStateFlow<String?>(null)
     val suggestFullTunnelWifi: StateFlow<String?> = _suggestFullTunnelWifi
 
@@ -650,9 +653,15 @@ class RoadShieldRepository(
                 } else {
                     baseProfile
                 }
+            val isMobileNet = networkMonitor.snapshot.value.transport == "mobile"
+            val activeTp = effectiveProfile.effectiveTransportProfile(isMobileNet)
+            log(
+                "transport profile: ${if (effectiveProfile.transportOverride == "mobile" || (effectiveProfile.transportOverride == "auto" && isMobileNet)) "mobile" else "wifi"} " +
+                    "(mtu=${activeTp.tunMtu}, quic=${if (activeTp.blockQuic) "reject" else "allow"}, ipv4Only=${activeTp.ipv4OnlyMode}, fakeIp=${activeTp.fakeIpEnabled}, dns=${activeTp.dnsRoutingMode}, frag=${activeTp.tlsFragmentPreset})",
+            )
             val configJson =
                 runCatching {
-                    generator.generateRuntime(effectiveProfile)
+                    generator.generateRuntime(effectiveProfile, isMobileNetwork = isMobileNet)
                 }.getOrElse { error ->
                     log("sing-box config generation failed (${error.javaClass.simpleName})")
                     VpnRuntime.setError("Ошибка генерации конфигурации")
@@ -1755,6 +1764,123 @@ class RoadShieldRepository(
     fun setGeoipRuDirect(enabled: Boolean) {
         updateProfile(if (enabled) "GeoIP RU напрямую включён" else "GeoIP RU напрямую выключен") {
             it.copy(geoipRuDirect = enabled)
+        }
+    }
+
+    fun setBypassGoogleAuth(enabled: Boolean) {
+        updateProfile(
+            if (enabled) {
+                "Google Auth & Media через VPN (вкл.)"
+            } else {
+                "Google Auth & Media напрямую (выкл.)"
+            },
+        ) {
+            it.copy(bypassGoogleAuth = enabled)
+        }
+    }
+
+    fun setTransportOverride(overrideMode: String) {
+        val clean = overrideMode.lowercase().takeIf { it in setOf("auto", "wifi", "mobile") } ?: "auto"
+        val label =
+            when (clean) {
+                "wifi" -> "Профиль сети: всегда Wi-Fi"
+                "mobile" -> "Профиль сети: всегда Мобильная сеть"
+                else -> "Профиль сети: Авто (Wi-Fi / 4G-5G)"
+            }
+        updateProfile(label) { it.copy(transportOverride = clean) }
+    }
+
+    fun updateTransportProfile(
+        isMobile: Boolean,
+        transform: (com.roadshield.core.network.model.TransportProfileSettings) -> com.roadshield.core.network.model.TransportProfileSettings,
+    ) {
+        val label = if (isMobile) "Профиль Мобильная сеть обновлён" else "Профиль Wi-Fi обновлён"
+        updateProfile(label) { p ->
+            if (isMobile) {
+                p.copy(mobileProfile = transform(p.mobileProfile).normalized())
+            } else {
+                p.copy(wifiProfile = transform(p.wifiProfile).normalized())
+            }
+        }
+    }
+
+    fun clearSiteTroubleshoot() {
+        _siteTroubleshoot.value = null
+    }
+
+    fun diagnoseSite(rawDomain: String) {
+        val domain =
+            rawDomain
+                .trim()
+                .lowercase()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore('/')
+                .substringBefore(':')
+        if (domain.isBlank() || !domain.contains('.')) {
+            _message.value = "Введите корректный домен (например, antigravity.google)"
+            return
+        }
+        scope.launch {
+            _busy.value = true
+            try {
+                val p = _profile.value
+                val routed = guessOutboundForDomain(p, domain)
+                val isConnected = VpnRuntime.state.value == ConnectionState.CONNECTED && p.routingMode != RoutingMode.DNS_ONLY
+                val proxyProbe =
+                    if (isConnected) {
+                        val port = VpnRuntime.activeProxyPort.value ?: p.hotspot.proxyPort
+                        OkHttpHttpProbe(
+                            proxyHost = "127.0.0.1",
+                            proxyPort = port,
+                            proxyUser = p.hotspot.username,
+                            proxyPassword = p.hotspot.password,
+                            direct = false,
+                        )
+                    } else {
+                        null
+                    }
+                val directProbe = OkHttpHttpProbe(direct = true)
+                val res =
+                    withContext(Dispatchers.IO) {
+                        ServiceHealthChecker.diagnoseSite(domain, routed, directProbe, proxyProbe)
+                    }
+                _siteTroubleshoot.value = res
+                _message.value = "${res.domain}: ${res.verdict}"
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    private fun guessOutboundForDomain(
+        p: RoadShieldProfile,
+        domain: String,
+    ): String {
+        fun matches(list: List<String>) =
+            list.any { raw ->
+                val clean = raw.trimStart('.').lowercase()
+                domain == clean || domain.endsWith(".$clean")
+            }
+        return when {
+            matches(com.roadshield.core.network.model.ServiceDomains.DIRECT_TLDS) ||
+                matches(com.roadshield.core.network.model.ServiceDomains.DIRECT_RU_SERVICES) -> "direct-out"
+            matches(com.roadshield.core.network.model.ServiceDomains.CLAUDE) -> "claude-out"
+            matches(com.roadshield.core.network.model.ServiceDomains.TELEGRAM) -> "telegram-out"
+            matches(com.roadshield.core.network.model.ServiceDomains.OPENAI) ||
+                matches(com.roadshield.core.network.model.ServiceDomains.GOOGLE_AI) ||
+                matches(com.roadshield.core.network.model.ServiceDomains.ANTIGRAVITY_API_DOMAINS) ||
+                (p.bypassGoogleAuth && matches(com.roadshield.core.network.model.ServiceDomains.GOOGLE_AUTH_MEDIA_DOMAINS)) ||
+                (p.bypassAiExtended && matches(com.roadshield.core.network.model.ServiceDomains.AI_EXTENDED_DOMAINS)) -> "ai-general-out"
+            matches(com.roadshield.core.network.model.ServiceDomains.YOUTUBE) -> "youtube-out"
+            matches(com.roadshield.core.network.model.ServiceDomains.HUGGINGFACE_DOMAINS) -> "huggingface-out"
+            p.bypassDevCloud && matches(com.roadshield.core.network.model.ServiceDomains.DEV_CLOUD_DOMAINS) -> "dev-cloud-out"
+            p.bypassMediaTravel && matches(com.roadshield.core.network.model.ServiceDomains.MEDIA_TRAVEL_DOMAINS) -> "media-travel-out"
+            p.bypassProductivity && matches(com.roadshield.core.network.model.ServiceDomains.PRODUCTIVITY_DOMAINS) -> "primary-auto-out"
+            p.bypassSocialComm && matches(com.roadshield.core.network.model.ServiceDomains.SOCIAL_COMM_DOMAINS) -> "non-worker-auto-out"
+            p.customDomains.any { it.route == DomainRoute.PROXY && (domain == it.domain || domain.endsWith(".${it.domain}")) } -> "primary-auto-out"
+            p.routingMode == RoutingMode.FULL_TUNNEL -> "primary-auto-out"
+            else -> "direct-out"
         }
     }
 

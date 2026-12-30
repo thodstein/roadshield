@@ -58,6 +58,10 @@ data class SyncRoutingSettings(
     val active_scenario: String? = null,
     val service_node_bindings: Map<String, String>? = null,
     val auto_connect_on_boot: Boolean? = null,
+    val bypass_google_auth: Boolean? = null,
+    val transport_override: String? = null,
+    val wifi_profile: com.roadshield.core.network.model.TransportProfileSettings? = null,
+    val mobile_profile: com.roadshield.core.network.model.TransportProfileSettings? = null,
 )
 
 @Serializable
@@ -169,6 +173,22 @@ object ProfileSyncCodec {
                 put("geoip_ru_direct", profile.geoipRuDirect)
                 put("active_scenario", profile.activeScenario)
                 put("auto_connect_on_boot", profile.autoConnectOnBoot)
+                put("bypass_google_auth", profile.bypassGoogleAuth)
+                put("transport_override", profile.transportOverride)
+                put(
+                    "wifi_profile",
+                    json.encodeToJsonElement(
+                        com.roadshield.core.network.model.TransportProfileSettings.serializer(),
+                        profile.wifiProfile.normalized(),
+                    ),
+                )
+                put(
+                    "mobile_profile",
+                    json.encodeToJsonElement(
+                        com.roadshield.core.network.model.TransportProfileSettings.serializer(),
+                        profile.mobileProfile.normalized(),
+                    ),
+                )
                 if (profile.serviceNodeBindings.isNotEmpty()) {
                     put(
                         "service_node_bindings",
@@ -456,6 +476,24 @@ object ProfileSyncCodec {
                 }
                 settings.auto_connect_on_boot?.let {
                     candidate = candidate.copy(autoConnectOnBoot = it)
+                    provided++
+                }
+                settings.bypass_google_auth?.let {
+                    candidate = candidate.copy(bypassGoogleAuth = it)
+                    provided++
+                }
+                settings.transport_override?.let { ov ->
+                    if (ov in setOf("auto", "wifi", "mobile")) {
+                        candidate = candidate.copy(transportOverride = ov)
+                        provided++
+                    }
+                }
+                settings.wifi_profile?.let { wp ->
+                    candidate = candidate.copy(wifiProfile = wp.normalized())
+                    provided++
+                }
+                settings.mobile_profile?.let { mp ->
+                    candidate = candidate.copy(mobileProfile = mp.normalized())
                     provided++
                 }
                 require(provided > 0)

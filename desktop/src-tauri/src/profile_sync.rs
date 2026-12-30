@@ -334,6 +334,10 @@ fn encode_values_with_networks(
             "auto_refresh_hours": profile.auto_refresh_hours,
             "geoip_ru_direct": profile.geoip_ru_direct,
             "active_scenario": profile.active_scenario,
+            "bypass_google_auth": profile.bypass_google_auth,
+            "transport_override": profile.transport_override,
+            "wifi_profile": profile.wifi_profile.normalized(),
+            "mobile_profile": profile.mobile_profile.normalized(),
             "process_proxy": profile.process_proxy,
             "process_direct": profile.process_direct,
         }),
@@ -479,6 +483,7 @@ fn apply_routing(
         "tls_fragment_enabled",
         "watchdog_enabled",
         "geoip_ru_direct",
+        "bypass_google_auth",
     ] {
         if let Some(raw) = object.get(key) {
             let Some(flag) = raw.as_bool() else {
@@ -498,6 +503,7 @@ fn apply_routing(
                 "tls_fragment_enabled" => candidate.tls_fragment_enabled = flag,
                 "watchdog_enabled" => candidate.watchdog_enabled = flag,
                 "geoip_ru_direct" => candidate.geoip_ru_direct = flag,
+                "bypass_google_auth" => candidate.bypass_google_auth = flag,
                 _ => {}
             }
             provided += 1;
@@ -509,6 +515,26 @@ fn apply_routing(
                 candidate.active_scenario = s.to_string();
                 provided += 1;
             }
+        }
+    }
+    if let Some(raw) = object.get("transport_override") {
+        if let Some(s) = raw.as_str() {
+            if matches!(s, "auto" | "wifi" | "mobile") {
+                candidate.transport_override = s.to_string();
+                provided += 1;
+            }
+        }
+    }
+    if let Some(raw) = object.get("wifi_profile") {
+        if let Ok(wp) = serde_json::from_value::<crate::config::TransportProfileSettings>(raw.clone()) {
+            candidate.wifi_profile = wp.normalized();
+            provided += 1;
+        }
+    }
+    if let Some(raw) = object.get("mobile_profile") {
+        if let Ok(mp) = serde_json::from_value::<crate::config::TransportProfileSettings>(raw.clone()) {
+            candidate.mobile_profile = mp.normalized();
+            provided += 1;
         }
     }
     if let Some(raw) = object.get("auto_refresh_hours") {

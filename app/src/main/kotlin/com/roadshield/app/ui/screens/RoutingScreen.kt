@@ -307,6 +307,10 @@ private fun DomainsTab(
                 Text("Пакеты сервисов в обход (Максимум)", fontWeight = FontWeight.Bold)
                 Text("Базовые Google (Поиск, Gmail, Диск, Карты) и .ru/.рф остаются напрямую.", fontSize = 11.sp, color = RoadShieldMuted)
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Google Auth & Media (Antigravity Web, OAuth, Flow)", modifier = Modifier.weight(1f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Switch(checked = profile.bypassGoogleAuth, onCheckedChange = { vm.setBypassGoogleAuth(it) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("AI-инструменты (Perplexity, Grok, Cursor, DeepSeek)", modifier = Modifier.weight(1f), fontSize = 12.sp)
                     Switch(checked = profile.bypassAiExtended, onCheckedChange = { vm.setBypassPack("ai_extended", it) })
                 }
@@ -442,7 +446,51 @@ private fun SnifferTab(
     sniffer: List<com.roadshield.core.health.SniffedDomain>,
     liveConnections: List<com.roadshield.app.data.RoadShieldRepository.LiveConnection>,
 ) {
+    val troubleshoot by vm.siteTroubleshoot.collectAsState()
+    var probeDomain by remember { mutableStateOf("antigravity.google") }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Почему сайт не открывается? (Troubleshooter)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = probeDomain,
+                        onValueChange = { probeDomain = it },
+                        singleLine = true,
+                        label = { Text("Домен", fontSize = 10.sp) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(onClick = { vm.diagnoseSite(probeDomain) }) {
+                        Text("Проверить", fontSize = 11.sp)
+                    }
+                }
+                troubleshoot?.let { res ->
+                    Text("${res.domain} → ${res.routedOutbound}: ${res.verdict}", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Direct: ${res.directStatus ?: "×"} (${res.directLatencyMs} мс) • VPN: ${res.proxyStatus ?: "×"} (${res.proxyLatencyMs} мс)",
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = RoadShieldMuted,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(res.suggestion, modifier = Modifier.weight(1f), fontSize = 10.sp, color = RoadShieldMuted)
+                        TextButton(onClick = { vm.addDomainFromSniffer(res.domain) }) { Text("+VPN", fontSize = 10.sp) }
+                    }
+                }
+            }
+        }
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Быстро добавить в туннель (Flow / Antigravity)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(ServiceDomains.SNIFFER_QUICK_DOMAINS, key = { it }) { d ->
+                        OutlinedButton(onClick = { vm.addDomainFromSniffer(d) }) {
+                            Text("+ $d", fontSize = 9.sp, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("Активные соединения (${liveConnections.size})", modifier = Modifier.weight(1f), fontSize = 12.sp, color = RoadShieldMuted)
             OutlinedButton(onClick = {

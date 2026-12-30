@@ -1,6 +1,16 @@
 import { useState } from "react";
-import type { LiveConnection, ProfileForm, SrsResult } from "../types";
+import { invoke } from "@tauri-apps/api/core";
+import type { LiveConnection, ProfileForm, SiteTroubleshootResult, SrsResult } from "../types";
 import { customTag, formatBytes, regionFlag } from "../utils";
+
+const QUICK_FLOW_AG_DOMAINS = [
+  "lh3.googleusercontent.com",
+  "storage.googleapis.com",
+  "accounts.google.com",
+  "oauth2.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "daily-cloudcode-pa.googleapis.com",
+];
 
 export function RoutesTab(props: {
   profile: ProfileForm;
@@ -28,6 +38,32 @@ export function RoutesTab(props: {
 }) {
   const { profile, busy, connections, srs } = props;
   const [connFilter, setConnFilter] = useState("");
+  const [probeDomain, setProbeDomain] = useState("antigravity.google");
+  const [probingSite, setProbingSite] = useState(false);
+  const [siteResult, setSiteResult] = useState<SiteTroubleshootResult | null>(null);
+  const runTroubleshoot = async () => {
+    if (!probeDomain.trim()) return;
+    setProbingSite(true);
+    try {
+      const res = await invoke<SiteTroubleshootResult>("diagnose_site", { domain: probeDomain.trim() });
+      setSiteResult(res);
+    } catch (e) {
+      setSiteResult({
+        domain: probeDomain.trim(),
+        direct_status: null,
+        direct_latency_ms: -1,
+        direct_error: String(e),
+        proxy_status: null,
+        proxy_latency_ms: -1,
+        proxy_error: null,
+        routed_outbound: "unknown",
+        verdict: "Ошибка проверки",
+        suggestion: "Проверьте подключение и повторите",
+      });
+    } finally {
+      setProbingSite(false);
+    }
+  };
   const customNodes = profile.custom_servers.filter((n) => n.enabled);
   const q = connFilter.trim().toLowerCase();
   const visibleConnections = q
@@ -97,6 +133,10 @@ export function RoutesTab(props: {
 
           <div className="space-y-1 rounded-xl border border-rs-border bg-rs-elevated/40 p-2">
             <p className="text-[10px] font-semibold text-rs-text">Пакеты сервисов в обход</p>
+            <label className="flex items-center justify-between text-[10px] font-semibold text-rs-text">
+              <span>Google Auth & Media (Antigravity Web, OAuth, Flow)</span>
+              <input type="checkbox" checked={profile.bypass_google_auth} onChange={(e) => props.onSetField("bypass_google_auth", e.target.checked)} className="accent-sky-400" />
+            </label>
             <label className="flex items-center justify-between text-[10px] text-rs-muted">
               <span>AI-инструменты (Perplexity, Grok, Cursor, DeepSeek)</span>
               <input type="checkbox" checked={profile.bypass_ai_extended} onChange={(e) => props.onSetField("bypass_ai_extended", e.target.checked)} className="accent-sky-400" />
@@ -272,6 +312,52 @@ export function RoutesTab(props: {
             })}
           </div>
         )}
+      </section>
+      <section className="rs-card space-y-2">
+        <h2 className="text-xs font-semibold text-rs-text">Почему сайт не открывается? (Troubleshooter)</h2>
+        <div className="flex gap-1">
+          <input
+            value={probeDomain}
+            onChange={(e) => setProbeDomain(e.target.value)}
+            placeholder="antigravity.google"
+            className="rs-input flex-1 text-[10px]"
+          />
+          <button type="button" onClick={runTroubleshoot} disabled={probingSite || !probeDomain.trim()} className="rs-btn-primary text-[10px]">
+            {probingSite ? "…" : "Проверить"}
+          </button>
+        </div>
+        {siteResult && (
+          <div className="space-y-1 rounded-lg border border-rs-border/70 bg-rs-elevated/50 p-2 text-[10px]">
+            <p className="font-semibold text-rs-text">
+              {siteResult.domain} → <span className="font-mono text-rs-accent">{siteResult.routed_outbound}</span>: {siteResult.verdict}
+            </p>
+            <p className="font-mono text-[9px] text-rs-muted">
+              Direct: {siteResult.direct_status ?? "×"} ({siteResult.direct_latency_ms} мс) • VPN: {siteResult.proxy_status ?? "×"} ({siteResult.proxy_latency_ms} мс)
+            </p>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[9px] text-rs-muted">{siteResult.suggestion}</span>
+              <button
+                type="button"
+                onClick={() => props.onAddDomain(siteResult.domain, "PROXY")}
+                className="shrink-0 rounded bg-rs-accent/20 px-1.5 py-0.5 text-[9px] text-rs-accent"
+              >
+                + В туннель
+              </button>
+            </div>
+          </div>
+        )}
+        <div className="flex flex-wrap gap-1">
+          {QUICK_FLOW_AG_DOMAINS.map((d) => (
+            <button
+              key={d}
+              type="button"
+              onClick={() => props.onAddDomain(d, "PROXY")}
+              className="rounded-md border border-rs-border/70 bg-rs-elevated/50 px-1.5 py-0.5 text-[9px] text-rs-muted hover:border-rs-accent/50 hover:text-rs-accent"
+            >
+              + {d}
+            </button>
+          ))}
+        </div>
       </section>
     </div>
   );

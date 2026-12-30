@@ -40,6 +40,24 @@ pub const GOOGLE_AI_DOMAINS: &[&str] = &[
     "studio.firebase.google.com",
     "ai.google.dev",
 ];
+/// Google Antigravity backend/API/IDE endpoints (runtime only; legacy generate_config untouched).
+pub const ANTIGRAVITY_API_DOMAINS: &[&str] = &[
+    "antigravity-unleash.goog",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "businessaicode.googleapis.com",
+    "aiplatform.googleapis.com",
+];
+/// Google OAuth & media domains for Antigravity Web / Flow / Gemini sign-in (ON by default, toggleable).
+pub const GOOGLE_AUTH_MEDIA_DOMAINS: &[&str] = &[
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "sts.googleapis.com",
+    "auth.cloud.google",
+    "storage.googleapis.com",
+    "lh3.googleusercontent.com",
+];
 pub const TELEGRAM_DOMAINS: &[&str] = &[
     "telegram.org",
     "t.me",
@@ -492,6 +510,86 @@ pub const AUDIT_DOMAINS: &[&str] = &[
     "ifconfig.me",
 ];
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransportProfileSettings {
+    #[serde(default = "default_wifi_mtu")]
+    pub tun_mtu: u16,
+    #[serde(default = "default_true")]
+    pub block_quic: bool,
+    #[serde(default = "default_true")]
+    pub ipv4_only_mode: bool,
+    #[serde(default)]
+    pub fake_ip_enabled: bool,
+    #[serde(default = "default_dns_routing_mode")]
+    pub dns_routing_mode: String,
+    #[serde(default = "default_tls_fragment_preset")]
+    pub tls_fragment_preset: String,
+    #[serde(default = "default_true")]
+    pub strict_route: bool,
+    #[serde(default = "default_wifi_urltest_sec")]
+    pub urltest_interval_sec: u16,
+    #[serde(default = "default_wifi_tolerance_ms")]
+    pub urltest_tolerance_ms: u16,
+}
+
+fn default_wifi_mtu() -> u16 { 1400 }
+fn default_dns_routing_mode() -> String { "smart_direct_dot".into() }
+fn default_tls_fragment_preset() -> String { "balanced".into() }
+fn default_wifi_urltest_sec() -> u16 { 180 }
+fn default_wifi_tolerance_ms() -> u16 { 150 }
+fn default_transport_override() -> String { "auto".into() }
+
+impl TransportProfileSettings {
+    pub fn default_wifi() -> Self {
+        Self {
+            tun_mtu: 1400,
+            block_quic: true,
+            ipv4_only_mode: true,
+            fake_ip_enabled: false,
+            dns_routing_mode: "smart_direct_dot".into(),
+            tls_fragment_preset: "balanced".into(),
+            strict_route: true,
+            urltest_interval_sec: 180,
+            urltest_tolerance_ms: 150,
+        }
+    }
+
+    pub fn default_mobile() -> Self {
+        Self {
+            tun_mtu: 1280,
+            block_quic: true,
+            ipv4_only_mode: true,
+            fake_ip_enabled: false,
+            dns_routing_mode: "smart_direct_dot".into(),
+            tls_fragment_preset: "balanced".into(),
+            strict_route: false,
+            urltest_interval_sec: 60,
+            urltest_tolerance_ms: 120,
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        Self {
+            tun_mtu: self.tun_mtu.clamp(1280, 1400),
+            block_quic: self.block_quic,
+            ipv4_only_mode: self.ipv4_only_mode,
+            fake_ip_enabled: self.fake_ip_enabled,
+            dns_routing_mode: if self.dns_routing_mode == "tunneled" {
+                "tunneled".into()
+            } else {
+                "smart_direct_dot".into()
+            },
+            tls_fragment_preset: match self.tls_fragment_preset.as_str() {
+                "clean" | "strong" => self.tls_fragment_preset.clone(),
+                _ => "balanced".into(),
+            },
+            strict_route: self.strict_route,
+            urltest_interval_sec: self.urltest_interval_sec.clamp(30, 600),
+            urltest_tolerance_ms: self.urltest_tolerance_ms.clamp(50, 500),
+        }
+    }
+}
+
 /// Desktop profile input (кроссплатформенная модель RoadShield v1.2.1 + process_name Split Tunneling).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileInput {
@@ -580,6 +678,29 @@ pub struct ProfileInput {
     pub kill_switch_enabled: bool,
     #[serde(default = "default_global_hotkey")]
     pub global_hotkey: String,
+    #[serde(default = "default_true")]
+    pub bypass_google_auth: bool,
+    #[serde(default = "default_transport_override")]
+    pub transport_override: String,
+    #[serde(default = "TransportProfileSettings::default_wifi")]
+    pub wifi_profile: TransportProfileSettings,
+    #[serde(default = "TransportProfileSettings::default_mobile")]
+    pub mobile_profile: TransportProfileSettings,
+}
+
+impl ProfileInput {
+    pub fn effective_transport_profile(&self, is_mobile: bool) -> TransportProfileSettings {
+        let use_mobile = match self.transport_override.to_ascii_lowercase().as_str() {
+            "mobile" => true,
+            "wifi" => false,
+            _ => is_mobile,
+        };
+        if use_mobile {
+            self.mobile_profile.normalized()
+        } else {
+            self.wifi_profile.normalized()
+        }
+    }
 }
 
 fn default_global_hotkey() -> String {
@@ -672,6 +793,10 @@ impl ProfileInput {
             trusted_wifi_ssids: vec![],
             kill_switch_enabled: false,
             global_hotkey: default_global_hotkey(),
+            bypass_google_auth: true,
+            transport_override: default_transport_override(),
+            wifi_profile: TransportProfileSettings::default_wifi(),
+            mobile_profile: TransportProfileSettings::default_mobile(),
         }
     }
 
@@ -1370,15 +1495,27 @@ fn build_worker_ws_path(primary_proxy_ip: &str, fallbacks: &[String]) -> String 
     format!("/?ed=2048&proxyip={}", all.join(","))
 }
 
-fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks: &[String]) -> Value {
+fn apply_tls_fragment(tls: &mut Map<String, Value>, preset: &str) {
+    match preset {
+        "strong" => {
+            tls.insert("fragment".into(), json!(true));
+            tls.insert("record_fragment".into(), json!(true));
+            tls.insert("fragment_fallback_delay".into(), json!("500ms"));
+        }
+        "balanced" => {
+            tls.insert("fragment".into(), json!(true));
+            tls.insert("fragment_fallback_delay".into(), json!("200ms"));
+        }
+        _ => {}
+    }
+}
+
+fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks: &[String], frag_preset: &str) -> Value {
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
     tls.insert("server_name".into(), json!(p.worker_domain));
     tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": "chrome" }));
-    if p.tls_fragment_enabled {
-        tls.insert("fragment".into(), json!(true));
-        tls.insert("fragment_fallback_delay".into(), json!("200ms"));
-    }
+    apply_tls_fragment(&mut tls, frag_preset);
     json!({
         "type": "vless",
         "tag": tag,
@@ -1396,7 +1533,7 @@ fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks:
     })
 }
 
-fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
+fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
     let tag = node.outbound_tag();
     let fp = servers::sanitize_utls_fingerprint(&node.fingerprint);
     match node.protocol {
@@ -1445,9 +1582,8 @@ fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
             tls.insert("enabled".into(), json!(true));
             tls.insert("server_name".into(), json!(sni));
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
-            if tls_fragment {
-                tls.insert("fragment".into(), json!(true));
-                tls.insert("fragment_fallback_delay".into(), json!("200ms"));
+            if frag_preset != "clean" {
+                apply_tls_fragment(&mut tls, frag_preset);
             }
             json!({
                 "type": "vless",
@@ -1504,9 +1640,8 @@ fn build_custom_outbound(node: &CustomServerNode, tls_fragment: bool) -> Value {
             tls.insert("enabled".into(), json!(true));
             tls.insert("server_name".into(), json!(if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() }));
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
-            if tls_fragment {
-                tls.insert("fragment".into(), json!(true));
-                tls.insert("fragment_fallback_delay".into(), json!("200ms"));
+            if frag_preset != "clean" {
+                apply_tls_fragment(&mut tls, frag_preset);
             }
             obj.insert("tls".into(), Value::Object(tls));
             if !node.ws_path.is_empty() {
@@ -1720,9 +1855,14 @@ pub fn generate_dns_only_config(p: &ProfileInput) -> Result<String, String> {
 }
 
 pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
+    generate_runtime_config_for_network(p, false)
+}
+
+pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) -> Result<String, String> {
     if p.dns_only_mode {
         return generate_dns_only_config(p);
     }
+    let tp = p.effective_transport_profile(is_mobile);
     let mut effective = p.clone();
     let trimmed_dns = effective.smart_dns_host.trim().to_ascii_lowercase();
     if trimmed_dns.is_empty()
@@ -1797,8 +1937,23 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
         return Err("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
     }
     let urltest_base_tags: &[String] = if cf_free_active { &custom_tags } else { &proxy_tags };
-    let urltest_interval = if effective.transit_mode { "1m" } else { "3m" };
-    let urltest_tolerance = if effective.transit_mode { 120 } else { 150 };
+    let urltest_interval = if effective.transit_mode {
+        "45s".to_string()
+    } else {
+        format!("{}s", tp.urltest_interval_sec)
+    };
+    let urltest_tolerance = if effective.transit_mode {
+        100u16
+    } else {
+        tp.urltest_tolerance_ms
+    };
+    let frag_preset = if tp.tls_fragment_preset == "strong" {
+        "strong"
+    } else if effective.tls_fragment_enabled {
+        "balanced"
+    } else {
+        tp.tls_fragment_preset.as_str()
+    };
 
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
@@ -1828,8 +1983,21 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     if let Some(inbounds) = value.get_mut("inbounds").and_then(Value::as_array_mut) {
         for inbound in inbounds.iter_mut() {
             if inbound.get("type").and_then(Value::as_str) == Some("tun") {
-                inbound["mtu"] = json!(1400);
+                inbound["mtu"] = json!(tp.tun_mtu);
+                inbound["strict_route"] = json!(tp.strict_route);
+                if tp.ipv4_only_mode {
+                    inbound["address"] = json!(["172.19.0.1/30"]);
+                }
             }
+        }
+    }
+    if tp.fake_ip_enabled {
+        if let Some(cf) = value
+            .get_mut("experimental")
+            .and_then(|e| e.get_mut("cache_file"))
+            .and_then(Value::as_object_mut)
+        {
+            cf.insert("store_fakeip".into(), json!(true));
         }
     }
     if let Some(rules) = value
@@ -2051,7 +2219,7 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
                 fallbacks.push(relay.proxy_ip.to_string());
             }
         }
-        outbounds.push(build_worker_outbound("cf-worker-vless-out", &effective, &effective.proxy_ip, &fallbacks));
+        outbounds.push(build_worker_outbound("cf-worker-vless-out", &effective, &effective.proxy_ip, &fallbacks, frag_preset));
         for relay in &relays {
             let mut r_fallbacks: Vec<String> = vec![effective.proxy_ip.clone()];
             r_fallbacks.extend(effective.backup_proxy_ips.iter().cloned());
@@ -2061,11 +2229,11 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
                     .filter(|other| other.id != relay.id)
                     .map(|other| other.proxy_ip.to_string()),
             );
-            outbounds.push(build_worker_outbound(relay.outbound_tag, &effective, relay.proxy_ip, &r_fallbacks));
+            outbounds.push(build_worker_outbound(relay.outbound_tag, &effective, relay.proxy_ip, &r_fallbacks, frag_preset));
         }
     }
     for node in &custom_nodes {
-        outbounds.push(build_custom_outbound(node, effective.tls_fragment_enabled));
+        outbounds.push(build_custom_outbound(node, frag_preset));
     }
     outbounds.push(json!({ "type": "direct", "tag": direct_tag }));
     outbounds.push(json!({ "type": "block", "tag": block_tag }));
@@ -2074,15 +2242,25 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     // Apply user-selected DoH/DoT/DoQ resolver to both dns-proxy (tunneled) and dns-smart-ai (direct)
     // and optionally add dns-proxy-fallback when configured.
     let selected_dns_url = format_dns_address(&effective.smart_dns_host);
+    let dns_strategy = if tp.ipv4_only_mode { "ipv4_only" } else { "prefer_ipv4" };
+    if let Some(dns_obj) = value.get_mut("dns").and_then(Value::as_object_mut) {
+        dns_obj.insert("strategy".into(), json!(dns_strategy));
+    }
     if let Some(servers) = value
         .get_mut("dns")
         .and_then(|d| d.get_mut("servers"))
         .and_then(Value::as_array_mut)
     {
         for server in servers.iter_mut() {
-            let tag = server.get("tag").and_then(Value::as_str).unwrap_or("");
+            let tag = server.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
             if tag == "dns-proxy" || tag == "dns-smart-ai" {
                 server["address"] = json!(selected_dns_url);
+                server["strategy"] = json!(dns_strategy);
+            }
+            if tag == "dns-proxy" && tp.dns_routing_mode != "tunneled" {
+                if let Some(obj) = server.as_object_mut() {
+                    obj.remove("detour");
+                }
             }
         }
         let fb = effective.fallback_dns_host.trim();
@@ -2093,16 +2271,27 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
                     "tag": "dns-proxy-fallback",
                     "address": fb_addr,
                     "address_resolver": "dns-bootstrap",
-                    "strategy": "prefer_ipv4",
+                    "strategy": dns_strategy,
                     "detour": primary_tag
                 }));
             }
         }
+        if tp.fake_ip_enabled && !servers.iter().any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-fakeip")) {
+            servers.push(json!({
+                "type": "fakeip",
+                "tag": "dns-fakeip",
+                "inet4_range": "198.18.0.0/15"
+            }));
+        }
     }
 
-    // Add Hugging Face and enabled extended bypass packs to runtime DNS proxy rule and route rules
-    // (keeping legacy generate_config untouched).
+    // Add Antigravity API, optional Google Auth/Media, Hugging Face, and enabled extended bypass packs
+    // to runtime DNS proxy rule and route rules (keeping legacy generate_config untouched).
     let mut extra_dns_domains: Vec<&str> = Vec::new();
+    extra_dns_domains.extend_from_slice(ANTIGRAVITY_API_DOMAINS);
+    if effective.bypass_google_auth {
+        extra_dns_domains.extend_from_slice(GOOGLE_AUTH_MEDIA_DOMAINS);
+    }
     extra_dns_domains.extend_from_slice(HUGGINGFACE_DOMAINS);
     extra_dns_domains.extend_from_slice(AUDIT_DOMAINS);
     if effective.bypass_ai_extended {
@@ -2139,8 +2328,30 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
                 }
             }
         }
+        if tp.fake_ip_enabled {
+            let after_direct = rules
+                .iter()
+                .position(|r| r.get("server").and_then(Value::as_str) == Some("dns-direct"))
+                .map(|i| i + 1)
+                .unwrap_or(rules.len());
+            rules.insert(
+                after_direct,
+                json!({ "query_type": ["A", "AAAA"], "action": "route", "server": "dns-fakeip" }),
+            );
+        }
     }
     if let Some(rules) = value.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(Value::as_array_mut) {
+        if tp.block_quic {
+            let after_private = rules
+                .iter()
+                .position(|r| r.get("ip_is_private").and_then(Value::as_bool) == Some(true))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            rules.insert(
+                after_private,
+                json!({ "protocol": "quic", "port": 443, "network": "udp", "action": "reject" }),
+            );
+        }
         if let Some(direct_rule) = rules.iter_mut().find(|r| {
             r.get("outbound").and_then(Value::as_str) == Some("direct-out")
                 && r.get("domain_suffix").is_some()
@@ -2159,10 +2370,22 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
             .unwrap_or(rules.len());
         rules.insert(
             insert_at,
+            json!({ "domain_suffix": ANTIGRAVITY_API_DOMAINS, "outbound": "ai-general-out" }),
+        );
+        let mut offset = 1;
+        if effective.bypass_google_auth {
+            rules.insert(
+                insert_at + offset,
+                json!({ "domain_suffix": GOOGLE_AUTH_MEDIA_DOMAINS, "outbound": "ai-general-out" }),
+            );
+            offset += 1;
+        }
+        rules.insert(
+            insert_at + offset,
             json!({ "domain_suffix": HUGGINGFACE_DOMAINS, "outbound": "huggingface-out" }),
         );
         rules.insert(
-            insert_at + 1,
+            insert_at + offset + 1,
             json!({ "domain_suffix": AUDIT_DOMAINS, "outbound": primary_tag }),
         );
         let after_yt = rules
@@ -2300,7 +2523,54 @@ mod tests {
             trusted_wifi_ssids: vec![],
             kill_switch_enabled: false,
             global_hotkey: default_global_hotkey(),
+            bypass_google_auth: true,
+            transport_override: default_transport_override(),
+            wifi_profile: TransportProfileSettings::default_wifi(),
+            mobile_profile: TransportProfileSettings::default_mobile(),
         }
+    }
+
+    #[test]
+    fn runtime_config_v250_wifi_mobile_profiles_quic_fakeip_antigravity() {
+        let mut p = test_profile();
+        let wifi_cfg: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
+        let mob_cfg: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, true).unwrap()).unwrap();
+        let wifi_tun = wifi_cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+        let mob_tun = mob_cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+        assert_eq!(wifi_tun["mtu"], json!(1400));
+        assert_eq!(wifi_tun["strict_route"], json!(true));
+        assert_eq!(wifi_tun["address"], json!(["172.19.0.1/30"]));
+        assert_eq!(mob_tun["mtu"], json!(1280));
+        assert_eq!(mob_tun["strict_route"], json!(false));
+
+        p.wifi_profile.fake_ip_enabled = true;
+        p.wifi_profile.tls_fragment_preset = "strong".into();
+        let cfg: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
+        assert_eq!(cfg["dns"]["strategy"], json!("ipv4_only"));
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.iter().any(|s| s["type"] == "fakeip"));
+        let dns_proxy = dns_servers.iter().find(|s| s["tag"] == "dns-proxy").unwrap();
+        assert!(dns_proxy.get("detour").is_none());
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["protocol"] == "quic" && r["action"] == "reject"));
+        let ai_text = serde_json::to_string(&rules.iter().filter(|r| r["outbound"] == "ai-general-out").collect::<Vec<_>>()).unwrap();
+        assert!(ai_text.contains("cloudcode-pa.googleapis.com"));
+        assert!(ai_text.contains("antigravity-unleash.goog"));
+        assert!(ai_text.contains("accounts.google.com"));
+
+        p.bypass_google_auth = false;
+        let cfg_no_auth: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
+        let ai_no_auth = serde_json::to_string(
+            &cfg_no_auth["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["outbound"] == "ai-general-out")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(ai_no_auth.contains("cloudcode-pa.googleapis.com"));
+        assert!(!ai_no_auth.contains("accounts.google.com"));
     }
 
     #[test]
@@ -2595,6 +2865,7 @@ mod tests {
                     if item.get("type").and_then(Value::as_str) == Some("tun") {
                         item["stack"] = json!("system");
                         item["mtu"] = json!(1400);
+                        item["address"] = json!(["172.19.0.1/30"]);
                     }
                 }
             }
@@ -2615,6 +2886,9 @@ mod tests {
             .iter()
             .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
             .filter(|r| r.get("domain_suffix") != Some(&json!(AUDIT_DOMAINS)))
+            .filter(|r| r.get("domain_suffix") != Some(&json!(ANTIGRAVITY_API_DOMAINS)))
+            .filter(|r| r.get("domain_suffix") != Some(&json!(GOOGLE_AUTH_MEDIA_DOMAINS)))
+            .filter(|r| r.get("protocol").and_then(Value::as_str) != Some("quic"))
             .filter(|r| r.get("rule_set") != Some(&json!(["rs-geoip-ru"])))
             .map(|r| {
                 if r.get("action").and_then(Value::as_str) == Some("sniff") {
@@ -2655,7 +2929,7 @@ mod tests {
         assert_eq!(proxy["server"], "dns.example.com");
         assert_eq!(proxy["path"], "/dns-query");
         assert_eq!(proxy["domain_resolver"], "dns-bootstrap");
-        assert_eq!(proxy["detour"], "primary-auto-out");
+        assert!(proxy.get("detour").is_none());
         assert!(proxy.get("server_port").is_none());
         let smart = server("dns-smart-ai");
         assert_eq!(smart["type"], "https");
@@ -2668,7 +2942,7 @@ mod tests {
 
         assert!(cfg["dns"].get("independent_cache").is_none());
         assert_eq!(cfg["dns"]["final"], "dns-direct");
-        assert_eq!(cfg["dns"]["strategy"], "prefer_ipv4");
+        assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
         let dns_rules = cfg["dns"]["rules"].as_array().expect("dns rules");
         assert_eq!(dns_rules.len(), 3);
         assert!(dns_rules.iter().all(|r| r.get("outbound").is_none()));
@@ -2922,7 +3196,7 @@ mod tests {
         let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
 
         let primary = by_tag("primary-auto-out");
-        assert_eq!(primary["interval"], "1m");
+        assert_eq!(primary["interval"], "45s");
         assert!(primary["outbounds"]
             .as_array()
             .unwrap()

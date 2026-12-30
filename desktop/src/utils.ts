@@ -177,6 +177,16 @@ export const parseProfileJson = (raw: string, prev: ProfileForm): ProfileForm =>
     bypass_productivity: Boolean(parsed.bypass_productivity ?? prev.bypass_productivity),
     bypass_social_comm: Boolean(parsed.bypass_social_comm ?? prev.bypass_social_comm),
     bypass_media_travel: Boolean(parsed.bypass_media_travel ?? prev.bypass_media_travel),
+    bypass_google_auth: Boolean(parsed.bypass_google_auth ?? prev.bypass_google_auth),
+    transport_override: (parsed.transport_override === "wifi" || parsed.transport_override === "mobile"
+      ? parsed.transport_override
+      : "auto"),
+    wifi_profile: parsed.wifi_profile && typeof parsed.wifi_profile === "object"
+      ? { ...prev.wifi_profile, ...(parsed.wifi_profile as Partial<ProfileForm["wifi_profile"]>) }
+      : prev.wifi_profile,
+    mobile_profile: parsed.mobile_profile && typeof parsed.mobile_profile === "object"
+      ? { ...prev.mobile_profile, ...(parsed.mobile_profile as Partial<ProfileForm["mobile_profile"]>) }
+      : prev.mobile_profile,
   };
 };
 

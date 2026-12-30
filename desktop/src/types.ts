@@ -115,6 +115,31 @@ export type CustomServerNode = {
   last_verified_ms?: number;
 };
 
+export type TransportProfileSettings = {
+  tun_mtu: number;
+  block_quic: boolean;
+  ipv4_only_mode: boolean;
+  fake_ip_enabled: boolean;
+  dns_routing_mode: "smart_direct_dot" | "tunneled";
+  tls_fragment_preset: "clean" | "balanced" | "strong";
+  strict_route: boolean;
+  urltest_interval_sec: number;
+  urltest_tolerance_ms: number;
+};
+
+export type SiteTroubleshootResult = {
+  domain: string;
+  direct_status: number | null;
+  direct_latency_ms: number;
+  direct_error: string | null;
+  proxy_status: number | null;
+  proxy_latency_ms: number;
+  proxy_error: string | null;
+  routed_outbound: string;
+  verdict: string;
+  suggestion: string;
+};
+
 export type ProfileForm = {
   clash_secret: string;
   warp_private_key: string;
@@ -168,6 +193,10 @@ export type ProfileForm = {
   bypass_productivity: boolean;
   bypass_social_comm: boolean;
   bypass_media_travel: boolean;
+  bypass_google_auth: boolean;
+  transport_override: "auto" | "wifi" | "mobile";
+  wifi_profile: TransportProfileSettings;
+  mobile_profile: TransportProfileSettings;
 };
 
 export type ClashProxyState = {
@@ -269,4 +298,28 @@ export const initialProfile: ProfileForm = {
   bypass_productivity: true,
   bypass_social_comm: true,
   bypass_media_travel: true,
+  bypass_google_auth: true,
+  transport_override: "auto",
+  wifi_profile: {
+    tun_mtu: 1400,
+    block_quic: true,
+    ipv4_only_mode: true,
+    fake_ip_enabled: false,
+    dns_routing_mode: "smart_direct_dot",
+    tls_fragment_preset: "balanced",
+    strict_route: true,
+    urltest_interval_sec: 180,
+    urltest_tolerance_ms: 150,
+  },
+  mobile_profile: {
+    tun_mtu: 1280,
+    block_quic: true,
+    ipv4_only_mode: true,
+    fake_ip_enabled: false,
+    dns_routing_mode: "smart_direct_dot",
+    tls_fragment_preset: "balanced",
+    strict_route: false,
+    urltest_interval_sec: 60,
+    urltest_tolerance_ms: 120,
+  },
 };

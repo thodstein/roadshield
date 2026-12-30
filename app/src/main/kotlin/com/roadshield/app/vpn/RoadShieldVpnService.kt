@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.DnsResolver
 import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.Network
@@ -16,6 +17,7 @@ import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.system.OsConstants
@@ -50,6 +52,7 @@ import libbox.BridgeSession
 import libbox.CommandServer
 import libbox.CommandServerHandler
 import libbox.ConnectionOwner
+import libbox.ExchangeContext
 import libbox.InterfaceUpdateListener
 import libbox.Libbox
 import libbox.LocalDNSTransport
@@ -747,7 +750,97 @@ class RoadShieldVpnService :
 
     override fun includeAllNetworks(): Boolean = false
 
-    override fun localDNSTransport(): LocalDNSTransport? = null
+    private val dnsExecutor = java.util.concurrent.Executors.newCachedThreadPool()
+
+    override fun localDNSTransport(): LocalDNSTransport =
+        object : LocalDNSTransport {
+            override fun raw(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+            override fun exchange(
+                ctx: ExchangeContext,
+                message: ByteArray,
+            ) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    ctx.errnoCode(OsConstants.ENOSYS)
+                    return
+                }
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val targetNetwork = cm?.let(::resolveDefaultNetwork)
+                val cancelSignal = CancellationSignal()
+                runCatching { ctx.onCancel { cancelSignal.cancel() } }
+                try {
+                    DnsResolver.getInstance().rawQuery(
+                        targetNetwork,
+                        message,
+                        DnsResolver.FLAG_EMPTY,
+                        dnsExecutor,
+                        cancelSignal,
+                        object : DnsResolver.Callback<ByteArray> {
+                            override fun onAnswer(
+                                answer: ByteArray,
+                                rcode: Int,
+                            ) {
+                                runCatching { ctx.rawSuccess(answer) }
+                            }
+
+                            override fun onError(error: DnsResolver.DnsException) {
+                                runCatching { ctx.errorCode(OsConstants.EIO) }
+                            }
+                        },
+                    )
+                } catch (_: Throwable) {
+                    runCatching { ctx.errorCode(OsConstants.EIO) }
+                }
+            }
+
+            override fun lookup(
+                ctx: ExchangeContext,
+                network: String,
+                domain: String,
+            ) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    ctx.errnoCode(OsConstants.ENOSYS)
+                    return
+                }
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val targetNetwork = cm?.let(::resolveDefaultNetwork)
+                val cancelSignal = CancellationSignal()
+                runCatching { ctx.onCancel { cancelSignal.cancel() } }
+                val type =
+                    when (network.lowercase()) {
+                        "ip4" -> DnsResolver.TYPE_A
+                        "ip6" -> DnsResolver.TYPE_AAAA
+                        else -> DnsResolver.TYPE_A
+                    }
+                try {
+                    DnsResolver.getInstance().query(
+                        targetNetwork,
+                        domain,
+                        type,
+                        DnsResolver.FLAG_EMPTY,
+                        dnsExecutor,
+                        cancelSignal,
+                        object : DnsResolver.Callback<MutableList<InetAddress>> {
+                            override fun onAnswer(
+                                answer: MutableList<InetAddress>,
+                                rcode: Int,
+                            ) {
+                                val joined = answer.mapNotNull { it.hostAddress }.joinToString(" ")
+                                runCatching {
+                                    if (joined.isBlank()) ctx.errorCode(0) else ctx.success(joined)
+                                }
+                            }
+
+                            override fun onError(error: DnsResolver.DnsException) {
+                                runCatching { ctx.errorCode(OsConstants.EIO) }
+                            }
+                        },
+                    )
+                } catch (_: Throwable) {
+                    runCatching { ctx.errorCode(OsConstants.EIO) }
+                }
+            }
+        }
 
     override fun lookupSFTPServer(): String = ""
 

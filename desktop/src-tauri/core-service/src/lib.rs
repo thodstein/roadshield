@@ -874,6 +874,8 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                                 | "path"
                                 | "domain_resolver"
                                 | "detour"
+                                | "inet4_range"
+                                | "inet6_range"
                         ) {
                             return Err(format!("dns.server.{key} is not allowed"));
                         }
@@ -888,8 +890,21 @@ pub fn validate_config_text(text: &str) -> Result<(), String> {
                         return Err("dns.server.tag is invalid".into());
                     }
                     let kind = server.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if !matches!(kind, "https" | "tls" | "quic" | "udp") {
+                    if !matches!(kind, "https" | "tls" | "quic" | "udp" | "fakeip") {
                         return Err("dns.server.type is not allowed".into());
+                    }
+                    if kind == "fakeip" {
+                        if let Some(r4) = server.get("inet4_range").and_then(|v| v.as_str()) {
+                            if !is_valid_ip_or_cidr(r4) {
+                                return Err("dns.server.inet4_range is not allowed".into());
+                            }
+                        }
+                        if let Some(r6) = server.get("inet6_range").and_then(|v| v.as_str()) {
+                            if !is_valid_ip_or_cidr(r6) {
+                                return Err("dns.server.inet6_range is not allowed".into());
+                            }
+                        }
+                        continue;
                     }
                     let host = server.get("server").and_then(|v| v.as_str()).unwrap_or("");
                     if !is_valid_dns_host(host) {

@@ -340,6 +340,155 @@ fun DnsScreen(
             }
         }
 
+        // Transport Profiles: Wi-Fi vs Mobile (4G/5G/LTE)
+        var editingMobile by remember { mutableStateOf(false) }
+        val activeTp = if (editingMobile) profile.mobileProfile else profile.wifiProfile
+        RsCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Профили сети: Wi-Fi и Мобильная", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Разные настройки MTU, QUIC, IPv4-only и обхода DPI автоматически применяются при смене сети.",
+                    fontSize = 10.sp,
+                    color = RoadShieldMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("auto" to "Авто", "wifi" to "Только Wi-Fi", "mobile" to "Только 4G/5G").forEach { (id, label) ->
+                        val active = profile.transportOverride.equals(id, ignoreCase = true)
+                        OutlinedButton(
+                            onClick = { vm.setTransportOverride(id) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                ),
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(false to "Настроить Wi-Fi", true to "Настроить 4G/5G").forEach { (mob, label) ->
+                        val sel = editingMobile == mob
+                        Button(
+                            onClick = { editingMobile = mob },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors =
+                                ButtonDefaults.buttonColors(
+                                    containerColor = if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                    contentColor = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                ),
+                        ) {
+                            Text(label, fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+                Text("MTU (${activeTp.tunMtu})", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(1280 to "1280 (Безоп.)", 1360 to "1360 (Баланс)", 1400 to "1400 (Макс.)").forEach { (mtu, label) ->
+                        val active = activeTp.tunMtu == mtu
+                        OutlinedButton(
+                            onClick = { vm.updateTransportProfile(editingMobile) { it.copy(tunMtu = mtu) } },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                ),
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Блокировать QUIC (UDP/443 — от зависаний)", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    androidx.compose.material3.Switch(
+                        checked = activeTp.blockQuic,
+                        onCheckedChange = { v -> vm.updateTransportProfile(editingMobile) { it.copy(blockQuic = v) } },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("IPv4-only (убирает IPv6 blackhole)", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    androidx.compose.material3.Switch(
+                        checked = activeTp.ipv4OnlyMode,
+                        onCheckedChange = { v -> vm.updateTransportProfile(editingMobile) { it.copy(ipv4OnlyMode = v) } },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("FakeIP (быстрый DNS 198.18.0.0/15)", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    androidx.compose.material3.Switch(
+                        checked = activeTp.fakeIpEnabled,
+                        onCheckedChange = { v -> vm.updateTransportProfile(editingMobile) { it.copy(fakeIpEnabled = v) } },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Smart Direct DoT (DNS не виснет на узле)", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    androidx.compose.material3.Switch(
+                        checked = activeTp.dnsRoutingMode == com.roadshield.core.network.model.DnsRoutingMode.SMART_DIRECT_DOT,
+                        onCheckedChange = { v ->
+                            vm.updateTransportProfile(editingMobile) {
+                                it.copy(
+                                    dnsRoutingMode =
+                                        if (v) {
+                                            com.roadshield.core.network.model.DnsRoutingMode.SMART_DIRECT_DOT
+                                        } else {
+                                            com.roadshield.core.network.model.DnsRoutingMode.TUNNELED
+                                        },
+                                )
+                            }
+                        },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Strict Route (Huawei — выкл. при сбоях)", modifier = Modifier.weight(1f), fontSize = 11.sp)
+                    androidx.compose.material3.Switch(
+                        checked = activeTp.strictRoute,
+                        onCheckedChange = { v -> vm.updateTransportProfile(editingMobile) { it.copy(strictRoute = v) } },
+                    )
+                }
+                Text("Анти-DPI (TLS Fragment)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        com.roadshield.core.network.model.TlsFragmentPreset.CLEAN to "Чистый",
+                        com.roadshield.core.network.model.TlsFragmentPreset.BALANCED to "Баланс",
+                        com.roadshield.core.network.model.TlsFragmentPreset.STRONG to "Жёсткий",
+                    ).forEach { (preset, label) ->
+                        val active = activeTp.tlsFragmentPreset == preset
+                        OutlinedButton(
+                            onClick = { vm.updateTransportProfile(editingMobile) { it.copy(tlsFragmentPreset = preset) } },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                ),
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Custom DNS & Fallback
         RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

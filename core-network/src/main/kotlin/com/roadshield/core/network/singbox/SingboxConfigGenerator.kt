@@ -3,6 +3,7 @@ package com.roadshield.core.network.singbox
 import com.roadshield.core.network.model.CLASH_API_CONTROLLER
 import com.roadshield.core.network.model.CleanServerCatalog
 import com.roadshield.core.network.model.CustomServerNode
+import com.roadshield.core.network.model.DnsRoutingMode
 import com.roadshield.core.network.model.DomainRoute
 import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoadShieldProfile
@@ -10,6 +11,8 @@ import com.roadshield.core.network.model.RoutingMode
 import com.roadshield.core.network.model.ServerProtocol
 import com.roadshield.core.network.model.ServiceDomains
 import com.roadshield.core.network.model.SmartDnsConfig
+import com.roadshield.core.network.model.TlsFragmentPreset
+import com.roadshield.core.network.model.TransportProfileSettings
 import com.roadshield.core.network.model.WorkerConfig
 import com.roadshield.core.network.model.sanitizeUtlsFingerprint
 import kotlinx.serialization.json.Json
@@ -53,7 +56,10 @@ class SingboxConfigGenerator(
      * - `claude-out` always includes `ai-leak-guard-block` and never `direct-out`;
      * - `dns-direct` uses UDP `77.88.8.8` (no broken DoH on IP).
      */
-    fun generateRuntime(profile: RoadShieldProfile): String {
+    fun generateRuntime(
+        profile: RoadShieldProfile,
+        isMobileNetwork: Boolean = false,
+    ): String {
         val problems = profile.validateForRuntime()
         require(problems.isEmpty()) { "Invalid RoadShield runtime profile: ${problems.joinToString("; ")}" }
         val cleanedDns = profile.smartDns.dohHost.trim().lowercase()
@@ -63,10 +69,11 @@ class SingboxConfigGenerator(
             } else {
                 profile
             }
+        val tp = effectiveProfile.effectiveTransportProfile(isMobileNetwork)
         if (effectiveProfile.routingMode == RoutingMode.DNS_ONLY) {
-            return prettyJson.encodeToString(JsonObject.serializer(), buildDnsOnlyConfig(effectiveProfile))
+            return prettyJson.encodeToString(JsonObject.serializer(), buildDnsOnlyConfig(effectiveProfile, tp))
         }
-        val legacyJson = buildRuntimeConfig(effectiveProfile)
+        val legacyJson = buildRuntimeConfig(effectiveProfile, tp)
         return SingboxConfigMigrator.migrateToCurrentSchema(
             prettyJson.encodeToString(JsonObject.serializer(), legacyJson),
         )
@@ -76,7 +83,10 @@ class SingboxConfigGenerator(
      * Builds a lightweight sing-box 1.15 configuration that hijacks DNS only (`172.19.0.2/32`)
      * over the user's selected DoH/DoT/DoQ resolver while leaving all traffic direct.
      */
-    private fun buildDnsOnlyConfig(profile: RoadShieldProfile): JsonObject {
+    private fun buildDnsOnlyConfig(
+        profile: RoadShieldProfile,
+        tp: TransportProfileSettings = TransportProfileSettings.defaultWifi(),
+    ): JsonObject {
         val rawDns = profile.smartDns.dohUrl
         val dnsUrl =
             if (rawDns.isBlank() || rawDns.contains("dns.mullvad.net", ignoreCase = true)) {
@@ -175,7 +185,7 @@ class SingboxConfigGenerator(
                     )
                 }
                 put("final", "dns-proxy")
-                put("strategy", "prefer_ipv4")
+                put("strategy", if (tp.ipv4OnlyMode) "ipv4_only" else "prefer_ipv4")
             }
             putJsonArray("inbounds") {
                 add(
@@ -185,7 +195,7 @@ class SingboxConfigGenerator(
                         put("interface_name", "RoadShield-TUN")
                         putJsonArray("address") { add("172.19.0.1/30") }
                         putJsonArray("route_address") { add("172.19.0.2/32") }
-                        put("mtu", 1400)
+                        put("mtu", tp.tunMtu)
                         put("auto_route", true)
                         put("strict_route", false)
                         put("stack", "system")
@@ -222,7 +232,10 @@ class SingboxConfigGenerator(
         }
     }
 
-    private fun buildRuntimeConfig(profile: RoadShieldProfile): JsonObject =
+    private fun buildRuntimeConfig(
+        profile: RoadShieldProfile,
+        tp: TransportProfileSettings,
+    ): JsonObject =
         buildJsonObject {
             putJsonObject("log") {
                 put("level", "info")
@@ -232,21 +245,25 @@ class SingboxConfigGenerator(
                 putJsonObject("cache_file") {
                     put("enabled", true)
                     put("path", "cache.db")
-                    put("store_fakeip", false)
+                    put("store_fakeip", tp.fakeIpEnabled)
                 }
                 putJsonObject("clash_api") {
                     put("external_controller", CLASH_API_CONTROLLER)
                     put("secret", profile.clashApiSecret)
                 }
             }
-            put("dns", buildRuntimeDns(profile))
-            put("inbounds", buildRuntimeInbounds(profile))
-            put("outbounds", buildRuntimeOutbounds(profile))
-            put("route", buildRuntimeRoute(profile))
+            put("dns", buildRuntimeDns(profile, tp))
+            put("inbounds", buildRuntimeInbounds(profile, tp))
+            put("outbounds", buildRuntimeOutbounds(profile, tp))
+            put("route", buildRuntimeRoute(profile, tp))
         }
 
-    private fun buildRuntimeDns(profile: RoadShieldProfile): JsonObject =
+    private fun buildRuntimeDns(
+        profile: RoadShieldProfile,
+        tp: TransportProfileSettings,
+    ): JsonObject =
         buildJsonObject {
+            val dnsStrategy = if (tp.ipv4OnlyMode) "ipv4_only" else "prefer_ipv4"
             val proxyDnsUrl =
                 if (profile.smartDns.dohHost.isBlank()) {
                     "https://freedns.controld.com/dns-query"
@@ -259,8 +276,10 @@ class SingboxConfigGenerator(
                         put("tag", "dns-proxy")
                         put("address", proxyDnsUrl)
                         put("address_resolver", "dns-bootstrap")
-                        put("strategy", "prefer_ipv4")
-                        put("detour", "primary-auto-out")
+                        put("strategy", dnsStrategy)
+                        if (tp.dnsRoutingMode == DnsRoutingMode.TUNNELED) {
+                            put("detour", "primary-auto-out")
+                        }
                     },
                 )
                 add(
@@ -309,6 +328,15 @@ class SingboxConfigGenerator(
                         put("address", "rcode://success")
                     },
                 )
+                if (tp.fakeIpEnabled) {
+                    add(
+                        buildJsonObject {
+                            put("type", "fakeip")
+                            put("tag", "dns-fakeip")
+                            put("inet4_range", "198.18.0.0/15")
+                        },
+                    )
+                }
             }
             putJsonArray("rules") {
                 add(
@@ -334,11 +362,24 @@ class SingboxConfigGenerator(
                         put("server", "dns-direct")
                     },
                 )
+                if (tp.fakeIpEnabled) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("query_type") {
+                                add("A")
+                                add("AAAA")
+                            }
+                            put("server", "dns-fakeip")
+                        },
+                    )
+                }
                 add(
                     buildJsonObject {
                         putJsonArray("domain_suffix") {
                             buildList {
                                 addAll(ServiceDomains.DNS_PROXY_DOMAINS)
+                                addAll(ServiceDomains.ANTIGRAVITY_API_DOMAINS)
+                                if (profile.bypassGoogleAuth) addAll(ServiceDomains.GOOGLE_AUTH_MEDIA_DOMAINS)
                                 addAll(ServiceDomains.HUGGINGFACE_DOMAINS)
                                 addAll(ServiceDomains.AUDIT_DOMAINS)
                                 if (profile.bypassAiExtended) addAll(ServiceDomains.AI_EXTENDED_DOMAINS)
@@ -353,11 +394,14 @@ class SingboxConfigGenerator(
                 )
             }
             put("final", "dns-direct")
-            put("strategy", "prefer_ipv4")
+            put("strategy", dnsStrategy)
             put("independent_cache", true)
         }
 
-    private fun buildRuntimeRoute(profile: RoadShieldProfile): JsonObject =
+    private fun buildRuntimeRoute(
+        profile: RoadShieldProfile,
+        tp: TransportProfileSettings,
+    ): JsonObject =
         buildJsonObject {
             put("auto_detect_interface", true)
             put(
@@ -387,6 +431,16 @@ class SingboxConfigGenerator(
                         put("outbound", "direct-out")
                     },
                 )
+                if (tp.blockQuic) {
+                    add(
+                        buildJsonObject {
+                            put("protocol", "quic")
+                            put("port", 443)
+                            put("network", "udp")
+                            put("action", "reject")
+                        },
+                    )
+                }
                 if (profile.dataSaverEnabled) {
                     add(
                         buildJsonObject {
@@ -439,7 +493,11 @@ class SingboxConfigGenerator(
                         outbound = "ai-general-out",
                         parts =
                             listOf(
-                                domainPart(ServiceDomains.GOOGLE_AI),
+                                domainPart(
+                                    ServiceDomains.GOOGLE_AI +
+                                        ServiceDomains.ANTIGRAVITY_API_DOMAINS +
+                                        if (profile.bypassGoogleAuth) ServiceDomains.GOOGLE_AUTH_MEDIA_DOMAINS else emptyList(),
+                                ),
                                 ruleSetPart(listOf("rs-google-ai")),
                             ),
                     ),
@@ -561,7 +619,10 @@ class SingboxConfigGenerator(
             }
         }
 
-    private fun buildRuntimeOutbounds(profile: RoadShieldProfile): JsonArray =
+    private fun buildRuntimeOutbounds(
+        profile: RoadShieldProfile,
+        tp: TransportProfileSettings,
+    ): JsonArray =
         buildJsonArray {
             val warpTag = OutboundChannel.WARP.outboundTag
             val workerTag = OutboundChannel.WORKER.outboundTag
@@ -604,8 +665,16 @@ class SingboxConfigGenerator(
                     if (!cfFreeActive && hasWarp) add(warpTag)
                 }
 
-            val urltestInterval = if (profile.transitMode) "1m" else "3m"
-            val urltestTolerance = if (profile.transitMode) 120 else 150
+            val urltestInterval =
+                if (profile.transitMode) "45s" else "${tp.urltestIntervalSec}s"
+            val urltestTolerance =
+                if (profile.transitMode) 100 else tp.urltestToleranceMs
+            val effectiveTlsPreset =
+                when {
+                    tp.tlsFragmentPreset == TlsFragmentPreset.STRONG -> TlsFragmentPreset.STRONG
+                    profile.tlsFragmentEnabled -> TlsFragmentPreset.BALANCED
+                    else -> tp.tlsFragmentPreset
+                }
 
             val preferredTag =
                 profile.preferredServerTag
@@ -837,7 +906,7 @@ class SingboxConfigGenerator(
                         profile.worker.backupProxyIps +
                             relayPresets.map { it.proxyIp }
                     ).distinct().filterNot { it.equals(profile.worker.proxyIp, true) }
-                add(buildWorkerOutbound(workerTag, profile.worker.copy(backupProxyIps = backupList), profile.tlsFragmentEnabled))
+                add(buildWorkerOutbound(workerTag, profile.worker.copy(backupProxyIps = backupList), effectiveTlsPreset != TlsFragmentPreset.CLEAN, effectiveTlsPreset == TlsFragmentPreset.STRONG))
                 relayPresets.forEach { relay ->
                     val fallbacks =
                         (
@@ -849,13 +918,14 @@ class SingboxConfigGenerator(
                         buildWorkerOutbound(
                             relay.outboundTag,
                             profile.worker.withProxyOverride(relay.proxyIp, fallbacks),
-                            profile.tlsFragmentEnabled,
+                            effectiveTlsPreset != TlsFragmentPreset.CLEAN,
+                            effectiveTlsPreset == TlsFragmentPreset.STRONG,
                         ),
                     )
                 }
             }
             customServers.forEach { node ->
-                add(buildCustomOutbound(node, profile.tlsFragmentEnabled))
+                add(buildCustomOutbound(node, effectiveTlsPreset != TlsFragmentPreset.CLEAN, effectiveTlsPreset == TlsFragmentPreset.STRONG))
             }
             add(
                 buildJsonObject {
@@ -905,6 +975,7 @@ class SingboxConfigGenerator(
         tag: String,
         worker: WorkerConfig,
         tlsFragment: Boolean = false,
+        recordFragment: Boolean = false,
     ): JsonObject =
         buildJsonObject {
             put("type", "vless")
@@ -917,7 +988,8 @@ class SingboxConfigGenerator(
                 put("server_name", worker.domain)
                 if (tlsFragment) {
                     put("fragment", true)
-                    put("fragment_fallback_delay", "200ms")
+                    put("fragment_fallback_delay", if (recordFragment) "500ms" else "200ms")
+                    if (recordFragment) put("record_fragment", true)
                 }
                 putJsonObject("utls") {
                     put("enabled", true)
@@ -938,6 +1010,7 @@ class SingboxConfigGenerator(
     private fun buildCustomOutbound(
         node: CustomServerNode,
         tlsFragment: Boolean = false,
+        recordFragment: Boolean = false,
     ): JsonObject =
         when (node.protocol) {
             ServerProtocol.VLESS_REALITY ->
@@ -982,7 +1055,8 @@ class SingboxConfigGenerator(
                         put("server_name", sniHost)
                         if (tlsFragment) {
                             put("fragment", true)
-                            put("fragment_fallback_delay", "200ms")
+                            put("fragment_fallback_delay", if (recordFragment) "500ms" else "200ms")
+                            if (recordFragment) put("record_fragment", true)
                         }
                         putJsonObject("utls") {
                             put("enabled", true)
@@ -1052,7 +1126,8 @@ class SingboxConfigGenerator(
                         put("server_name", node.sni.ifBlank { node.server })
                         if (tlsFragment) {
                             put("fragment", true)
-                            put("fragment_fallback_delay", "200ms")
+                            put("fragment_fallback_delay", if (recordFragment) "500ms" else "200ms")
+                            if (recordFragment) put("record_fragment", true)
                         }
                         putJsonObject("utls") {
                             put("enabled", true)
@@ -1259,7 +1334,10 @@ class SingboxConfigGenerator(
      * Runtime inbounds always expose a local authenticated mixed proxy so the in-app Traffic Light,
      * IP/DNS Audit, Speedtest, and quick tunnel probe work even when LAN hotspot sharing is off.
      */
-    private fun buildRuntimeInbounds(profile: RoadShieldProfile): JsonArray =
+    private fun buildRuntimeInbounds(
+        profile: RoadShieldProfile,
+        tp: TransportProfileSettings,
+    ): JsonArray =
         buildJsonArray {
             add(
                 buildJsonObject {
@@ -1268,11 +1346,13 @@ class SingboxConfigGenerator(
                     put("interface_name", "RoadShield-TUN")
                     putJsonArray("address") {
                         add("172.19.0.1/30")
-                        add("fdfe:dcba:9876::1/126")
+                        if (!tp.ipv4OnlyMode) {
+                            add("fdfe:dcba:9876::1/126")
+                        }
                     }
-                    put("mtu", 1400)
+                    put("mtu", tp.tunMtu)
                     put("auto_route", true)
-                    put("strict_route", true)
+                    put("strict_route", tp.strictRoute)
                     put("stack", "system")
                 },
             )

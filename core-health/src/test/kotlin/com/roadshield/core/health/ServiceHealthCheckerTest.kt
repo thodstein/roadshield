@@ -82,8 +82,28 @@ class ServiceHealthCheckerTest {
         val results = checker.checkAll()
         assertEquals(8, results.size)
         assertEquals(TargetService.entries.toSet(), results.map { it.service }.toSet())
-        assertEquals(8, requested.size)
+        assertEquals(9, requested.size)
+        assertTrue(requested.contains(ServiceHealthChecker.ANTIGRAVITY_API_URL))
         assertTrue(results.all { it.status == HealthStatus.GREEN })
+    }
+
+    @Test
+    fun `antigravity flags yellow when landing ok but api unreachable`() {
+        val partial =
+            ServiceHealthChecker { url, _, _ ->
+                if (url == ServiceHealthChecker.ANTIGRAVITY_API_URL) {
+                    ProbeResult.NetworkError("timeout")
+                } else {
+                    response(200, 100)
+                }
+            }.check(TargetService.ANTIGRAVITY)
+        assertEquals(HealthStatus.YELLOW, partial.status)
+        assertTrue(partial.detail.contains("API Antigravity"))
+
+        val full =
+            ServiceHealthChecker { _, _, _ -> response(200, 100) }.check(TargetService.ANTIGRAVITY)
+        assertEquals(HealthStatus.GREEN, full.status)
+        assertTrue(full.detail.contains("Веб + API OK"))
     }
 
     @Test

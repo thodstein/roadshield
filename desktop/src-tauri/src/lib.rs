@@ -1070,7 +1070,8 @@ fn ensure_config_from_profile(state: &SidecarState) -> Result<(PathBuf, String),
     } else {
         select_connect_channel(&profile)
     };
-    let mut config_text = config::generate_runtime_config(&effective)?;
+    let is_mobile = detect_is_mobile_network();
+    let mut config_text = config::generate_runtime_config_for_network(&effective, is_mobile)?;
     // Automatically pick free local ports if 10808/9090 are occupied (e.g. by another proxy like xray).
     let mixed_port = pick_free_local_port(10808, 10818, 10838);
     let clash_port = pick_free_local_port(9090, 9095, 9115);
@@ -2323,9 +2324,117 @@ async fn vet_existing_servers() -> Result<serde_json::Value, String> {
     }))
 }
 
+fn detect_is_mobile_network() -> bool {
+    let (key, ssid, is_wifi) = detect_current_wifi_ssid();
+    if is_wifi {
+        let lower = ssid.to_ascii_lowercase();
+        // Common phone-hotspot SSIDs are treated as mobile when override is auto.
+        if lower.contains("iphone") || lower.contains("androidap") || lower.contains("galaxy") || lower.contains("huawei") {
+            return true;
+        }
+        return false;
+    }
+    let lower_key = key.to_ascii_lowercase();
+    lower_key.contains("mobile") || lower_key.contains("cellular") || lower_key.contains("wwan") || lower_key.contains("rmnet")
+}
+
+fn guess_routed_outbound(profile: &ProfileInput, raw_domain: &str) -> String {
+    let d = raw_domain
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let ends_any = |list: &[&str]| {
+        list.iter().any(|s| {
+            let clean = s.trim_start_matches('.');
+            d == clean || d.ends_with(&format!(".{clean}"))
+        })
+    };
+    if ends_any(config::DIRECT_TLDS) || ends_any(config::DIRECT_RU_SERVICES) {
+        return "direct-out".into();
+    }
+    if ends_any(config::CLAUDE_DOMAINS) {
+        return "claude-out".into();
+    }
+    if ends_any(config::TELEGRAM_DOMAINS) {
+        return "telegram-out".into();
+    }
+    if ends_any(config::OPENAI_DOMAINS)
+        || ends_any(config::GOOGLE_AI_DOMAINS)
+        || ends_any(config::ANTIGRAVITY_API_DOMAINS)
+        || (profile.bypass_google_auth && ends_any(config::GOOGLE_AUTH_MEDIA_DOMAINS))
+        || (profile.bypass_ai_extended && ends_any(config::AI_EXTENDED_DOMAINS))
+    {
+        return "ai-general-out".into();
+    }
+    if ends_any(config::YOUTUBE_DOMAINS) {
+        return "youtube-out".into();
+    }
+    if ends_any(config::HUGGINGFACE_DOMAINS) {
+        return "huggingface-out".into();
+    }
+    if profile.bypass_dev_cloud && ends_any(config::DEV_CLOUD_DOMAINS) {
+        return "dev-cloud-out".into();
+    }
+    if profile.bypass_media_travel && ends_any(config::MEDIA_TRAVEL_DOMAINS) {
+        return "media-travel-out".into();
+    }
+    if profile.bypass_productivity && ends_any(config::PRODUCTIVITY_DOMAINS) {
+        return "primary-auto-out".into();
+    }
+    if profile.bypass_social_comm && ends_any(config::SOCIAL_COMM_DOMAINS) {
+        return "non-worker-auto-out".into();
+    }
+    if profile.custom_proxy_domains.iter().any(|s| d == *s || d.ends_with(&format!(".{s}"))) {
+        return "primary-auto-out".into();
+    }
+    if profile.full_tunnel_mode {
+        "primary-auto-out".into()
+    } else {
+        "direct-out".into()
+    }
+}
+
+#[tauri::command]
+async fn diagnose_site(
+    state: State<'_, SidecarState>,
+    domain: String,
+) -> Result<health::SiteTroubleshootResult, String> {
+    let running = get_status(state.clone()).running;
+    let port = if running {
+        Some(state.mixed_port.load(Ordering::Relaxed))
+    } else {
+        None
+    };
+    let (profile, user, pass) = match load_profile_raw()
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
+    {
+        Some(p) => (Some(p.clone()), Some(p.hotspot_user), Some(p.hotspot_password)),
+        None => (None, None, None),
+    };
+    let routed = profile
+        .as_ref()
+        .map(|p| guess_routed_outbound(p, &domain))
+        .unwrap_or_else(|| "unknown".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        health::diagnose_site(&domain, &routed, port, user.as_deref(), pass.as_deref())
+    })
+    .await
+    .map_err(|e| format!("diagnose_site failed: {e}"))
+}
+
 #[tauri::command]
 fn get_current_network_info() -> serde_json::Value {
     let (network_key, ssid, is_wifi) = detect_current_wifi_ssid();
+    let is_mobile = detect_is_mobile_network();
     let np = load_network_profiles();
     let known = np.records().iter().any(|r| r.key == network_key);
     let competing_vpn = detect_competing_vpn_adapter();
@@ -2333,6 +2442,7 @@ fn get_current_network_info() -> serde_json::Value {
         "network_key": network_key,
         "ssid": ssid,
         "is_wifi": is_wifi,
+        "is_mobile": is_mobile,
         "is_new_wifi": is_wifi && !known,
         "competing_vpn": competing_vpn,
     })
@@ -3872,6 +3982,17 @@ pub fn run() {
             }
             spawn_resume_watcher(app.handle().clone());
             spawn_watchdog(app.handle().clone());
+            let resume_handle = app.handle().clone();
+            platform::spawn_power_resume_listener(move || {
+                // Win32 WM_POWERBROADCAST (PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND).
+                let state = resume_handle.state::<SidecarState>();
+                let was_running = get_status(state.clone()).running;
+                if !was_running {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2500));
+                let _ = do_fix(state.inner());
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -3957,7 +4078,8 @@ pub fn run() {
             run_speedtest,
             get_autostart_enabled,
             set_autostart_enabled,
-            install_or_update_core_service
+            install_or_update_core_service,
+            diagnose_site
         ])
         .run(tauri::generate_context!())
         .expect("error while running RoadShield Desktop");

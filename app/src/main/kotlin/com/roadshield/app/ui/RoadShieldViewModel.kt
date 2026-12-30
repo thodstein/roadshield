@@ -52,6 +52,7 @@ class RoadShieldViewModel(
     val lastSrsUpdate = repository.lastSrsUpdate
     val trafficStats = repository.trafficStats
     val speedtest = repository.speedtest
+    val siteTroubleshoot = repository.siteTroubleshoot
     val suggestFullTunnelWifi = repository.suggestFullTunnelWifi
     val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
 
@@ -173,6 +174,19 @@ class RoadShieldViewModel(
     fun setAutoRefreshHours(hours: Int) = repository.setAutoRefreshHours(hours)
 
     fun setGeoipRuDirect(enabled: Boolean) = repository.setGeoipRuDirect(enabled)
+
+    fun setBypassGoogleAuth(enabled: Boolean) = repository.setBypassGoogleAuth(enabled)
+
+    fun setTransportOverride(overrideMode: String) = repository.setTransportOverride(overrideMode)
+
+    fun updateTransportProfile(
+        isMobile: Boolean,
+        transform: (com.roadshield.core.network.model.TransportProfileSettings) -> com.roadshield.core.network.model.TransportProfileSettings,
+    ) = repository.updateTransportProfile(isMobile, transform)
+
+    fun diagnoseSite(domain: String) = repository.diagnoseSite(domain)
+
+    fun clearSiteTroubleshoot() = repository.clearSiteTroubleshoot()
 
     fun setAccentColor(accent: String) = repository.setAccentColor(accent)
 

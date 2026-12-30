@@ -219,6 +219,78 @@ data class CustomDomainRule(
 )
 
 @Serializable
+enum class DnsRoutingMode {
+    /** Direct encrypted DoT/DoH (e.g. tls://dns.malw.link:853) with tunneled fallback so DNS never stalls on a slow node. */
+    SMART_DIRECT_DOT,
+
+    /** All non-direct DNS goes through primary-auto-out tunnel for maximum privacy. */
+    TUNNELED,
+}
+
+@Serializable
+enum class TlsFragmentPreset {
+    /** No TLS fragmentation — fastest TTFB and throughput on unthrottled links. */
+    CLEAN,
+
+    /** Single ClientHello fragment (200ms fallback) — balanced anti-DPI. */
+    BALANCED,
+
+    /** ClientHello + record_fragment (500ms fallback) — aggressive anti-TSPU. */
+    STRONG,
+}
+
+/**
+ * Per-network transport tuning (separate profiles for Wi-Fi vs Mobile 4G/5G/LTE).
+ */
+@Serializable
+data class TransportProfileSettings(
+    val tunMtu: Int = 1400,
+    val blockQuic: Boolean = true,
+    val ipv4OnlyMode: Boolean = true,
+    val fakeIpEnabled: Boolean = false,
+    val dnsRoutingMode: DnsRoutingMode = DnsRoutingMode.SMART_DIRECT_DOT,
+    val tlsFragmentPreset: TlsFragmentPreset = TlsFragmentPreset.BALANCED,
+    val strictRoute: Boolean = true,
+    val urltestIntervalSec: Int = 180,
+    val urltestToleranceMs: Int = 150,
+) {
+    fun normalized(): TransportProfileSettings =
+        copy(
+            tunMtu = tunMtu.coerceIn(1280, 1400),
+            urltestIntervalSec = urltestIntervalSec.coerceIn(30, 600),
+            urltestToleranceMs = urltestToleranceMs.coerceIn(50, 500),
+        )
+
+    companion object {
+        fun defaultWifi(): TransportProfileSettings =
+            TransportProfileSettings(
+                tunMtu = 1400,
+                blockQuic = true,
+                ipv4OnlyMode = true,
+                fakeIpEnabled = false,
+                dnsRoutingMode = DnsRoutingMode.SMART_DIRECT_DOT,
+                tlsFragmentPreset = TlsFragmentPreset.BALANCED,
+                strictRoute = true,
+                urltestIntervalSec = 180,
+                urltestToleranceMs = 150,
+            )
+
+        fun defaultMobile(): TransportProfileSettings =
+            TransportProfileSettings(
+                tunMtu = 1280,
+                blockQuic = true,
+                ipv4OnlyMode = true,
+                fakeIpEnabled = false,
+                dnsRoutingMode = DnsRoutingMode.SMART_DIRECT_DOT,
+                tlsFragmentPreset = TlsFragmentPreset.BALANCED,
+                strictRoute = false,
+                urltestIntervalSec = 60,
+                urltestToleranceMs = 120,
+            )
+    }
+}
+
+@Serializable
 data class RoadShieldProfile(
     val warp: WarpConfig,
     val worker: WorkerConfig,
@@ -277,7 +349,25 @@ data class RoadShieldProfile(
     val darkTheme: Boolean = true,
     /** Auto-connect VPN on device boot if VPN consent was already granted. */
     val autoConnectOnBoot: Boolean = false,
+    /** Route Google OAuth & media domains (accounts/oauth2/sts/storage/lh3) through proxy in Smart mode (ON by default, toggleable). */
+    val bypassGoogleAuth: Boolean = true,
+    /** Active transport override: "auto", "wifi", or "mobile". */
+    val transportOverride: String = "auto",
+    /** Separate transport tuning for Wi-Fi networks (default MTU 1400). */
+    val wifiProfile: TransportProfileSettings = TransportProfileSettings.defaultWifi(),
+    /** Separate transport tuning for Mobile 4G/5G/LTE networks (default MTU 1280). */
+    val mobileProfile: TransportProfileSettings = TransportProfileSettings.defaultMobile(),
 ) {
+    fun effectiveTransportProfile(isMobileNetwork: Boolean): TransportProfileSettings {
+        val useMobile =
+            when (transportOverride.lowercase()) {
+                "mobile" -> true
+                "wifi" -> false
+                else -> isMobileNetwork
+            }
+        val base = if (useMobile) mobileProfile else wifiProfile
+        return base.normalized()
+    }
     fun hasValidWarp(): Boolean = warp.validate().isEmpty()
 
     fun hasValidWorker(): Boolean = worker.validate().isEmpty()
