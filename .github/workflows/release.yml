@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v1.2.7)"
+        description: "Release tag (must match app versionName, for example v2.6.0)"
         required: true
         type: string
-        default: "v2.1.0"
+        default: "v2.6.0"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false
@@ -95,7 +95,12 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag: ${TAG} (expected e.g. v1.2.7)" >&2
+            echo "Invalid release tag: ${TAG} (expected e.g. v2.6.0)" >&2
+            exit 1
+          fi
+          APP_VERSION=$(grep -E 'versionName[[:space:]]*=' app/build.gradle.kts | grep -oE '"[^"]+"' | head -n1 | tr -d '"')
+          if [ "${TAG#v}" != "$APP_VERSION" ]; then
+            echo "Tag ${TAG} does not match app versionName ${APP_VERSION}: bump versionName/versionCode or use tag v${APP_VERSION}" >&2
             exit 1
           fi
           if [ -f release-assets/roadshield-release.apk ]; then
@@ -180,8 +185,18 @@ jobs:
           EOF
           cd worker
           npm ci --no-audit --no-fund
-          npx wrangler kv key put "updates/roadshield.apk" --binding=RELEASES --path "../$APK" --remote
-          npx wrangler kv key put "updates/latest.json" --binding=RELEASES --path "../release-assets/latest.json" --remote
+          MIRROR_OK=1
+          if ! npx wrangler kv key put "updates/roadshield.apk" --binding=RELEASES --path "../$APK" --remote; then
+            MIRROR_OK=0
+          fi
+          if [ "$MIRROR_OK" = "1" ] && ! npx wrangler kv key put "updates/latest.json" --binding=RELEASES --path "../release-assets/latest.json" --remote; then
+            MIRROR_OK=0
+          fi
+          if [ "$MIRROR_OK" != "1" ]; then
+            echo "::warning title=Update mirror skipped::Cloudflare KV publication failed (expired/deactivated credentials or API outage). GitHub Release assets are valid; update mirror manifest/APK were not updated."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "Update mirror published: ${MIRROR}/latest.json (versionCode ${VERSION_CODE})"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
