@@ -13,6 +13,7 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const TLS_SERVER_NAME: &str = "roadshield-sync.local";
 
@@ -47,10 +48,7 @@ impl TlsIdentity {
     }
 
     pub fn to_der(&self) -> (Vec<u8>, Vec<u8>) {
-        (
-            self.cert_der.as_ref().to_vec(),
-            self.key_pkcs8_der.clone(),
-        )
+        (self.cert_der.as_ref().to_vec(), self.key_pkcs8_der.clone())
     }
 
     pub fn cert_sha256(&self) -> [u8; 32] {
@@ -87,9 +85,7 @@ fn verify_pinned_leaf(
     if let Some(expected) = expected_leaf_sha256 {
         let actual = sha256_bytes(end_entity.as_ref());
         if !constant_time_eq(&actual, &expected) {
-            return Err(rustls::Error::General(
-                "pinned certificate mismatch".into(),
-            ));
+            return Err(rustls::Error::General("pinned certificate mismatch".into()));
         }
     }
     Ok(())
@@ -246,6 +242,49 @@ fn client_config_pinned(
     Ok(Arc::new(config))
 }
 
+/// Performs a real TLS handshake against `host:port` for `sni` within `timeout` and returns
+/// handshake latency in milliseconds. Used by server discovery as a TCP false-positive filter
+/// (a local proxy can accept TCP for any host); certificates are not verified because proxy node
+/// certificates are not trusted anchors.
+pub fn probe_tls_reachable(host: &str, port: u16, sni: &str, timeout: Duration) -> Option<u64> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Instant;
+    let started = Instant::now();
+    let server_name_text = if sni.trim().is_empty() {
+        host.to_string()
+    } else {
+        sni.trim().to_string()
+    };
+    let server_name = ServerName::try_from(server_name_text).ok()?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(AcceptAnyServerCert {
+        provider: Arc::clone(&provider),
+        expected_leaf_sha256: None,
+    });
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let config = Arc::new(config);
+    let addrs: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let Ok(mut conn) = ClientConnection::new(Arc::clone(&config), server_name.clone()) else {
+            continue;
+        };
+        if conn.complete_io(&mut stream).is_ok() {
+            return Some(started.elapsed().as_millis() as u64);
+        }
+    }
+    None
+}
+
 pub fn server_config(identity: &TlsIdentity) -> Result<Arc<ServerConfig>, String> {
     server_config_pinned(identity, None)
 }
@@ -295,9 +334,7 @@ pub fn accept(stream: TcpStream, identity: &TlsIdentity) -> Result<TlsServerStre
     accept_pinned(stream, identity, None)
 }
 
-fn peer_cert_sha256(
-    certificates: Option<&[CertificateDer<'static>]>,
-) -> Result<[u8; 32], String> {
+fn peer_cert_sha256(certificates: Option<&[CertificateDer<'static>]>) -> Result<[u8; 32], String> {
     let chain = certificates.ok_or_else(|| "peer certificate is not available".to_string())?;
     let leaf = chain
         .first()

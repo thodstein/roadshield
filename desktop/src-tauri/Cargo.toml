@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "roadshield-desktop"
-version = "2.5.0"
+version = "2.6.0"
 description = "RoadShield Desktop - Windows companion (Tauri v2)"
 authors = ["RoadShield"]
 edition = "2021"
@@ -28,7 +28,7 @@ roadshield-core-service = { path = "core-service" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "io-util", "sync", "time"] }
-ureq = { version = "2.12", default-features = false, features = ["native-tls", "json", "charset"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json", "charset"] }
 sha2 = "0.10"
 aes-gcm = "0.10"
 pbkdf2 = "0.12"
@@ -40,6 +40,11 @@ mdns-sd = "0.11"
 if-addrs = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = "0.13"
+
+# Keeps the final app crate within LLVM memory limits on 8 GB shared hosts.
+[profile.release.package.roadshield-desktop]
+opt-level = 2
+codegen-units = 4
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }

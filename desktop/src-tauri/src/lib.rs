@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod failover;
 pub mod health;
 pub mod mdns;
+pub mod mesh;
 pub mod pac;
 pub mod pac_server;
 pub mod platform;
@@ -1351,26 +1352,31 @@ fn load_node_reliability() -> std::collections::BTreeMap<String, (u32, u32)> {
 }
 
 fn spawn_startup_urltest_retest(clash_port: u16) {
-    let secret = load_profile_raw()
+    // Intentionally lightweight: in mesh mode groups start on their first member (the config
+    // sorts verified/pinned nodes and groups first) and sing-box re-tests them at the configured
+    // interval. Forcing group delay tests on every group/nested mesh group right after connect
+    // stormed fragile public nodes with parallel probes and broke the first seconds of traffic;
+    // for plain VPN only the primary group is re-ranked once.
+    let Some(profile) = load_profile_raw()
         .ok()
         .and_then(|raw| serde_json::from_str::<ProfileInput>(&raw).ok())
-        .map(|p| p.clash_secret)
-        .unwrap_or_default();
-    if secret.is_empty() {
+    else {
+        return;
+    };
+    if profile.mesh.enabled || profile.clash_secret.is_empty() {
         return;
     }
+    let secret = profile.clash_secret;
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1200));
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
-        for group in ["primary-auto-out", "non-worker-auto-out"] {
-            let url = format!(
-                "http://127.0.0.1:{clash_port}/group/{group}/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=4500"
-            );
-            let _ = agent
-                .get(&url)
-                .set("Authorization", &format!("Bearer {secret}"))
-                .call();
-        }
+        std::thread::sleep(Duration::from_millis(2200));
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let url = format!(
+            "http://127.0.0.1:{clash_port}/group/primary-auto-out/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=3500"
+        );
+        let _ = agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {secret}"))
+            .call();
     });
 }
 
@@ -1395,31 +1401,126 @@ fn record_node_outcome(tag: &str, ok: bool) {
     }
 }
 
-fn merge_preserving_pinned(mut fresh: Vec<servers::CustomServerNode>, existing: Vec<servers::CustomServerNode>, max_total: usize) -> Vec<servers::CustomServerNode> {
-    let mut pinned: Vec<servers::CustomServerNode> = Vec::new();
-    let mut rest_old: Vec<servers::CustomServerNode> = Vec::new();
-    for old in existing {
-        if old.pinned {
-            pinned.push(old);
+struct PoolDiscoveryResult {
+    nodes: Vec<servers::CustomServerNode>,
+    fetched: usize,
+    tls_alive: usize,
+    alive: usize,
+    quarantined: usize,
+}
+
+/// Serializes discovery pipeline runs (UI button, Mesh refresh, watchdog auto-refresh, fix)
+/// so two ephemeral sing-box scanners never fight over the same network/CPU budget.
+static POOL_DISCOVERY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Shared discovery pipeline: broad per-feed pool (round-robin) -> fast DNS + TLS handshake
+/// pre-filter -> real-protocol Clash delay scan -> deep service vetting (best-effort).
+fn run_pool_discovery(
+    sources: &[(&str, &str)],
+    dpi_resistant_only: bool,
+    do_deep: bool,
+) -> PoolDiscoveryResult {
+    let _discovery_guard = POOL_DISCOVERY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let quarantined: std::collections::HashSet<String> = load_quarantine()
+        .active(SystemClock.now_ms() as i64)
+        .into_iter()
+        .map(|q| q.address.split(':').next().unwrap_or("").to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sidecar = find_sidecar();
+    let has_sidecar = sidecar.is_some();
+    let (candidates, fetched_count) =
+        servers::collect_feed_candidates(sources, &quarantined, dpi_resistant_only, 16000);
+    // Reality servers only answer authenticated Reality ClientHellos; unauthenticated probes
+    // are forwarded to the SNI decoy and usually time out. So only WS/TLS/Trojan go through the
+    // TLS handshake pre-filter, while every Reality node is validated by the real-protocol scan.
+    let (reality_candidates, tls_candidates): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|n| matches!(n.protocol, servers::ServerProtocol::VlessReality));
+    let mut pre_scan = servers::probe_tls_candidates(&tls_candidates, 1800, 256);
+    pre_scan.extend(reality_candidates);
+    let tls_alive_count = pre_scan.len();
+    let handshake_alive = if let Some(ref sb) = sidecar {
+        let workdir = sb
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(app_data_dir);
+        let scan_input: Vec<servers::CustomServerNode> = pre_scan.into_iter().take(8000).collect();
+        servers::singbox_batch_delay_scan(sb, &workdir, &scan_input, 8000)
+    } else {
+        pre_scan.into_iter().take(32).collect()
+    };
+    let alive_count = handshake_alive.len();
+    let scan_alive_snapshot = handshake_alive.clone();
+    let (vetted_nodes, dirty_hosts) = if do_deep && !handshake_alive.is_empty() {
+        if let Some(ref sb) = sidecar {
+            let workdir = sb
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(app_data_dir);
+            // Deep vet is best-effort: a vet-side failure must not discard nodes that
+            // passed the real-protocol delay scan.
+            servers::deep_vet_with_singbox(sb, &workdir, &handshake_alive)
+                .unwrap_or_else(|_| (scan_alive_snapshot, Vec::new()))
         } else {
-            rest_old.push(old);
+            (handshake_alive, Vec::new())
         }
+    } else {
+        (handshake_alive, Vec::new())
+    };
+    let vetted_now = SystemClock.now_ms() as i64;
+    // Keep every node that passed the real-protocol scan: on hostile networks a node may
+    // reach the scan probe while individual service checks time out. Verified flags stay
+    // honest and sorted first so the UI can still prefer clean nodes.
+    let mut final_nodes: Vec<servers::CustomServerNode> = if do_deep && has_sidecar {
+        vetted_nodes
+            .into_iter()
+            .map(|mut n| {
+                n.last_verified_ms = vetted_now;
+                n
+            })
+            .collect()
+    } else {
+        vetted_nodes
+    };
+    final_nodes.sort_by(|a, b| {
+        let bucket = |n: &servers::CustomServerNode| -> u8 {
+            if n.verified_hf && n.verified_claude && n.verified_telegram {
+                2
+            } else if n.verified_hf
+                || n.verified_claude
+                || n.verified_telegram
+                || n.verified_youtube
+            {
+                1
+            } else {
+                0
+            }
+        };
+        bucket(b)
+            .cmp(&bucket(a))
+            .then_with(|| (b.last_latency_ms > 0).cmp(&(a.last_latency_ms > 0)))
+            .then_with(|| b.quality_score.cmp(&a.quality_score))
+            .then_with(|| a.last_latency_ms.cmp(&b.last_latency_ms))
+    });
+    let quarantined_count = dirty_hosts.len();
+    if !dirty_hosts.is_empty() {
+        let mut q = load_quarantine();
+        let now = SystemClock.now_ms() as i64;
+        for host in &dirty_hosts {
+            q.quarantine(host, warp::QuarantineReason::Http403, now);
+        }
+        save_quarantine(&q);
     }
-    let mut merged: Vec<servers::CustomServerNode> = pinned;
-    for node in fresh.drain(..) {
-        if !merged.iter().any(|m| m.server.eq_ignore_ascii_case(&node.server) && m.port == node.port) {
-            merged.push(node);
-        }
+    PoolDiscoveryResult {
+        nodes: final_nodes,
+        fetched: fetched_count,
+        tls_alive: tls_alive_count,
+        alive: alive_count,
+        quarantined: quarantined_count,
     }
-    for old in rest_old {
-        if merged.len() >= max_total {
-            break;
-        }
-        if !merged.iter().any(|m| m.server.eq_ignore_ascii_case(&old.server) && m.port == old.port) {
-            merged.push(old);
-        }
-    }
-    merged
 }
 
 fn refresh_subscription_pool(force_even_if_populated: bool, extra_urls: &[String]) -> Option<usize> {
@@ -1428,17 +1529,11 @@ fn refresh_subscription_pool(force_even_if_populated: bool, extra_urls: &[String
     let verified_alive = profile
         .active_custom_servers()
         .into_iter()
-        .filter(|n| n.verified_hf || n.verified_claude || n.verified_telegram)
+        .filter(|n| n.verified_hf || n.verified_claude || n.verified_telegram || n.verified_youtube)
         .count();
     if !force_even_if_populated && profile.active_custom_servers().len() >= 2 && verified_alive >= 1 {
         return None;
     }
-    let quarantined: std::collections::HashSet<String> = load_quarantine()
-        .active(SystemClock.now_ms() as i64)
-        .into_iter()
-        .map(|q| q.address.split(':').next().unwrap_or("").to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
     let mut owned_sources: Vec<(String, String)> = Vec::new();
     for (idx, u) in extra_urls.iter().enumerate() {
         let trimmed = u.trim();
@@ -1453,54 +1548,63 @@ fn refresh_subscription_pool(force_even_if_populated: bool, extra_urls: &[String
         .iter()
         .map(|(id, url)| (id.as_str(), url.as_str()))
         .collect();
-    let (alive, _) = servers::discover_and_vet_candidates(&sources, &quarantined, true, 16);
-    if alive.is_empty() {
+    let result = run_pool_discovery(&sources, true, true);
+    if result.nodes.is_empty() {
         return None;
     }
-    let now_ms = SystemClock.now_ms() as i64;
-    let final_nodes: Vec<servers::CustomServerNode> = if let Some(sb) = find_sidecar() {
-        let wd = sb.parent().map(|p| p.to_path_buf()).unwrap_or_else(app_data_dir);
-        match servers::deep_vet_with_singbox(&sb, &wd, &alive) {
-            Ok((vetted, dirty)) => {
-                if !dirty.is_empty() {
-                    let mut q = load_quarantine();
-                    for h in &dirty {
-                        q.quarantine(h, warp::QuarantineReason::Http403, now_ms);
-                    }
-                    save_quarantine(&q);
-                }
-                vetted
-                    .into_iter()
-                    .filter(|n| n.verified_hf || n.verified_claude)
-                    .map(|mut n| {
-                        n.last_verified_ms = now_ms;
-                        n
-                    })
-                    .collect()
-            }
-            Err(_) => alive,
+    let count = result.nodes.len();
+    // Replace stale dead nodes with freshly scan-alive ones; keep pinned nodes and
+    // already-verified survivors.
+    let pinned: Vec<servers::CustomServerNode> = profile
+        .custom_servers
+        .iter()
+        .filter(|n| n.pinned)
+        .cloned()
+        .collect();
+    let old_verified: Vec<servers::CustomServerNode> = profile
+        .custom_servers
+        .iter()
+        .filter(|n| {
+            !n.pinned
+                && (n.verified_hf || n.verified_claude || n.verified_telegram || n.verified_youtube)
+        })
+        .cloned()
+        .collect();
+    let mut merged: Vec<servers::CustomServerNode> = pinned;
+    for node in result.nodes {
+        if !merged
+            .iter()
+            .any(|m| m.server.eq_ignore_ascii_case(&node.server) && m.port == node.port)
+        {
+            merged.push(node);
         }
-    } else {
-        alive
-    };
-    if final_nodes.is_empty() {
-        return None;
     }
-    let count = final_nodes.len();
-    profile.custom_servers = merge_preserving_pinned(final_nodes, profile.custom_servers, 32);
+    for old in old_verified {
+        if merged.len() >= 32 {
+            break;
+        }
+        if !merged
+            .iter()
+            .any(|m| m.server.eq_ignore_ascii_case(&old.server) && m.port == old.port)
+        {
+            merged.push(old);
+        }
+    }
+    merged.truncate(32);
+    profile.custom_servers = merged;
     if profile.preferred_server_tag.trim().is_empty() {
         profile.preferred_server_tag = "auto".into();
     }
+    let now_ms = SystemClock.now_ms() as i64;
     if let Ok(json) = serde_json::to_string(&profile) {
         let _ = save_profile_raw(json);
     }
     let _ = std::fs::create_dir_all(app_data_dir());
-    let _ = std::fs::write(sub_refresh_file(), serde_json::json!({ "last_refresh_ms": now_ms }).to_string());
+    let _ = std::fs::write(
+        sub_refresh_file(),
+        serde_json::json!({ "last_refresh_ms": now_ms }).to_string(),
+    );
     Some(count)
-}
-
-fn auto_refresh_pool_if_low() -> Option<usize> {
-    refresh_subscription_pool(false, &[])
 }
 
 fn push_watchdog_event(wd: &Arc<Mutex<WatchdogStatus>>, msg: String) {
@@ -1518,6 +1622,7 @@ fn spawn_watchdog(handle: tauri::AppHandle) {
         let mut last_switch = Instant::now() - Duration::from_secs(120);
         let mut last_full_fix = Instant::now() - Duration::from_secs(300);
         let mut last_sub_check = Instant::now() - Duration::from_secs(700);
+        let mut was_running = false;
         loop {
             std::thread::sleep(Duration::from_secs(20));
             let state = handle.state::<SidecarState>();
@@ -1548,7 +1653,21 @@ fn spawn_watchdog(handle: tauri::AppHandle) {
                     }
                 }
             }
-            if !is_tunnel_running_now(state.inner()) {
+            let running_now = is_tunnel_running_now(state.inner());
+            // Never carry failure counters across tunnel sessions: a fresh connection must get
+            // its full grace period, otherwise an old failure streak triggers an immediate fix.
+            if running_now != was_running {
+                was_running = running_now;
+                if running_now {
+                    if let Ok(mut g) = state.watchdog.lock() {
+                        g.consecutive_failures = 0;
+                    }
+                }
+            }
+            if !running_now {
+                if let Ok(mut g) = state.watchdog.lock() {
+                    g.consecutive_failures = 0;
+                }
                 if profile.auto_connect_untrusted_wifi {
                     let (_, ssid, is_wifi) = detect_current_wifi_ssid();
                     if is_wifi && !ssid.is_empty() {
@@ -1609,14 +1728,14 @@ fn spawn_watchdog(handle: tauri::AppHandle) {
             } else {
                 0
             };
-            if failures >= 2 && last_switch.elapsed() >= Duration::from_secs(60) {
+            if failures >= 3 && last_switch.elapsed() >= Duration::from_secs(90) {
                 last_switch = Instant::now();
                 let secret = profile.clash_secret.clone();
                 if !secret.is_empty() {
-                    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
-                    for group in ["primary-auto-out", "non-worker-auto-out"] {
+                    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+                    for group in ["primary-auto-out", "mesh-auto-out"] {
                         let url = format!(
-                            "http://127.0.0.1:{clash_port}/group/{group}/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=4500"
+                            "http://127.0.0.1:{clash_port}/group/{group}/delay?url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html&timeout=3500"
                         );
                         let _ = agent.get(&url).set("Authorization", &format!("Bearer {secret}")).call();
                     }
@@ -1729,61 +1848,13 @@ fn do_fix(state: &SidecarState) -> Result<String, String> {
         let mut guard = state.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
         stop_locked(&mut guard, state)?;
     }
-    // Re-vet current nodes via real sing-box handshakes and prune dead non-pinned ones.
-    let mut pruned = 0usize;
-    let mut surviving = 0usize;
-    if let (Ok(raw), Some(sb)) = (load_profile_raw(), find_sidecar()) {
-        if let Ok(mut profile) = serde_json::from_str::<ProfileInput>(&raw) {
-            if !profile.custom_servers.is_empty() {
-                let wd = sb.parent().map(|p| p.to_path_buf()).unwrap_or_else(app_data_dir);
-                if let Ok((vetted, dirty)) = servers::deep_vet_with_singbox(&sb, &wd, &profile.custom_servers) {
-                    if !dirty.is_empty() {
-                        let mut q = load_quarantine();
-                        let now = SystemClock.now_ms() as i64;
-                        for h in &dirty {
-                            q.quarantine(h, warp::QuarantineReason::Http403, now);
-                        }
-                        save_quarantine(&q);
-                    }
-                    let before = profile.custom_servers.len();
-                    let vetted_ids: std::collections::HashSet<String> = vetted.iter().map(|n| n.id.clone()).collect();
-                    let mut kept: Vec<servers::CustomServerNode> = vetted
-                        .into_iter()
-                        .filter(|n| n.pinned || n.verified_hf || n.verified_claude || n.verified_telegram || n.verified_youtube)
-                        .collect();
-                    for old in profile.custom_servers.into_iter() {
-                        if !vetted_ids.contains(&old.id) {
-                            kept.push(old);
-                        }
-                    }
-                    pruned = before.saturating_sub(kept.len());
-                    surviving = kept.iter().filter(|n| n.verified_hf || n.verified_claude || n.verified_telegram).count();
-                    profile.custom_servers = kept;
-                    if profile.preferred_server_tag != "auto"
-                        && !profile.preferred_server_tag.is_empty()
-                        && !profile.custom_servers.iter().any(|n| n.outbound_tag() == profile.preferred_server_tag)
-                    {
-                        profile.preferred_server_tag = "auto".into();
-                    }
-                    if let Ok(json) = serde_json::to_string(&profile) {
-                        let _ = save_profile_raw(json);
-                    }
-                }
-            }
-        }
-    }
-    let refreshed = if surviving < 2 {
-        auto_refresh_pool_if_low()
-    } else {
-        None
-    };
+    // Refresh the pool with the real-protocol discovery pipeline. When no fresh candidates are
+    // found the existing profile is left untouched, so one bad vet pass can never empty it.
+    let refreshed = refresh_subscription_pool(true, &[]);
     let message = do_toggle(state)?;
     let mut parts: Vec<String> = Vec::new();
-    if pruned > 0 {
-        parts.push(format!("удалено мёртвых: {pruned}"));
-    }
     if let Some(n) = refreshed {
-        parts.push(format!("добавлено живых: +{n}"));
+        parts.push(format!("обновлено живых узлов: {n}"));
     }
     if parts.is_empty() {
         Ok(format!("Соединение перезапущено: {message}"))
@@ -2021,13 +2092,6 @@ async fn discover_quality_servers(
 ) -> Result<serde_json::Value, String> {
     let dpi_only = dpi_resistant_only.unwrap_or(true);
     let do_deep = deep_verify.unwrap_or(true);
-    let quarantined: std::collections::HashSet<String> = load_quarantine()
-        .active(SystemClock.now_ms() as i64)
-        .into_iter()
-        .map(|q| q.address.split(':').next().unwrap_or("").to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let sidecar = find_sidecar();
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let mut sources: Vec<(String, String)> = Vec::new();
         for id in &feed_ids {
@@ -2050,51 +2114,19 @@ async fn discover_quality_servers(
             .iter()
             .map(|(id, url)| (id.as_str(), url.as_str()))
             .collect();
-        let (alive_nodes, fetched_count) =
-            servers::discover_and_vet_candidates(&borrowed, &quarantined, dpi_only, 32);
-        let handshake_alive = if let Some(ref sb) = sidecar {
-            let workdir = sb
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(app_data_dir);
-            let scanned = servers::singbox_batch_delay_scan(sb, &workdir, &alive_nodes, 32);
-            if !scanned.is_empty() { scanned } else { alive_nodes }
-        } else {
-            alive_nodes
-        };
-        let alive_count = handshake_alive.len();
-        let (final_nodes, dirty_hosts) = if do_deep && !handshake_alive.is_empty() {
-            if let Some(sb) = sidecar {
-                let workdir = sb
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(app_data_dir);
-                servers::deep_vet_with_singbox(&sb, &workdir, &handshake_alive)?
-            } else {
-                (handshake_alive, Vec::new())
-            }
-        } else {
-            (handshake_alive, Vec::new())
-        };
-        let quarantined_count = dirty_hosts.len();
-        if !dirty_hosts.is_empty() {
-            let mut q = load_quarantine();
-            let now = SystemClock.now_ms() as i64;
-            for host in &dirty_hosts {
-                q.quarantine(host, warp::QuarantineReason::Http403, now);
-            }
-            save_quarantine(&q);
-        }
-        let verified_clean = final_nodes
+        let result = run_pool_discovery(&borrowed, dpi_only, do_deep);
+        let verified_clean = result
+            .nodes
             .iter()
             .filter(|n| n.verified_hf && n.verified_claude && n.verified_telegram)
             .count();
         Ok(serde_json::json!({
-            "nodes": final_nodes,
-            "fetched": fetched_count,
-            "alive": alive_count,
+            "nodes": result.nodes,
+            "fetched": result.fetched,
+            "tls_alive": result.tls_alive,
+            "alive": result.alive,
             "verified_clean": verified_clean,
-            "quarantined_count": quarantined_count,
+            "quarantined_count": result.quarantined,
         }))
     })
     .await
@@ -2203,6 +2235,75 @@ async fn set_routing_mode(state: State<'_, SidecarState>, mode: String) -> Resul
         let _ = do_toggle(state.inner())?;
     }
     Ok(format!("Режим: {label}"))
+}
+
+/// Builds the MeshVPN overview (settings + deterministic plan + country cards).
+/// Uses the raw DPAPI profile path so the UI can refresh without a Hello prompt;
+/// falls back to default settings when no profile has been saved yet.
+#[tauri::command]
+fn get_mesh_overview() -> Result<serde_json::Value, String> {
+    let profile = match load_profile_raw() {
+        Ok(raw) => serde_json::from_str::<ProfileInput>(&raw).unwrap_or_default(),
+        Err(_) => ProfileInput::default(),
+    };
+    let active_nodes: Vec<servers::CustomServerNode> =
+        profile.active_custom_servers().into_iter().cloned().collect();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let plan = mesh::plan(
+        &active_nodes,
+        &profile.mesh,
+        &mesh::bundled_geo_set(),
+        now_ms,
+    );
+    let countries: Vec<serde_json::Value> = plan
+        .country_groups
+        .iter()
+        .map(|group| {
+            serde_json::json!({
+                "code": group.country_code,
+                "name": group.country_name,
+                "group_tag": group.group_tag,
+                "rule_set_tag": group.rule_set_tag,
+                "exit_count": group.exit_count,
+                "path_tags": group.path_tags,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "settings": profile.mesh,
+        "plan": plan,
+        "countries": countries,
+        "node_count": profile.custom_servers.len(),
+    }))
+}
+
+/// Persists MeshVPN settings and, when the tunnel is live, restarts it so the new
+/// mesh topology is materialised immediately. Returns the fresh overview.
+#[tauri::command]
+async fn set_mesh_settings(
+    state: State<'_, SidecarState>,
+    settings: mesh::MeshSettings,
+) -> Result<serde_json::Value, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    profile.mesh = settings.normalized();
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+
+    if is_tunnel_running_now(state.inner()) {
+        if let Some(Ok(status)) = service_reply("TUNNEL_STATUS") {
+            if status.get("running").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let _ = service_reply("TUNNEL_STOP");
+            }
+        }
+        if let Ok(mut guard) = state.child.lock() {
+            let _ = stop_locked(&mut guard, state.inner());
+        }
+        let _ = do_toggle(state.inner())?;
+    }
+    get_mesh_overview()
 }
 
 #[tauri::command]
@@ -2904,6 +3005,17 @@ async fn get_clash_proxies(state: State<'_, SidecarState>) -> Result<serde_json:
                 }
             }
         }
+        let mesh_auto_now = now_of("mesh-auto-out");
+        let mesh_group_now = if mesh_auto_now.starts_with("mesh-") && mesh_auto_now.ends_with("-auto") {
+            mesh_auto_now.clone()
+        } else {
+            String::new()
+        };
+        let mesh_path_now = if mesh_group_now.is_empty() {
+            mesh_auto_now.clone()
+        } else {
+            now_of(&mesh_group_now)
+        };
         serde_json::json!({
             "primary_now": now_of("primary-auto-out"),
             "non_worker_now": now_of("non-worker-auto-out"),
@@ -2911,6 +3023,9 @@ async fn get_clash_proxies(state: State<'_, SidecarState>) -> Result<serde_json:
             "claude_now": now_of("claude-out"),
             "dev_cloud_now": now_of("dev-cloud-out"),
             "media_travel_now": now_of("media-travel-out"),
+            "mesh_auto_now": mesh_auto_now,
+            "mesh_group_now": mesh_group_now,
+            "mesh_path_now": mesh_path_now,
             "delays": serde_json::Value::Object(delays),
         })
     })
@@ -4044,6 +4159,8 @@ pub fn run() {
             clean_dead_servers,
             quick_probe_tunnel,
             set_routing_mode,
+            get_mesh_overview,
+            set_mesh_settings,
             get_quarantine,
             clear_quarantine,
             get_network_profiles,

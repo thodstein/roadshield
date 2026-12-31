@@ -87,12 +87,8 @@ pub const YOUTUBE_DOMAINS: &[&str] = &[
     "ggpht.com",
     "youtubei.googleapis.com",
 ];
-pub const HUGGINGFACE_DOMAINS: &[&str] = &[
-    "huggingface.co",
-    "hf.co",
-    "hf.space",
-    "huggingface.cloud",
-];
+pub const HUGGINGFACE_DOMAINS: &[&str] =
+    &["huggingface.co", "hf.co", "hf.space", "huggingface.cloud"];
 pub const AI_EXTENDED_DOMAINS: &[&str] = &[
     "api.anthropic.com",
     "console.anthropic.com",
@@ -532,12 +528,24 @@ pub struct TransportProfileSettings {
     pub urltest_tolerance_ms: u16,
 }
 
-fn default_wifi_mtu() -> u16 { 1400 }
-fn default_dns_routing_mode() -> String { "smart_direct_dot".into() }
-fn default_tls_fragment_preset() -> String { "balanced".into() }
-fn default_wifi_urltest_sec() -> u16 { 180 }
-fn default_wifi_tolerance_ms() -> u16 { 150 }
-fn default_transport_override() -> String { "auto".into() }
+fn default_wifi_mtu() -> u16 {
+    1400
+}
+fn default_dns_routing_mode() -> String {
+    "smart_direct_dot".into()
+}
+fn default_tls_fragment_preset() -> String {
+    "balanced".into()
+}
+fn default_wifi_urltest_sec() -> u16 {
+    180
+}
+fn default_wifi_tolerance_ms() -> u16 {
+    150
+}
+fn default_transport_override() -> String {
+    "auto".into()
+}
 
 impl TransportProfileSettings {
     pub fn default_wifi() -> Self {
@@ -686,6 +694,9 @@ pub struct ProfileInput {
     pub wifi_profile: TransportProfileSettings,
     #[serde(default = "TransportProfileSettings::default_mobile")]
     pub mobile_profile: TransportProfileSettings,
+    /// MeshVPN (SmartRoute) settings; additive with safe defaults for legacy profiles.
+    #[serde(default)]
+    pub mesh: crate::mesh::MeshSettings,
 }
 
 impl ProfileInput {
@@ -797,11 +808,13 @@ impl ProfileInput {
             transport_override: default_transport_override(),
             wifi_profile: TransportProfileSettings::default_wifi(),
             mobile_profile: TransportProfileSettings::default_mobile(),
+            mesh: crate::mesh::MeshSettings::default(),
         }
     }
 
     pub fn has_valid_warp(&self) -> bool {
-        let non_placeholder = |v: &str| !v.trim().is_empty() && !v.contains('<') && !v.contains('>');
+        let non_placeholder =
+            |v: &str| !v.trim().is_empty() && !v.contains('<') && !v.contains('>');
         non_placeholder(&self.warp_private_key)
             && non_placeholder(&self.warp_ipv6)
             && non_placeholder(&self.warp_server)
@@ -831,7 +844,7 @@ impl ProfileInput {
     pub fn active_custom_servers(&self) -> Vec<&CustomServerNode> {
         self.custom_servers
             .iter()
-            .filter(|node| node.enabled && node.validate().is_ok())
+            .filter(|node| node.enabled && crate::servers::is_singbox_safe(node))
             .collect()
     }
 
@@ -856,9 +869,15 @@ impl ProfileInput {
             && !self.has_valid_worker()
             && self.active_custom_servers().is_empty()
         {
-            problems.push("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
+            problems.push(
+                "configure at least one channel (WARP, Cloudflare Worker, or custom server)".into(),
+            );
         }
-        for domain in self.custom_proxy_domains.iter().chain(self.custom_direct_domains.iter()) {
+        for domain in self
+            .custom_proxy_domains
+            .iter()
+            .chain(self.custom_direct_domains.iter())
+        {
             let ok = !domain.is_empty()
                 && domain.len() <= 253
                 && domain
@@ -879,9 +898,16 @@ impl ProfileInput {
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
         if self.youtube_channel != "warp-amnezia-out" && self.youtube_channel != "direct-out" {
-            problems.push("youtube-out must be warp-amnezia-out or direct-out (never Cloudflare Worker)".into());
+            problems.push(
+                "youtube-out must be warp-amnezia-out or direct-out (never Cloudflare Worker)"
+                    .into(),
+            );
         }
-        for domain in self.custom_proxy_domains.iter().chain(self.custom_direct_domains.iter()) {
+        for domain in self
+            .custom_proxy_domains
+            .iter()
+            .chain(self.custom_direct_domains.iter())
+        {
             let ok = !domain.is_empty()
                 && domain.len() <= 253
                 && domain
@@ -911,7 +937,9 @@ impl ProfileInput {
         if self.warp_port == 0 {
             problems.push("warp_port is invalid".into());
         }
-        if self.worker_server.contains(['?', '#', '/', ' ']) || self.worker_domain.contains(['?', '#', '/', ' ']) {
+        if self.worker_server.contains(['?', '#', '/', ' '])
+            || self.worker_domain.contains(['?', '#', '/', ' '])
+        {
             problems.push("worker host/domain must not contain path/query characters".into());
         }
         if self.proxy_ip.contains(['?', '#', '/', '&', ' ']) {
@@ -957,7 +985,10 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         json!({ "domain_suffix": DIRECT_TLDS, "outbound": direct_tag }),
         logical_or(
             "claude-out",
-            vec![domain_part(CLAUDE_DOMAINS), rule_set_part(&["rs-anthropic"])],
+            vec![
+                domain_part(CLAUDE_DOMAINS),
+                rule_set_part(&["rs-anthropic"]),
+            ],
         ),
         logical_or(
             "telegram-out",
@@ -973,7 +1004,10 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         ),
         logical_or(
             "ai-general-out",
-            vec![domain_part(GOOGLE_AI_DOMAINS), rule_set_part(&["rs-google-ai"])],
+            vec![
+                domain_part(GOOGLE_AI_DOMAINS),
+                rule_set_part(&["rs-google-ai"]),
+            ],
         ),
         logical_or(
             "youtube-out",
@@ -981,13 +1015,18 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         ),
     ];
     if p.data_saver_enabled {
-        route_rules.insert(3, json!({ "rule_set": ["rs-ads-block"], "action": "reject" }));
+        route_rules.insert(
+            3,
+            json!({ "rule_set": ["rs-ads-block"], "action": "reject" }),
+        );
     }
     if !p.custom_direct_domains.is_empty() {
-        route_rules.push(json!({ "domain_suffix": p.custom_direct_domains, "outbound": direct_tag }));
+        route_rules
+            .push(json!({ "domain_suffix": p.custom_direct_domains, "outbound": direct_tag }));
     }
     if !p.custom_proxy_domains.is_empty() {
-        route_rules.push(json!({ "domain_suffix": p.custom_proxy_domains, "outbound": primary_tag }));
+        route_rules
+            .push(json!({ "domain_suffix": p.custom_proxy_domains, "outbound": primary_tag }));
     }
 
     // Windows process-based Split Tunneling (process_name matchers — single matcher family per rule).
@@ -1015,7 +1054,9 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
 
     let mut dns_rules: Vec<Value> = vec![json!({ "outbound": "any", "server": "dns-bootstrap" })];
     if p.data_saver_enabled {
-        dns_rules.push(json!({ "rule_set": ["rs-ads-block"], "server": "dns-block", "disable_cache": true }));
+        dns_rules.push(
+            json!({ "rule_set": ["rs-ads-block"], "server": "dns-block", "disable_cache": true }),
+        );
     }
     dns_rules.push(json!({ "domain_suffix": DIRECT_TLDS, "server": "dns-direct" }));
     dns_rules.push(json!({ "domain_suffix": dns_proxy_domains, "server": "dns-proxy" }));
@@ -1023,11 +1064,8 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
         dns_rules.push(json!({ "domain_suffix": p.custom_direct_domains, "server": "dns-direct" }));
     }
 
-    let mut ai_general_outbounds: Vec<Value> = vec![
-        json!(primary_tag),
-        json!(warp_tag),
-        json!(worker_tag),
-    ];
+    let mut ai_general_outbounds: Vec<Value> =
+        vec![json!(primary_tag), json!(warp_tag), json!(worker_tag)];
     if p.ai_guard_openai || p.ai_guard_gemini {
         ai_general_outbounds.push(json!(block_tag));
     }
@@ -1041,7 +1079,11 @@ pub fn generate_config(p: &ProfileInput) -> Result<String, String> {
     if p.data_saver_enabled {
         route_rule_sets.push(local_rule_set("rs-ads-block"));
     }
-    let route_final = if p.full_tunnel_mode { primary_tag } else { direct_tag };
+    let route_final = if p.full_tunnel_mode {
+        primary_tag
+    } else {
+        direct_tag
+    };
 
     let config = json!({
         "log": { "level": "info", "timestamp": true },
@@ -1245,8 +1287,15 @@ fn migrate_dns_server(
                 migrated.insert("detour".to_string(), Value::String(detour.to_string()));
             }
         }
-    } else if let Some(rest) = address.strip_prefix("tls://").or_else(|| address.strip_prefix("quic://")) {
-        let scheme = if address.starts_with("tls://") { "tls" } else { "quic" };
+    } else if let Some(rest) = address
+        .strip_prefix("tls://")
+        .or_else(|| address.strip_prefix("quic://"))
+    {
+        let scheme = if address.starts_with("tls://") {
+            "tls"
+        } else {
+            "quic"
+        };
         let (host, port_opt, _) = parse_https_dns_address(rest, address)?;
         migrated.insert("type".to_string(), Value::String(scheme.to_string()));
         migrated.insert("tag".to_string(), Value::String(tag.to_string()));
@@ -1484,7 +1533,11 @@ fn build_worker_ws_path(primary_proxy_ip: &str, fallbacks: &[String]) -> String 
             return;
         }
         let formatted = format_target(raw);
-        if !all.iter().any(|existing| existing.eq_ignore_ascii_case(&formatted)) && all.len() < 5 {
+        if !all
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&formatted))
+            && all.len() < 5
+        {
             all.push(formatted);
         }
     };
@@ -1510,11 +1563,20 @@ fn apply_tls_fragment(tls: &mut Map<String, Value>, preset: &str) {
     }
 }
 
-fn build_worker_outbound(tag: &str, p: &ProfileInput, proxy_ip: &str, fallbacks: &[String], frag_preset: &str) -> Value {
+fn build_worker_outbound(
+    tag: &str,
+    p: &ProfileInput,
+    proxy_ip: &str,
+    fallbacks: &[String],
+    frag_preset: &str,
+) -> Value {
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
     tls.insert("server_name".into(), json!(p.worker_domain));
-    tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": "chrome" }));
+    tls.insert(
+        "utls".into(),
+        json!({ "enabled": true, "fingerprint": "chrome" }),
+    );
     apply_tls_fragment(&mut tls, frag_preset);
     json!({
         "type": "vless",
@@ -1570,9 +1632,21 @@ fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
             Value::Object(obj)
         }
         ServerProtocol::VlessWs => {
-            let sni = if node.sni.is_empty() { node.ws_host.as_str() } else { node.sni.as_str() };
-            let ws_host = if node.ws_host.is_empty() { sni } else { node.ws_host.as_str() };
-            let ws_path = if node.ws_path.is_empty() { "/" } else { node.ws_path.as_str() };
+            let sni = if node.sni.is_empty() {
+                node.ws_host.as_str()
+            } else {
+                node.sni.as_str()
+            };
+            let ws_host = if node.ws_host.is_empty() {
+                sni
+            } else {
+                node.ws_host.as_str()
+            };
+            let ws_path = if node.ws_path.is_empty() {
+                "/"
+            } else {
+                node.ws_path.as_str()
+            };
             let transport = if node.http_upgrade {
                 json!({ "type": "httpupgrade", "path": ws_path, "host": ws_host })
             } else {
@@ -1603,7 +1677,10 @@ fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.uuid_or_password));
             if !node.obfs_type.is_empty() && !node.obfs_password.is_empty() {
-                obj.insert("obfs".into(), json!({ "type": node.obfs_type, "password": node.obfs_password }));
+                obj.insert(
+                    "obfs".into(),
+                    json!({ "type": node.obfs_type, "password": node.obfs_password }),
+                );
             }
             obj.insert("tls".into(), json!({
                 "enabled": true,
@@ -1612,8 +1689,15 @@ fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
             Value::Object(obj)
         }
         ServerProtocol::Tuic => {
-            let (uuid, password) = node.uuid_or_password.split_once(':').unwrap_or((&node.uuid_or_password, ""));
-            let cc = if node.congestion_control.is_empty() { "bbr" } else { node.congestion_control.as_str() };
+            let (uuid, password) = node
+                .uuid_or_password
+                .split_once(':')
+                .unwrap_or((&node.uuid_or_password, ""));
+            let cc = if node.congestion_control.is_empty() {
+                "bbr"
+            } else {
+                node.congestion_control.as_str()
+            };
             json!({
                 "type": "tuic",
                 "tag": tag,
@@ -1638,7 +1722,14 @@ fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
             obj.insert("password".into(), json!(node.uuid_or_password));
             let mut tls = Map::new();
             tls.insert("enabled".into(), json!(true));
-            tls.insert("server_name".into(), json!(if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() }));
+            tls.insert(
+                "server_name".into(),
+                json!(if node.sni.is_empty() {
+                    node.server.as_str()
+                } else {
+                    node.sni.as_str()
+                }),
+            );
             tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
             if frag_preset != "clean" {
                 apply_tls_fragment(&mut tls, frag_preset);
@@ -1724,12 +1815,18 @@ fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
                 }
             }
             if !node.sni.is_empty() {
-                obj.insert("tls".into(), json!({ "enabled": true, "server_name": node.sni }));
+                obj.insert(
+                    "tls".into(),
+                    json!({ "enabled": true, "server_name": node.sni }),
+                );
             }
             Value::Object(obj)
         }
         ServerProtocol::Ssh => {
-            let (user, pass) = node.uuid_or_password.split_once(':').unwrap_or((&node.uuid_or_password, ""));
+            let (user, pass) = node
+                .uuid_or_password
+                .split_once(':')
+                .unwrap_or((&node.uuid_or_password, ""));
             json!({
                 "type": "ssh",
                 "tag": tag,
@@ -1750,9 +1847,7 @@ fn format_dns_address(host: &str) -> String {
     if raw.starts_with("https://") || raw.starts_with("tls://") || raw.starts_with("quic://") {
         return raw.to_string();
     }
-    let clean = raw
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
+    let clean = raw.trim_start_matches("http://").trim_end_matches('/');
     if clean.contains('/') {
         format!("https://{clean}")
     } else {
@@ -1858,7 +1953,10 @@ pub fn generate_runtime_config(p: &ProfileInput) -> Result<String, String> {
     generate_runtime_config_for_network(p, false)
 }
 
-pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) -> Result<String, String> {
+pub fn generate_runtime_config_for_network(
+    p: &ProfileInput,
+    is_mobile: bool,
+) -> Result<String, String> {
     if p.dns_only_mode {
         return generate_dns_only_config(p);
     }
@@ -1876,21 +1974,31 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
     let mut custom_nodes: Vec<CustomServerNode> = effective
         .custom_servers
         .iter()
-        .filter(|n| n.enabled && n.validate().is_ok())
+        .filter(|n| n.enabled && crate::servers::is_singbox_safe(n))
         .cloned()
         .collect();
     custom_nodes.sort_by(|a, b| {
+        let verified = |n: &CustomServerNode| -> u8 {
+            u8::from(n.verified_hf)
+                + u8::from(n.verified_claude)
+                + u8::from(n.verified_telegram)
+                + u8::from(n.verified_youtube)
+        };
         b.pinned
             .cmp(&a.pinned)
-            .then_with(|| {
-                let a_v = a.verified_hf || a.verified_claude;
-                let b_v = b.verified_hf || b.verified_claude;
-                b_v.cmp(&a_v)
-            })
+            .then_with(|| verified(b).cmp(&verified(a)))
             .then_with(|| b.quality_score.cmp(&a.quality_score))
             .then_with(|| {
-                let la = if a.last_latency_ms > 0 { a.last_latency_ms } else { i64::MAX };
-                let lb = if b.last_latency_ms > 0 { b.last_latency_ms } else { i64::MAX };
+                let la = if a.last_latency_ms > 0 {
+                    a.last_latency_ms
+                } else {
+                    i64::MAX
+                };
+                let lb = if b.last_latency_ms > 0 {
+                    b.last_latency_ms
+                } else {
+                    i64::MAX
+                };
                 la.cmp(&lb)
             })
     });
@@ -1934,9 +2042,15 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
         }
     }
     if proxy_tags.is_empty() {
-        return Err("configure at least one channel (WARP, Cloudflare Worker, or custom server)".into());
+        return Err(
+            "configure at least one channel (WARP, Cloudflare Worker, or custom server)".into(),
+        );
     }
-    let urltest_base_tags: &[String] = if cf_free_active { &custom_tags } else { &proxy_tags };
+    let urltest_base_tags: &[String] = if cf_free_active {
+        &custom_tags
+    } else {
+        &proxy_tags
+    };
     let urltest_interval = if effective.transit_mode {
         "45s".to_string()
     } else {
@@ -1955,9 +2069,41 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
         tp.tls_fragment_preset.as_str()
     };
 
+    // MeshVPN SmartRoute plan (parity with Kotlin buildRuntimeConfig): active valid
+    // nodes in profile order, only when mesh is enabled outside DNS-only mode.
+    let mesh_plan: Option<crate::mesh::MeshPlan> =
+        if effective.mesh.enabled && !effective.dns_only_mode {
+            let mesh_nodes: Vec<CustomServerNode> = effective
+                .active_custom_servers()
+                .into_iter()
+                .cloned()
+                .collect();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            Some(crate::mesh::plan(
+                &mesh_nodes,
+                &effective.mesh,
+                &crate::mesh::bundled_geo_set(),
+                now_ms,
+            ))
+        } else {
+            None
+        };
+    let mesh_active = mesh_plan
+        .as_ref()
+        .is_some_and(|plan| !plan.global_group_tags.is_empty());
+    // Kotlin ruDirectEnabled = geoipRuDirect && (routingMode == SMART || meshActive).
+    // DNS-only already returned above, so non-full-tunnel is the SMART equivalent.
+    let ru_direct_enabled =
+        effective.geoip_ru_direct && (!effective.full_tunnel_mode || mesh_active);
+
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
-    if effective.youtube_channel.starts_with("cf-worker-") || effective.youtube_channel == "primary-auto-out" {
+    if effective.youtube_channel.starts_with("cf-worker-")
+        || effective.youtube_channel == "primary-auto-out"
+    {
         return Err("youtube-out must never use Cloudflare Worker or primary-auto-out".into());
     }
     if scaffold.youtube_channel != "direct-out" {
@@ -2044,7 +2190,9 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
 
     let mut telegram_choices = vec![primary_tag.to_string()];
     telegram_choices.extend(proxy_tags.clone());
-    let telegram_default = if telegram_choices.contains(&effective.telegram_channel) && effective.telegram_channel != "warp-amnezia-out" {
+    let telegram_default = if telegram_choices.contains(&effective.telegram_channel)
+        && effective.telegram_channel != "warp-amnezia-out"
+    {
         effective.telegram_channel.as_str()
     } else if let Some(pref) = &preferred {
         pref.as_str()
@@ -2115,14 +2263,20 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
         } else if warp_ok {
             "warp-amnezia-out"
         } else {
-            non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+            non_worker_tags
+                .first()
+                .map(String::as_str)
+                .unwrap_or(direct_tag)
         }
     } else if has_non_worker_auto {
         non_worker_auto_tag
     } else if warp_ok {
         "warp-amnezia-out"
     } else {
-        non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+        non_worker_tags
+            .first()
+            .map(String::as_str)
+            .unwrap_or(direct_tag)
     };
 
     // Hugging Face selector: prefer fast non-Worker auto pool (Reality/Hy2/TUIC/WARP) to save Worker quota.
@@ -2136,10 +2290,16 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
     hf_choices.push(direct_tag.into());
     let hf_default = if effective.huggingface_channel == direct_tag {
         direct_tag
-    } else if effective.huggingface_channel != primary_tag && hf_choices.contains(&effective.huggingface_channel) {
+    } else if effective.huggingface_channel != primary_tag
+        && hf_choices.contains(&effective.huggingface_channel)
+    {
         effective.huggingface_channel.as_str()
     } else if let Some(pref) = &preferred {
-        if hf_choices.contains(pref) { pref.as_str() } else { primary_tag }
+        if hf_choices.contains(pref) {
+            pref.as_str()
+        } else {
+            primary_tag
+        }
     } else if has_non_worker_auto && effective.huggingface_channel == primary_tag {
         non_worker_auto_tag
     } else if hf_choices.contains(&effective.huggingface_channel) {
@@ -2156,7 +2316,11 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
     dev_choices.extend(non_worker_tags.clone());
     dev_choices.extend(worker_tags.clone());
     dev_choices.push(direct_tag.into());
-    let dev_default = if has_non_worker_auto { non_worker_auto_tag } else { primary_tag };
+    let dev_default = if has_non_worker_auto {
+        non_worker_auto_tag
+    } else {
+        primary_tag
+    };
 
     let mut media_choices: Vec<String> = Vec::new();
     if has_non_worker_auto {
@@ -2167,21 +2331,22 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
     let media_default = if has_non_worker_auto {
         non_worker_auto_tag
     } else {
-        non_worker_tags.first().map(String::as_str).unwrap_or(direct_tag)
+        non_worker_tags
+            .first()
+            .map(String::as_str)
+            .unwrap_or(direct_tag)
     };
 
-    let mut outbounds: Vec<Value> = vec![
-        json!({
-            "type": "urltest",
-            "tag": primary_tag,
-            "outbounds": urltest_outbounds,
-            "url": "https://detectportal.firefox.com/canonical.html",
-            "interval": urltest_interval,
-            "tolerance": urltest_tolerance,
-            "idle_timeout": "30m",
-            "interrupt_exist_connections": false
-        }),
-    ];
+    let mut outbounds: Vec<Value> = vec![json!({
+        "type": "urltest",
+        "tag": primary_tag,
+        "outbounds": urltest_outbounds,
+        "url": "https://detectportal.firefox.com/canonical.html",
+        "interval": urltest_interval,
+        "tolerance": urltest_tolerance,
+        "idle_timeout": "30m",
+        "interrupt_exist_connections": false
+    })];
     if has_non_worker_auto {
         outbounds.push(json!({
             "type": "urltest",
@@ -2219,7 +2384,13 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
                 fallbacks.push(relay.proxy_ip.to_string());
             }
         }
-        outbounds.push(build_worker_outbound("cf-worker-vless-out", &effective, &effective.proxy_ip, &fallbacks, frag_preset));
+        outbounds.push(build_worker_outbound(
+            "cf-worker-vless-out",
+            &effective,
+            &effective.proxy_ip,
+            &fallbacks,
+            frag_preset,
+        ));
         for relay in &relays {
             let mut r_fallbacks: Vec<String> = vec![effective.proxy_ip.clone()];
             r_fallbacks.extend(effective.backup_proxy_ips.iter().cloned());
@@ -2229,12 +2400,69 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
                     .filter(|other| other.id != relay.id)
                     .map(|other| other.proxy_ip.to_string()),
             );
-            outbounds.push(build_worker_outbound(relay.outbound_tag, &effective, relay.proxy_ip, &r_fallbacks, frag_preset));
+            outbounds.push(build_worker_outbound(
+                relay.outbound_tag,
+                &effective,
+                relay.proxy_ip,
+                &r_fallbacks,
+                frag_preset,
+            ));
         }
     }
+    let mut custom_outbound_by_tag: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
     for node in &custom_nodes {
-        outbounds.push(build_custom_outbound(node, frag_preset));
+        let outbound = build_custom_outbound(node, frag_preset);
+        if let Some(tag) = outbound.get("tag").and_then(Value::as_str) {
+            custom_outbound_by_tag.insert(tag.to_string(), outbound.clone());
+        }
+        outbounds.push(outbound);
     }
+
+    // ---- MeshVPN: entry -> exit chained clones, country groups, global mesh group ----
+    if let Some(plan) = mesh_plan.as_ref() {
+        if !plan.paths.is_empty() {
+            for path in plan.paths.iter().filter(|p| p.is_chain()) {
+                let Some(entry_tag) = path.entry_tag.as_ref() else {
+                    continue;
+                };
+                let Some(exit_outbound) = custom_outbound_by_tag.get(&path.exit_tag) else {
+                    continue;
+                };
+                let mut chained = exit_outbound.clone();
+                if let Some(object) = chained.as_object_mut() {
+                    object.insert("tag".to_string(), json!(path.outbound_tag));
+                    object.insert("detour".to_string(), json!(entry_tag));
+                }
+                outbounds.push(chained);
+            }
+            for group in &plan.country_groups {
+                outbounds.push(json!({
+                    "type": "urltest",
+                    "tag": group.group_tag,
+                    "outbounds": group.path_tags,
+                    "url": "https://detectportal.firefox.com/canonical.html",
+                    "interval": urltest_interval,
+                    "tolerance": urltest_tolerance,
+                    "idle_timeout": "30m",
+                    "interrupt_exist_connections": false
+                }));
+            }
+            if !plan.global_group_tags.is_empty() {
+                outbounds.push(json!({
+                    "type": "urltest",
+                    "tag": crate::mesh::MESH_AUTO_TAG,
+                    "outbounds": plan.global_group_tags,
+                    "url": "https://detectportal.firefox.com/canonical.html",
+                    "interval": urltest_interval,
+                    "tolerance": urltest_tolerance,
+                    "idle_timeout": "30m",
+                    "interrupt_exist_connections": false
+                }));
+            }
+        }
+    }
+
     outbounds.push(json!({ "type": "direct", "tag": direct_tag }));
     outbounds.push(json!({ "type": "block", "tag": block_tag }));
     value["outbounds"] = Value::Array(outbounds);
@@ -2242,7 +2470,11 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
     // Apply user-selected DoH/DoT/DoQ resolver to both dns-proxy (tunneled) and dns-smart-ai (direct)
     // and optionally add dns-proxy-fallback when configured.
     let selected_dns_url = format_dns_address(&effective.smart_dns_host);
-    let dns_strategy = if tp.ipv4_only_mode { "ipv4_only" } else { "prefer_ipv4" };
+    let dns_strategy = if tp.ipv4_only_mode {
+        "ipv4_only"
+    } else {
+        "prefer_ipv4"
+    };
     if let Some(dns_obj) = value.get_mut("dns").and_then(Value::as_object_mut) {
         dns_obj.insert("strategy".into(), json!(dns_strategy));
     }
@@ -2252,7 +2484,11 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
         .and_then(Value::as_array_mut)
     {
         for server in servers.iter_mut() {
-            let tag = server.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+            let tag = server
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if tag == "dns-proxy" || tag == "dns-smart-ai" {
                 server["address"] = json!(selected_dns_url);
                 server["strategy"] = json!(dns_strategy);
@@ -2264,9 +2500,16 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
             }
         }
         let fb = effective.fallback_dns_host.trim();
-        if !fb.is_empty() && !fb.contains('<') && !fb.eq_ignore_ascii_case(effective.smart_dns_host.trim()) {
+        if !fb.is_empty()
+            && !fb.contains('<')
+            && !fb.eq_ignore_ascii_case(effective.smart_dns_host.trim())
+        {
             let fb_addr = format_dns_address(fb);
-            if fb_addr != selected_dns_url && !servers.iter().any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-proxy-fallback")) {
+            if fb_addr != selected_dns_url
+                && !servers
+                    .iter()
+                    .any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-proxy-fallback"))
+            {
                 servers.push(json!({
                     "tag": "dns-proxy-fallback",
                     "address": fb_addr,
@@ -2276,7 +2519,11 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
                 }));
             }
         }
-        if tp.fake_ip_enabled && !servers.iter().any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-fakeip")) {
+        if tp.fake_ip_enabled
+            && !servers
+                .iter()
+                .any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-fakeip"))
+        {
             servers.push(json!({
                 "type": "fakeip",
                 "tag": "dns-fakeip",
@@ -2309,9 +2556,19 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
     if effective.bypass_media_travel {
         extra_dns_domains.extend_from_slice(MEDIA_TRAVEL_DOMAINS);
     }
-    if let Some(rules) = value.get_mut("dns").and_then(|d| d.get_mut("rules")).and_then(Value::as_array_mut) {
-        if let Some(direct_rule) = rules.iter_mut().find(|r| r.get("server").and_then(Value::as_str) == Some("dns-direct")) {
-            if let Some(list) = direct_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
+    if let Some(rules) = value
+        .get_mut("dns")
+        .and_then(|d| d.get_mut("rules"))
+        .and_then(Value::as_array_mut)
+    {
+        if let Some(direct_rule) = rules
+            .iter_mut()
+            .find(|r| r.get("server").and_then(Value::as_str) == Some("dns-direct"))
+        {
+            if let Some(list) = direct_rule
+                .get_mut("domain_suffix")
+                .and_then(Value::as_array_mut)
+            {
                 for domain in DIRECT_RU_SERVICES {
                     if !list.iter().any(|v| v.as_str() == Some(domain)) {
                         list.push(json!(domain));
@@ -2319,8 +2576,14 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
                 }
             }
         }
-        if let Some(proxy_rule) = rules.iter_mut().find(|r| r.get("server").and_then(Value::as_str) == Some("dns-proxy")) {
-            if let Some(list) = proxy_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
+        if let Some(proxy_rule) = rules
+            .iter_mut()
+            .find(|r| r.get("server").and_then(Value::as_str) == Some("dns-proxy"))
+        {
+            if let Some(list) = proxy_rule
+                .get_mut("domain_suffix")
+                .and_then(Value::as_array_mut)
+            {
                 for domain in extra_dns_domains {
                     if !list.iter().any(|v| v.as_str() == Some(domain)) {
                         list.push(json!(domain));
@@ -2340,7 +2603,11 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
             );
         }
     }
-    if let Some(rules) = value.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(Value::as_array_mut) {
+    if let Some(rules) = value
+        .get_mut("route")
+        .and_then(|r| r.get_mut("rules"))
+        .and_then(Value::as_array_mut)
+    {
         if tp.block_quic {
             let after_private = rules
                 .iter()
@@ -2356,7 +2623,10 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
             r.get("outbound").and_then(Value::as_str) == Some("direct-out")
                 && r.get("domain_suffix").is_some()
         }) {
-            if let Some(list) = direct_rule.get_mut("domain_suffix").and_then(Value::as_array_mut) {
+            if let Some(list) = direct_rule
+                .get_mut("domain_suffix")
+                .and_then(Value::as_array_mut)
+            {
                 for domain in DIRECT_RU_SERVICES {
                     if !list.iter().any(|v| v.as_str() == Some(domain)) {
                         list.push(json!(domain));
@@ -2394,21 +2664,32 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
             .map(|i| i + 1)
             .unwrap_or(rules.len());
         let mut pack_rules: Vec<Value> = Vec::new();
-        let social_target = if has_non_worker_auto { non_worker_auto_tag } else { primary_tag };
+        let social_target = if has_non_worker_auto {
+            non_worker_auto_tag
+        } else {
+            primary_tag
+        };
         if effective.bypass_ai_extended {
-            pack_rules.push(json!({ "domain_suffix": AI_EXTENDED_DOMAINS, "outbound": "ai-general-out" }));
+            pack_rules.push(
+                json!({ "domain_suffix": AI_EXTENDED_DOMAINS, "outbound": "ai-general-out" }),
+            );
         }
         if effective.bypass_dev_cloud {
-            pack_rules.push(json!({ "domain_suffix": DEV_CLOUD_DOMAINS, "outbound": "dev-cloud-out" }));
+            pack_rules
+                .push(json!({ "domain_suffix": DEV_CLOUD_DOMAINS, "outbound": "dev-cloud-out" }));
         }
         if effective.bypass_productivity {
-            pack_rules.push(json!({ "domain_suffix": PRODUCTIVITY_DOMAINS, "outbound": primary_tag }));
+            pack_rules
+                .push(json!({ "domain_suffix": PRODUCTIVITY_DOMAINS, "outbound": primary_tag }));
         }
         if effective.bypass_social_comm {
-            pack_rules.push(json!({ "domain_suffix": SOCIAL_COMM_DOMAINS, "outbound": social_target }));
+            pack_rules
+                .push(json!({ "domain_suffix": SOCIAL_COMM_DOMAINS, "outbound": social_target }));
         }
         if effective.bypass_media_travel {
-            pack_rules.push(json!({ "domain_suffix": MEDIA_TRAVEL_DOMAINS, "outbound": "media-travel-out" }));
+            pack_rules.push(
+                json!({ "domain_suffix": MEDIA_TRAVEL_DOMAINS, "outbound": "media-travel-out" }),
+            );
         }
         for (offset, rule) in pack_rules.into_iter().enumerate() {
             rules.insert(after_yt + offset, rule);
@@ -2437,21 +2718,57 @@ pub fn generate_runtime_config_for_network(p: &ProfileInput, is_mobile: bool) ->
                 "outbound": "media-travel-out"
             }));
         }
-        if !effective.full_tunnel_mode && effective.geoip_ru_direct {
+        if ru_direct_enabled {
             rules.push(json!({
                 "rule_set": ["rs-geoip-ru"],
                 "outbound": "direct-out"
             }));
         }
+        // MeshVPN SmartRoute: destination-country geoip -> that country's path group.
+        if mesh_active {
+            if let Some(plan) = mesh_plan.as_ref() {
+                for group in &plan.country_groups {
+                    rules.push(json!({
+                        "rule_set": [group.rule_set_tag],
+                        "outbound": group.group_tag
+                    }));
+                }
+            }
+        }
     }
-    if !effective.full_tunnel_mode && effective.geoip_ru_direct {
+    if ru_direct_enabled {
         if let Some(rs_list) = value
             .get_mut("route")
             .and_then(|r| r.get_mut("rule_set"))
             .and_then(Value::as_array_mut)
         {
-            if !rs_list.iter().any(|item| item.get("tag").and_then(Value::as_str) == Some("rs-geoip-ru")) {
+            if !rs_list
+                .iter()
+                .any(|item| item.get("tag").and_then(Value::as_str) == Some("rs-geoip-ru"))
+            {
                 rs_list.push(local_rule_set("rs-geoip-ru"));
+            }
+        }
+    }
+    if mesh_active {
+        if let Some(plan) = mesh_plan.as_ref() {
+            if let Some(route) = value.get_mut("route").and_then(|r| r.as_object_mut()) {
+                // Smart mode keeps unmatched traffic on direct-out (same as non-mesh smart), so
+                // background apps cannot flood a single mesh node; full tunnel mode routes
+                // everything through the mesh pool.
+                if effective.full_tunnel_mode {
+                    route.insert("final".to_string(), json!(crate::mesh::MESH_AUTO_TAG));
+                }
+                if let Some(rs_list) = route.get_mut("rule_set").and_then(|v| v.as_array_mut()) {
+                    for tag in &plan.geo_rule_set_tags {
+                        let exists = rs_list.iter().any(|item| {
+                            item.get("tag").and_then(Value::as_str) == Some(tag.as_str())
+                        });
+                        if !exists {
+                            rs_list.push(local_rule_set(tag));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2527,16 +2844,29 @@ mod tests {
             transport_override: default_transport_override(),
             wifi_profile: TransportProfileSettings::default_wifi(),
             mobile_profile: TransportProfileSettings::default_mobile(),
+            mesh: crate::mesh::MeshSettings::default(),
         }
     }
 
     #[test]
     fn runtime_config_v250_wifi_mobile_profiles_quic_fakeip_antigravity() {
         let mut p = test_profile();
-        let wifi_cfg: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
-        let mob_cfg: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, true).unwrap()).unwrap();
-        let wifi_tun = wifi_cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
-        let mob_tun = mob_cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+        let wifi_cfg: Value =
+            serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
+        let mob_cfg: Value =
+            serde_json::from_str(&generate_runtime_config_for_network(&p, true).unwrap()).unwrap();
+        let wifi_tun = wifi_cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        let mob_tun = mob_cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
         assert_eq!(wifi_tun["mtu"], json!(1400));
         assert_eq!(wifi_tun["strict_route"], json!(true));
         assert_eq!(wifi_tun["address"], json!(["172.19.0.1/30"]));
@@ -2545,21 +2875,34 @@ mod tests {
 
         p.wifi_profile.fake_ip_enabled = true;
         p.wifi_profile.tls_fragment_preset = "strong".into();
-        let cfg: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
+        let cfg: Value =
+            serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
         assert_eq!(cfg["dns"]["strategy"], json!("ipv4_only"));
         let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
         assert!(dns_servers.iter().any(|s| s["type"] == "fakeip"));
-        let dns_proxy = dns_servers.iter().find(|s| s["tag"] == "dns-proxy").unwrap();
+        let dns_proxy = dns_servers
+            .iter()
+            .find(|s| s["tag"] == "dns-proxy")
+            .unwrap();
         assert!(dns_proxy.get("detour").is_none());
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["protocol"] == "quic" && r["action"] == "reject"));
-        let ai_text = serde_json::to_string(&rules.iter().filter(|r| r["outbound"] == "ai-general-out").collect::<Vec<_>>()).unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r["protocol"] == "quic" && r["action"] == "reject"));
+        let ai_text = serde_json::to_string(
+            &rules
+                .iter()
+                .filter(|r| r["outbound"] == "ai-general-out")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         assert!(ai_text.contains("cloudcode-pa.googleapis.com"));
         assert!(ai_text.contains("antigravity-unleash.goog"));
         assert!(ai_text.contains("accounts.google.com"));
 
         p.bypass_google_auth = false;
-        let cfg_no_auth: Value = serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
+        let cfg_no_auth: Value =
+            serde_json::from_str(&generate_runtime_config_for_network(&p, false).unwrap()).unwrap();
         let ai_no_auth = serde_json::to_string(
             &cfg_no_auth["route"]["rules"]
                 .as_array()
@@ -2584,6 +2927,7 @@ mod tests {
             port: 443,
             enabled: true,
             region: "DE".into(),
+            country_code: "DE".into(),
             uuid_or_password: format!("{}-1111-2222-3333-444455556666", "12345678"),
             sni: "www.microsoft.com".into(),
             flow: "xtls-rprx-vision".into(),
@@ -2637,21 +2981,207 @@ mod tests {
         let outbounds = root["outbounds"].as_array().unwrap();
         let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").unwrap();
         assert_eq!(claude["default"], json!(node_tag));
-        assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
-        assert!(!claude["outbounds"].as_array().unwrap().iter().any(|v| v == "direct-out"));
+        assert!(claude["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ai-leak-guard-block"));
+        assert!(!claude["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "direct-out"));
 
-        let yt = outbounds.iter().find(|o| o["tag"] == "youtube-out").unwrap();
+        let yt = outbounds
+            .iter()
+            .find(|o| o["tag"] == "youtube-out")
+            .unwrap();
         assert_eq!(yt["default"], json!(node_tag));
-        assert!(!yt["outbounds"].as_array().unwrap().iter().any(|v| v.as_str().unwrap_or("").starts_with("cf-worker")));
+        assert!(!yt["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("cf-worker")));
 
         // Full tunnel mode omits rs-geoip-ru direct routing.
         p.full_tunnel_mode = true;
         let full_root: Value = serde_json::from_str(&generate_runtime_config(&p).unwrap()).unwrap();
-        assert!(!full_root["route"]["rule_set"].as_array().unwrap().iter().any(|rs| rs["tag"] == "rs-geoip-ru"));
+        assert!(!full_root["route"]["rule_set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rs| rs["tag"] == "rs-geoip-ru"));
 
         // YouTube MUST reject Cloudflare Worker binding.
         p.youtube_channel = "cf-worker-vless-out".into();
         assert!(!p.validate_for_runtime().is_empty());
+    }
+
+    fn mesh_test_node(
+        id: &str,
+        name: &str,
+        cc: &str,
+        server: &str,
+        latency: i64,
+    ) -> CustomServerNode {
+        CustomServerNode {
+            id: id.into(),
+            name: name.into(),
+            protocol: ServerProtocol::VlessReality,
+            server: server.into(),
+            port: 443,
+            enabled: true,
+            region: cc.into(),
+            country_code: cc.into(),
+            uuid_or_password: format!("{}-1111-2222-3333-444455556666", "12345678"),
+            sni: "www.example.com".into(),
+            flow: "xtls-rprx-vision".into(),
+            public_key: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
+            short_id: "01ab".into(),
+            fingerprint: "chrome".into(),
+            ws_path: String::new(),
+            ws_host: String::new(),
+            obfs_type: String::new(),
+            obfs_password: String::new(),
+            grpc_service_name: String::new(),
+            http_upgrade: false,
+            congestion_control: String::new(),
+            ss_method: String::new(),
+            wg_private_key: String::new(),
+            wg_peer_public_key: String::new(),
+            wg_address_v4: String::new(),
+            wg_address_v6: String::new(),
+            wg_reserved: Vec::new(),
+            jc: None,
+            jmin: None,
+            jmax: None,
+            quality_score: 78,
+            verified_hf: false,
+            verified_claude: true,
+            verified_telegram: false,
+            verified_youtube: false,
+            last_latency_ms: latency,
+            source_feed: "test".into(),
+            pinned: false,
+            last_verified_ms: 0,
+        }
+    }
+
+    #[test]
+    fn runtime_config_mesh_enabled_emits_chains_groups_geo_rules_and_final() {
+        let mut p = test_profile();
+        p.custom_servers = vec![
+            mesh_test_node("de-fast", "Germany Frankfurt", "DE", "5.6.7.8", 120),
+            mesh_test_node("de-two", "Germany Berlin", "DE", "5.6.9.10", 260),
+            mesh_test_node("lv-one", "Latvia Riga", "LV", "31.58.46.233", 300),
+            mesh_test_node("ee-one", "Estonia Tallinn", "EE", "192.0.2.20", 180),
+        ];
+        p.mesh.enabled = true;
+        p.mesh.max_paths_per_country = 3;
+        p.mesh.max_entries = 4;
+
+        let text = generate_runtime_config(&p).expect("mesh runtime config");
+        let root: Value = serde_json::from_str(&text).unwrap();
+
+        // The materialised config must also pass the installed core-service whitelist.
+        crate::service::validate_config_text(&text).expect("core-service accepts mesh config");
+
+        let outbounds = root["outbounds"].as_array().unwrap();
+        let tags: std::collections::HashSet<&str> =
+            outbounds.iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert!(
+            tags.contains(crate::mesh::MESH_AUTO_TAG),
+            "mesh-auto-out missing: {tags:?}"
+        );
+        assert!(tags.contains(crate::mesh::country_group_tag("DE").as_str()));
+        assert!(tags.contains(crate::mesh::country_group_tag("LV").as_str()));
+
+        let chain = outbounds
+            .iter()
+            .find(|o| {
+                o["tag"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with(crate::mesh::CHAIN_TAG_PREFIX)
+            })
+            .expect("expected at least one chained outbound");
+        let detour = chain["detour"].as_str().expect("chain detour");
+        assert!(
+            tags.contains(detour),
+            "detour {detour} must reference an existing outbound"
+        );
+
+        let mesh_auto = outbounds
+            .iter()
+            .find(|o| o["tag"] == crate::mesh::MESH_AUTO_TAG)
+            .unwrap();
+        assert_eq!(mesh_auto["type"], json!("urltest"));
+        assert!(!mesh_auto["outbounds"].as_array().unwrap().is_empty());
+
+        // Smart mode: mesh geoip rules route matched destinations, unmatched stay direct so
+        // background apps cannot flood a single mesh node.
+        assert_eq!(root["route"]["final"], json!("direct-out"));
+
+        let rules = root["route"]["rules"].as_array().unwrap();
+        let geo_rule = rules.iter().find(|r| {
+            r["rule_set"]
+                .as_array()
+                .map(|rs| rs.iter().any(|v| v == "rs-geoip-de"))
+                .unwrap_or(false)
+        });
+        let geo_rule = geo_rule.expect("rs-geoip-de route rule missing");
+        assert_eq!(
+            geo_rule["outbound"],
+            json!(crate::mesh::country_group_tag("DE"))
+        );
+
+        let rule_sets = root["route"]["rule_set"].as_array().unwrap();
+        let rs_tags: Vec<&str> = rule_sets
+            .iter()
+            .filter_map(|rs| rs["tag"].as_str())
+            .collect();
+        assert!(rs_tags.contains(&"rs-geoip-de"));
+        assert!(rs_tags.contains(&"rs-geoip-lv"));
+
+        // Mesh active keeps the RU direct rule even in full-tunnel mode.
+        p.full_tunnel_mode = true;
+        let full_text = generate_runtime_config(&p).unwrap();
+        let full_root: Value = serde_json::from_str(&full_text).unwrap();
+        let full_rules = full_root["route"]["rules"].as_array().unwrap();
+        assert!(
+            full_rules
+                .iter()
+                .any(|r| r["rule_set"] == json!(["rs-geoip-ru"]) && r["outbound"] == "direct-out"),
+            "mesh must keep rs-geoip-ru direct rule in full tunnel"
+        );
+        assert_eq!(
+            full_root["route"]["final"],
+            json!(crate::mesh::MESH_AUTO_TAG)
+        );
+        crate::service::validate_config_text(&full_text)
+            .expect("core-service accepts full mesh config");
+    }
+
+    #[test]
+    fn runtime_config_mesh_disabled_emits_no_mesh_tags_and_keeps_legacy_final() {
+        let mut p = test_profile();
+        p.custom_servers = vec![mesh_test_node("de-one", "Germany", "DE", "5.6.7.8", 120)];
+        p.mesh.enabled = false;
+
+        let text = generate_runtime_config(&p).unwrap();
+        let root: Value = serde_json::from_str(&text).unwrap();
+        let tags: Vec<&str> = root["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["tag"].as_str())
+            .collect();
+        assert!(
+            !tags.iter().any(|t| t.starts_with("mesh-")),
+            "unexpected mesh tags: {tags:?}"
+        );
+        assert_eq!(root["route"]["final"], json!("direct-out"));
+        crate::service::validate_config_text(&text).expect("core-service accepts legacy config");
     }
 
     #[test]
@@ -2703,7 +3233,10 @@ mod tests {
                     && rule
                         .get("process_name")
                         .and_then(Value::as_array)
-                        .map(|list| list.iter().any(|v| v == "Telegram.exe" || v == "Antigravity.exe"))
+                        .map(|list| {
+                            list.iter()
+                                .any(|v| v == "Telegram.exe" || v == "Antigravity.exe")
+                        })
                         .unwrap_or(false)
             })
         };
@@ -2711,11 +3244,17 @@ mod tests {
         assert!(find("ai-general-out"));
 
         let has_proxy_process = rules.iter().any(|rule| {
-            rule["process_name"].as_array().map(|l| l.iter().any(|v| v == "antigravity-cli.exe")).unwrap_or(false)
+            rule["process_name"]
+                .as_array()
+                .map(|l| l.iter().any(|v| v == "antigravity-cli.exe"))
+                .unwrap_or(false)
                 && rule["outbound"] == "primary-auto-out"
         });
         let has_direct_process = rules.iter().any(|rule| {
-            rule["process_name"].as_array().map(|l| l.iter().any(|v| v == "bank-client.exe")).unwrap_or(false)
+            rule["process_name"]
+                .as_array()
+                .map(|l| l.iter().any(|v| v == "bank-client.exe"))
+                .unwrap_or(false)
                 && rule["outbound"] == "direct-out"
         });
         assert!(has_proxy_process);
@@ -2755,17 +3294,27 @@ mod tests {
         assert_eq!(warp["h4"], 4);
 
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["protocol"] == "dns" && r["action"] == "hijack-dns"));
+        assert!(rules
+            .iter()
+            .any(|r| r["protocol"] == "dns" && r["action"] == "hijack-dns"));
         for rule in rules.iter().filter(|r| r["type"] == "logical") {
             assert_eq!(rule["mode"], "or");
             for part in rule["rules"].as_array().unwrap() {
-                assert_eq!(part.as_object().unwrap().len(), 1, "nested rule must contain one matcher family");
+                assert_eq!(
+                    part.as_object().unwrap().len(),
+                    1,
+                    "nested rule must contain one matcher family"
+                );
             }
         }
         let flat_process_rules_ok = rules
             .iter()
             .filter(|r| r.get("process_name").is_some())
-            .all(|r| r.get("domain_suffix").is_none() && r.get("ip_cidr").is_none() && r.get("rule_set").is_none());
+            .all(|r| {
+                r.get("domain_suffix").is_none()
+                    && r.get("ip_cidr").is_none()
+                    && r.get("rule_set").is_none()
+            });
         assert!(flat_process_rules_ok);
     }
 
@@ -2872,16 +3421,23 @@ mod tests {
             inb
         };
         assert_eq!(cfg["inbounds"], expected_inbounds);
-        let runtime_rule_sets = cfg["route"]["rule_set"].as_array().expect("runtime rule_set");
+        let runtime_rule_sets = cfg["route"]["rule_set"]
+            .as_array()
+            .expect("runtime rule_set");
         assert!(runtime_rule_sets.iter().any(|r| r["tag"] == "rs-geoip-ru"));
         let runtime_rule_sets_without_geoip: Vec<Value> = runtime_rule_sets
             .iter()
             .filter(|r| r["tag"] != "rs-geoip-ru")
             .cloned()
             .collect();
-        assert_eq!(Value::Array(runtime_rule_sets_without_geoip), legacy["route"]["rule_set"]);
+        assert_eq!(
+            Value::Array(runtime_rule_sets_without_geoip),
+            legacy["route"]["rule_set"]
+        );
         let runtime_rules = cfg["route"]["rules"].as_array().expect("runtime rules");
-        assert!(runtime_rules.iter().any(|r| r["outbound"] == "huggingface-out"));
+        assert!(runtime_rules
+            .iter()
+            .any(|r| r["outbound"] == "huggingface-out"));
         let without_hf: Vec<Value> = runtime_rules
             .iter()
             .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
@@ -2905,7 +3461,10 @@ mod tests {
                 }
             })
             .collect();
-        let legacy_rules: Vec<Value> = legacy["route"]["rules"].as_array().expect("legacy rules").to_vec();
+        let legacy_rules: Vec<Value> = legacy["route"]["rules"]
+            .as_array()
+            .expect("legacy rules")
+            .to_vec();
         assert_eq!(without_hf, legacy_rules);
         assert_eq!(cfg["experimental"], legacy["experimental"]);
         assert_eq!(cfg["log"], legacy["log"]);
@@ -2923,7 +3482,9 @@ mod tests {
         assert!(servers.iter().all(|s| s.get("address_resolver").is_none()));
         assert!(servers.iter().all(|s| s.get("strategy").is_none()));
         assert!(servers.iter().all(|s| s["tag"] != "dns-block"));
-        assert!(servers.iter().all(|s| s.get("detour").and_then(Value::as_str) != Some("direct-out")));
+        assert!(servers
+            .iter()
+            .all(|s| s.get("detour").and_then(Value::as_str) != Some("direct-out")));
         let proxy = server("dns-proxy");
         assert_eq!(proxy["type"], "https");
         assert_eq!(proxy["server"], "dns.example.com");
@@ -3085,7 +3646,10 @@ mod tests {
             .all(|o| o["type"] != "wireguard"));
         assert_eq!(cfg["route"]["default_domain_resolver"], "dns-bootstrap");
         let servers = cfg["dns"]["servers"].as_array().expect("servers");
-        let direct = servers.iter().find(|s| s["tag"] == "dns-direct").expect("dns-direct");
+        let direct = servers
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .expect("dns-direct");
         assert_eq!(direct["type"], "udp");
         assert_eq!(direct["server"], "77.88.8.8");
     }
@@ -3094,7 +3658,7 @@ mod tests {
     fn runtime_config_supports_worker_relays_and_custom_servers_without_warp() {
         let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
         let reality = crate::servers::parse_server_uri(&format!(
-            "vless://{test_id}@rel.example.com:443?security=reality&sni=www.microsoft.com&pbk=TESTKEY123&sid=aa#EU%20Reality"
+            "vless://{test_id}@rel.example.com:443?security=reality&sni=www.microsoft.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=aa#EU%20Reality"
         ))
         .expect("reality");
         let mut p = test_profile();
@@ -3105,20 +3669,43 @@ mod tests {
         let cfg: Value = serde_json::from_str(&text).expect("json");
         assert!(cfg.get("endpoints").is_none());
         let outbounds = cfg["outbounds"].as_array().expect("outbounds");
-        let yt = outbounds.iter().find(|o| o["tag"] == "youtube-out").expect("youtube-out");
+        let yt = outbounds
+            .iter()
+            .find(|o| o["tag"] == "youtube-out")
+            .expect("youtube-out");
         let yt_list = yt["outbounds"].as_array().expect("yt list");
-        assert!(yt_list.iter().all(|v| !v.as_str().unwrap_or("").starts_with("cf-worker-")));
-        assert!(yt_list.iter().any(|v| v.as_str() == Some(reality.outbound_tag().as_str())));
-        let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").expect("claude-out");
-        assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
-        let hf = outbounds.iter().find(|o| o["tag"] == "huggingface-out").expect("huggingface-out");
-        assert!(hf["outbounds"].as_array().unwrap().iter().any(|v| v == reality.outbound_tag().as_str()));
+        assert!(yt_list
+            .iter()
+            .all(|v| !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+        assert!(yt_list
+            .iter()
+            .any(|v| v.as_str() == Some(reality.outbound_tag().as_str())));
+        let claude = outbounds
+            .iter()
+            .find(|o| o["tag"] == "claude-out")
+            .expect("claude-out");
+        assert!(claude["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ai-leak-guard-block"));
+        let hf = outbounds
+            .iter()
+            .find(|o| o["tag"] == "huggingface-out")
+            .expect("huggingface-out");
+        assert!(hf["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == reality.outbound_tag().as_str()));
         let route_rules = cfg["route"]["rules"].as_array().expect("route rules");
         assert!(route_rules.iter().any(|r| {
             r["outbound"] == "huggingface-out"
                 && r["domain_suffix"]
                     .as_array()
-                    .map(|a| a.iter().any(|v| v == "huggingface.co") && a.iter().any(|v| v == "hf.co"))
+                    .map(|a| {
+                        a.iter().any(|v| v == "huggingface.co") && a.iter().any(|v| v == "hf.co")
+                    })
                     .unwrap_or(false)
         }));
         let dns_rules = cfg["dns"]["rules"].as_array().expect("dns rules");
@@ -3136,7 +3723,7 @@ mod tests {
     fn runtime_config_supports_grpc_tuic_utls_sanitize_and_non_worker_urltest() {
         let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
         let mut grpc = crate::servers::parse_server_uri(&format!(
-            "vless://{test_id}@198.51.100.30:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=KEYG&fp=qq#DE%20gRPC"
+            "vless://{test_id}@198.51.100.30:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB&fp=qq#DE%20gRPC"
         ))
         .expect("grpc");
         grpc.fingerprint = "firefox".into(); // force runtime sanitization
@@ -3151,36 +3738,68 @@ mod tests {
         let cfg: Value = serde_json::from_str(&text).expect("json");
         let outbounds = cfg["outbounds"].as_array().expect("outbounds");
 
-        let grpc_ob = outbounds.iter().find(|o| o["tag"] == grpc.outbound_tag()).expect("grpc ob");
+        let grpc_ob = outbounds
+            .iter()
+            .find(|o| o["tag"] == grpc.outbound_tag())
+            .expect("grpc ob");
         assert_eq!(grpc_ob["tls"]["utls"]["fingerprint"], "chrome");
         assert_eq!(grpc_ob["transport"]["type"], "grpc");
         assert_eq!(grpc_ob["transport"]["service_name"], "tun");
         assert!(grpc_ob.get("flow").is_none());
 
-        let tuic_ob = outbounds.iter().find(|o| o["tag"] == tuic.outbound_tag()).expect("tuic ob");
+        let tuic_ob = outbounds
+            .iter()
+            .find(|o| o["tag"] == tuic.outbound_tag())
+            .expect("tuic ob");
         assert_eq!(tuic_ob["type"], "tuic");
         assert_eq!(tuic_ob["congestion_control"], "bbr");
 
-        let nw = outbounds.iter().find(|o| o["tag"] == "non-worker-auto-out").expect("non-worker-auto-out");
+        let nw = outbounds
+            .iter()
+            .find(|o| o["tag"] == "non-worker-auto-out")
+            .expect("non-worker-auto-out");
         assert_eq!(nw["type"], "urltest");
-        assert!(nw["outbounds"].as_array().unwrap().iter().all(|v| !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+        assert!(nw["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| !v.as_str().unwrap_or("").starts_with("cf-worker-")));
 
-        let yt = outbounds.iter().find(|o| o["tag"] == "youtube-out").expect("youtube-out");
+        let yt = outbounds
+            .iter()
+            .find(|o| o["tag"] == "youtube-out")
+            .expect("youtube-out");
         assert_eq!(yt["default"], "non-worker-auto-out");
-        let hf = outbounds.iter().find(|o| o["tag"] == "huggingface-out").expect("huggingface-out");
+        let hf = outbounds
+            .iter()
+            .find(|o| o["tag"] == "huggingface-out")
+            .expect("huggingface-out");
         assert_eq!(hf["default"], "non-worker-auto-out");
-        let claude = outbounds.iter().find(|o| o["tag"] == "claude-out").expect("claude-out");
+        let claude = outbounds
+            .iter()
+            .find(|o| o["tag"] == "claude-out")
+            .expect("claude-out");
         assert_eq!(claude["default"], "primary-auto-out");
-        assert!(claude["outbounds"].as_array().unwrap().iter().any(|v| v == "ai-leak-guard-block"));
-        crate::service::validate_config_text(&text).expect("service validator must accept gRPC+TUIC");
+        assert!(claude["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ai-leak-guard-block"));
+        crate::service::validate_config_text(&text)
+            .expect("service validator must accept gRPC+TUIC");
     }
 
     #[test]
     fn runtime_config_v140_transit_cf_free_new_protocols_and_packs() {
         let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
-        let socks = crate::servers::parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS").expect("socks");
-        let https_p = crate::servers::parse_server_uri("https-proxy://bob:pw1@198.51.100.52:443#NL%20HTTPS").expect("https proxy");
-        let ssh = crate::servers::parse_server_uri("ssh://tunnel:pw99@198.51.100.53:22#DE%20SSH").expect("ssh");
+        let socks =
+            crate::servers::parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS")
+                .expect("socks");
+        let https_p =
+            crate::servers::parse_server_uri("https-proxy://bob:pw1@198.51.100.52:443#NL%20HTTPS")
+                .expect("https proxy");
+        let ssh = crate::servers::parse_server_uri("ssh://tunnel:pw99@198.51.100.53:22#DE%20SSH")
+            .expect("ssh");
         let hu = crate::servers::parse_server_uri(&format!(
             "vless://{test_id}@198.51.100.54:443?security=tls&type=httpupgrade&path=/up&host=cdn.example.com&sni=cdn.example.com#HU"
         ))
@@ -3197,20 +3816,19 @@ mod tests {
 
         let primary = by_tag("primary-auto-out");
         assert_eq!(primary["interval"], "45s");
-        assert!(primary["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| v != "warp-amnezia-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+        assert!(primary["outbounds"].as_array().unwrap().iter().all(
+            |v| v != "warp-amnezia-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")
+        ));
 
         let media = by_tag("media-travel-out");
-        assert!(media["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|v| v != "primary-auto-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")));
+        assert!(media["outbounds"].as_array().unwrap().iter().all(
+            |v| v != "primary-auto-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")
+        ));
 
-        assert_eq!(by_tag(&hu.outbound_tag())["transport"]["type"], "httpupgrade");
+        assert_eq!(
+            by_tag(&hu.outbound_tag())["transport"]["type"],
+            "httpupgrade"
+        );
         assert_eq!(by_tag(&socks.outbound_tag())["type"], "socks");
         assert_eq!(by_tag(&https_p.outbound_tag())["type"], "http");
         assert_eq!(by_tag(&ssh.outbound_tag())["type"], "ssh");
@@ -3232,10 +3850,13 @@ mod tests {
     fn runtime_config_v142_uses_selected_doh_and_direct_ru_services() {
         let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
         let amp = crate::servers::parse_server_uri(&format!(
-            "vless://{test_id}@198.51.100.77:443?security=reality&amp;type=tcp&amp;sni=www.microsoft.com&amp;pbk=KEYAMP&amp;flow=xtls-rprx-vision#LT%20Amp"
+            "vless://{test_id}@198.51.100.77:443?security=reality&amp;type=tcp&amp;sni=www.microsoft.com&amp;pbk=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC&amp;flow=xtls-rprx-vision#LT%20Amp"
         ))
         .expect("amp uri");
-        assert_eq!(amp.public_key, "KEYAMP");
+        assert_eq!(
+            amp.public_key,
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        );
         assert_eq!(amp.sni, "www.microsoft.com");
 
         let mut compact = amp.clone();
@@ -3251,7 +3872,10 @@ mod tests {
         let text = generate_runtime_config(&p).expect("runtime v1.4.2");
         let cfg: Value = serde_json::from_str(&text).expect("json");
         let dns_servers = cfg["dns"]["servers"].as_array().expect("dns servers");
-        let dns_proxy = dns_servers.iter().find(|s| s["tag"] == "dns-proxy").expect("dns-proxy");
+        let dns_proxy = dns_servers
+            .iter()
+            .find(|s| s["tag"] == "dns-proxy")
+            .expect("dns-proxy");
         assert_eq!(dns_proxy["server"], "dns.comss.one");
         let rules = cfg["route"]["rules"].as_array().expect("rules");
         assert!(rules.iter().any(|r| {
@@ -3273,7 +3897,7 @@ mod tests {
         .expect("ws");
         ws.pinned = false;
         let mut reality = crate::servers::parse_server_uri(&format!(
-            "vless://{test_id}@198.51.100.82:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=KEYPIN&flow=xtls-rprx-vision#PinnedReality"
+            "vless://{test_id}@198.51.100.82:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD&flow=xtls-rprx-vision#PinnedReality"
         ))
         .expect("reality");
         reality.pinned = true;
@@ -3287,11 +3911,17 @@ mod tests {
         let text = generate_runtime_config(&p).expect("runtime v1.5.0");
         let cfg: Value = serde_json::from_str(&text).expect("json");
         let dns_servers = cfg["dns"]["servers"].as_array().expect("dns servers");
-        let dns_proxy = dns_servers.iter().find(|s| s["tag"] == "dns-proxy").expect("dns-proxy");
+        let dns_proxy = dns_servers
+            .iter()
+            .find(|s| s["tag"] == "dns-proxy")
+            .expect("dns-proxy");
         assert_eq!(dns_proxy["type"], "tls");
         assert_eq!(dns_proxy["server"], "dns.quad9.net");
         assert_eq!(dns_proxy["server_port"], 853);
-        let dns_fb = dns_servers.iter().find(|s| s["tag"] == "dns-proxy-fallback").expect("dns-proxy-fallback");
+        let dns_fb = dns_servers
+            .iter()
+            .find(|s| s["tag"] == "dns-proxy-fallback")
+            .expect("dns-proxy-fallback");
         assert_eq!(dns_fb["type"], "quic");
         assert_eq!(dns_fb["server"], "unfiltered.adguard-dns.com");
         assert_eq!(dns_fb["server_port"], 853);
@@ -3300,9 +3930,16 @@ mod tests {
         let by_tag = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).expect(tag);
         assert_eq!(by_tag(&ws.outbound_tag())["tls"]["fragment"], true);
         assert_eq!(by_tag("cf-worker-vless-out")["tls"]["fragment"], true);
-        assert!(by_tag(&reality.outbound_tag())["tls"].get("fragment").is_none());
-        let primary_members = by_tag("primary-auto-out")["outbounds"].as_array().expect("members");
-        assert_eq!(primary_members[0].as_str(), Some(reality.outbound_tag().as_str()));
+        assert!(by_tag(&reality.outbound_tag())["tls"]
+            .get("fragment")
+            .is_none());
+        let primary_members = by_tag("primary-auto-out")["outbounds"]
+            .as_array()
+            .expect("members");
+        assert_eq!(
+            primary_members[0].as_str(),
+            Some(reality.outbound_tag().as_str())
+        );
         crate::service::validate_config_text(&text).expect("service validator must accept v1.5.0");
     }
 
@@ -3324,6 +3961,7 @@ mod tests {
         assert_eq!(cfg["dns"]["final"], "dns-proxy");
         assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 1);
         assert_eq!(cfg["outbounds"][0]["tag"], "direct-out");
-        crate::service::validate_config_text(&text).expect("service validator must accept dns-only");
+        crate::service::validate_config_text(&text)
+            .expect("service validator must accept dns-only");
     }
 }

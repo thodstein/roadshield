@@ -62,6 +62,8 @@ data class SyncRoutingSettings(
     val transport_override: String? = null,
     val wifi_profile: com.roadshield.core.network.model.TransportProfileSettings? = null,
     val mobile_profile: com.roadshield.core.network.model.TransportProfileSettings? = null,
+    /** Raw snake_case mesh object (parsed manually for Android↔Desktop wire parity). */
+    val mesh: JsonObject? = null,
 )
 
 @Serializable
@@ -178,16 +180,33 @@ object ProfileSyncCodec {
                 put(
                     "wifi_profile",
                     json.encodeToJsonElement(
-                        com.roadshield.core.network.model.TransportProfileSettings.serializer(),
+                        com.roadshield.core.network.model.TransportProfileSettings
+                            .serializer(),
                         profile.wifiProfile.normalized(),
                     ),
                 )
                 put(
                     "mobile_profile",
                     json.encodeToJsonElement(
-                        com.roadshield.core.network.model.TransportProfileSettings.serializer(),
+                        com.roadshield.core.network.model.TransportProfileSettings
+                            .serializer(),
                         profile.mobileProfile.normalized(),
                     ),
+                )
+                put(
+                    "mesh",
+                    buildJsonObject {
+                        val m = profile.mesh.normalized()
+                        put("enabled", m.enabled)
+                        put("smart_exit", m.smartExit)
+                        put("multi_hop", m.multiHop)
+                        put("max_country_groups", m.maxCountryGroups)
+                        put("max_paths_per_country", m.maxPathsPerCountry)
+                        put("max_entries", m.maxEntries)
+                        put("max_global_paths", m.maxGlobalPaths)
+                        put("prefer_verified", m.preferVerified)
+                        put("auto_refresh", m.autoRefresh)
+                    },
                 )
                 if (profile.serviceNodeBindings.isNotEmpty()) {
                     put(
@@ -303,7 +322,11 @@ object ProfileSyncCodec {
                 val obj = value.jsonObject
                 val dns =
                     SmartDnsConfig(
-                        dohHost = obj.getValue("doh_host").jsonPrimitive.content.trim(),
+                        dohHost =
+                            obj
+                                .getValue("doh_host")
+                                .jsonPrimitive.content
+                                .trim(),
                     )
                 require(dns.validate().isEmpty())
                 val fb = obj["fallback_dns_host"]?.jsonPrimitive?.contentOrNull?.trim()
@@ -391,7 +414,10 @@ object ProfileSyncCodec {
                 }
                 settings.huggingface_channel?.let { tag ->
                     val channel = channel(tag)
-                    require(channel in listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.DIRECT))
+                    require(
+                        channel in
+                            listOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.DIRECT),
+                    )
                     candidate = candidate.copy(huggingfaceChannel = channel)
                     provided++
                 }
@@ -496,6 +522,30 @@ object ProfileSyncCodec {
                     candidate = candidate.copy(mobileProfile = mp.normalized())
                     provided++
                 }
+                settings.mesh?.let { m ->
+                    fun bool(key: String): Boolean? = m[key]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+
+                    fun int(key: String): Int? = m[key]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+
+                    val base = candidate.mesh
+                    candidate =
+                        candidate.copy(
+                            mesh =
+                                com.roadshield.core.network.mesh
+                                    .MeshSettings(
+                                        enabled = bool("enabled") ?: base.enabled,
+                                        smartExit = bool("smart_exit") ?: base.smartExit,
+                                        multiHop = bool("multi_hop") ?: base.multiHop,
+                                        maxCountryGroups = int("max_country_groups") ?: base.maxCountryGroups,
+                                        maxPathsPerCountry = int("max_paths_per_country") ?: base.maxPathsPerCountry,
+                                        maxEntries = int("max_entries") ?: base.maxEntries,
+                                        maxGlobalPaths = int("max_global_paths") ?: base.maxGlobalPaths,
+                                        preferVerified = bool("prefer_verified") ?: base.preferVerified,
+                                        autoRefresh = bool("auto_refresh") ?: base.autoRefresh,
+                                    ).normalized(),
+                        )
+                    provided++
+                }
                 require(provided > 0)
                 updated = candidate
                 applied += KEY_ROUTING
@@ -537,8 +587,11 @@ object ProfileSyncCodec {
                 val relays =
                     obj["extra_worker_relays"]
                         ?.jsonArray
-                        ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
-                        ?.distinct()
+                        ?.mapNotNull {
+                            it.jsonPrimitive.contentOrNull
+                                ?.trim()
+                                ?.takeIf(String::isNotEmpty)
+                        }?.distinct()
                         ?: updated.extraWorkerRelays
                 val servers =
                     obj["custom_servers"]?.let { element ->

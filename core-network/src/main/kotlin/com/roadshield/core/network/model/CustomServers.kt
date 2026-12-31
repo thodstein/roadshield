@@ -30,6 +30,56 @@ fun sanitizeUtlsFingerprint(raw: String): String {
 
 private val SAFE_UTLS_FINGERPRINTS: Set<String> = setOf("chrome", "safari", "edge", "ios", "android")
 
+/** Normalizes a Reality public key to sing-box's base64url (RawURL, no padding). */
+fun normalizeRealityPublicKey(raw: String): String =
+    raw
+        .trim()
+        .trimEnd('=')
+        .replace('+', '-')
+        .replace('/', '_')
+
+/** True when the key decodes as base64url to exactly 32 bytes (X25519 public key). */
+fun isValidRealityPublicKey(raw: String): Boolean {
+    val norm = normalizeRealityPublicKey(raw)
+    if (norm.length != 43 || !norm.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }) {
+        return false
+    }
+    return runCatching {
+        java.util.Base64
+            .getUrlDecoder()
+            .decode("$norm=")
+            .size == 32
+    }.getOrDefault(false)
+}
+
+/** True for UUID strings accepted by sing-box (36-char hyphenated or 32 hex chars). */
+fun isValidServerUuid(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.length == 36) {
+        val parts = s.split('-')
+        return parts.map { it.length } == listOf(8, 4, 4, 4, 12) &&
+            s.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' || it == '-' }
+    }
+    return s.length == 32 && s.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
+}
+
+private fun isHexChar(ch: Char): Boolean = ch in '0'..'9' || ch.lowercaseChar() in 'a'..'f'
+
+/** True when `path` has no malformed percent escapes or whitespace/control bytes. */
+fun isValidWsPath(path: String): Boolean {
+    if (path.any { it.code <= 0x20 || it.code == 0x7f }) return false
+    var i = 0
+    while (i < path.length) {
+        if (path[i] == '%') {
+            if (i + 2 >= path.length || !isHexChar(path[i + 1]) || !isHexChar(path[i + 2])) return false
+            i += 3
+        } else {
+            i++
+        }
+    }
+    return true
+}
+
 @Serializable
 data class CustomServerNode(
     val id: String,
@@ -39,6 +89,8 @@ data class CustomServerNode(
     val port: Int,
     val enabled: Boolean = true,
     val region: String = "",
+    /** ISO-3166 alpha-2 exit country enriched from flags/names or live egress geo ("" = unknown). */
+    val countryCode: String = "",
     val uuidOrPassword: String = "",
     val sni: String = "",
     val flow: String = "",
@@ -145,6 +197,36 @@ data class CustomServerNode(
             }
         }
         return problems
+    }
+
+    /**
+     * Stricter guard for nodes that are fed into sing-box runtime configs: one malformed node
+     * (bad Reality pubkey, broken ws path, odd short_id) would fail the whole config start.
+     */
+    fun isSingboxSafe(): Boolean {
+        if (validate().isNotEmpty()) return false
+        return when (protocol) {
+            ServerProtocol.VLESS_REALITY ->
+                isValidServerUuid(uuidOrPassword) &&
+                    isValidRealityPublicKey(publicKey) &&
+                    (flow.isEmpty() || flow == "xtls-rprx-vision") &&
+                    shortId.length <= 16 &&
+                    shortId.length % 2 == 0 &&
+                    shortId.all { isHexChar(it) } &&
+                    sni.isNotBlank() &&
+                    sni.none { it.isWhitespace() } &&
+                    isValidWsPath(wsPath)
+            ServerProtocol.VLESS_WS ->
+                isValidServerUuid(uuidOrPassword) &&
+                    isValidWsPath(wsPath) &&
+                    sni.none { it.isWhitespace() } &&
+                    wsHost.none { it.isWhitespace() }
+            ServerProtocol.TROJAN ->
+                isValidWsPath(wsPath) &&
+                    sni.none { it.isWhitespace() } &&
+                    wsHost.none { it.isWhitespace() }
+            else -> true
+        }
     }
 
     companion object {
@@ -306,7 +388,11 @@ object CleanServerCatalog {
 
     val CLEAN_SMART_DNS_PRESETS: List<SmartDnsPreset> =
         listOf(
-            SmartDnsPreset("tls://dns.malw.link:853", "Malw.link AI+SNI (DoT:853)", "Проксирует ChatGPT/Claude/Gemini/Notion/Spotify без VPN (проверено 200/302)"),
+            SmartDnsPreset(
+                "tls://dns.malw.link:853",
+                "Malw.link AI+SNI (DoT:853)",
+                "Проксирует ChatGPT/Claude/Gemini/Notion/Spotify без VPN (проверено 200/302)",
+            ),
             SmartDnsPreset("dns.comss.one", "Comss AI Unblock", "Быстрый DoH без Cloudflare (HTTP/2 200)"),
             SmartDnsPreset("tls://dns.comss.one:853", "Comss.one DoT (TLS:853)", "Зашифрованный DoT Comss (~380 мс из РФ)"),
             SmartDnsPreset("xbox-dns.ru", "Xbox DNS (Gemini/Xbox)", "Проксирует Gemini и Xbox Live (внимание: claude.ai → 0.0.0.0)"),
@@ -328,7 +414,11 @@ object CleanServerCatalog {
             SmartDnsPreset("dns.nextdns.io", "NextDNS", "Облачный DoH с низкой задержкой"),
             SmartDnsPreset("1.1.1.1", "Cloudflare (резерв)", "Резервный anycast DNS"),
             SmartDnsPreset("tls://dns.quad9.net:853", "Quad9 DoT (TLS:853)", "Зашифрованный DNS-over-TLS через порт 853 (Швейцария)"),
-            SmartDnsPreset("quic://unfiltered.adguard-dns.com:853", "AdGuard DoQ (QUIC:853)", "Быстрый DNS-over-QUIC без фильтрации (через туннель)"),
+            SmartDnsPreset(
+                "quic://unfiltered.adguard-dns.com:853",
+                "AdGuard DoQ (QUIC:853)",
+                "Быстрый DNS-over-QUIC без фильтрации (через туннель)",
+            ),
             SmartDnsPreset("doh.ffmuc.net", "FFMUC (Германия)", "Немецкий некоммерческий zero-log DoH (проверен HTTP/2 200)"),
             SmartDnsPreset("dns.digitale-gesellschaft.ch", "Digitale Ges. (CH)", "Швейцарский некоммерческий DoH без логов"),
             SmartDnsPreset("tls://dns.digitale-gesellschaft.ch:853", "Digitale Ges. DoT (853)", "Швейцарский zero-log DNS-over-TLS"),
@@ -535,8 +625,30 @@ object CleanServerCatalog {
     /** Official Cloudflare WARP UDP ports for extended endpoint scanning. */
     val WARP_EXTENDED_PORTS: List<Int> =
         listOf(
-            2408, 1701, 500, 4500, 854, 859, 864, 878, 880, 890, 891, 894,
-            903, 928, 934, 939, 1074, 1387, 2371, 2506, 3581, 4198, 7156, 8854,
+            2408,
+            1701,
+            500,
+            4500,
+            854,
+            859,
+            864,
+            878,
+            880,
+            890,
+            891,
+            894,
+            903,
+            928,
+            934,
+            939,
+            1074,
+            1387,
+            2371,
+            2506,
+            3581,
+            4198,
+            7156,
+            8854,
         )
 
     fun findRelay(id: String): CleanRelayPreset? = WORKER_RELAYS.firstOrNull { it.id == id }

@@ -83,3 +83,9 @@ description: Проверки и quality gates RoadShield: vpn_gates / vpn-gates
 ## Окружение
 
 `scripts/setup-dev-env.ps1 -Check` показывает готовность тулчейнов; `-Install` устанавливает недостающее (Android cmdline-tools + SDK, Rust, Go). Не запускай тяжёлые установки без согласия пользователя. Текущие факты — в `docs/AGENTS-MEMORY.md`.
+
+## Добавление/изменение `.srs`, проверка runtime-конфига и служба Windows
+
+- **Новый/удалённый rule-set:** файл в `app/src/main/assets/rules/rs-*.srs` + запись в `app/src/main/assets/srs-manifest.json` (`tag`, `fileName`, `urls`, `sha256`, `size`); `scripts/fetch-desktop-binaries.ps1` копирует все `*.srs` в `desktop/src-tauri/binaries/rules`. Обязательно обновить тест `desktop/src-tauri/src/diagnostics.rs::embedded_manifest_matches_core_rules_count` — он и сверяет число артефактов с числом `.srs` в assets, и содержит жёсткое `assert_eq!(manifest.artifacts.len(), 39)`.
+- **Проверка сгенерированного sing-box конфига:** выгрузить runtime-JSON в отдельный каталог, скопировать туда ВСЕ `rs-*.srs` (иначе `sing-box check` падает на `open ...rs-*.srs`), запустить `sing-box.exe check -D <каталог> -c <config.json>`. Ожидаемый WARN только про `tun.stack`. Для тестовых Reality-узлов `public_key` должен быть base64 RawURL без `=` (43 символа), иначе `sing-box check` падает `decode public_key`.
+- **Служба Windows после новых `.srs`:** установленное приложение (`%LOCALAPPDATA%\RoadShield\rules`) и служба (`C:\Program Files\RoadShieldCore\rules`) держат РАЗНЫЕ копии правил, а служба запускает sing-box из своего каталога. После установки сборки с новыми `.srs` обновить службу через UAC: `install-core-service.ps1 -BinaryPath <installed roadshield-core-service.exe>` (лежит в `%LOCALAPPDATA%\RoadShield`), иначе mesh/geoip-конфиг упадёт на отсутствующем `./rules/rs-geoip-*.srs`. Проверка: число `.srs` в Program Files = числу в assets, `Get-Service RoadShieldCoreService` = Running, Named Pipe `PING` → `{"status":"ok"}`.

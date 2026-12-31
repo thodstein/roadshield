@@ -1,5 +1,8 @@
 package com.roadshield.core.network.singbox
 
+import com.roadshield.core.network.mesh.MeshPlan
+import com.roadshield.core.network.mesh.MeshPlanner
+import com.roadshield.core.network.mesh.MeshSettings
 import com.roadshield.core.network.model.CLASH_API_CONTROLLER
 import com.roadshield.core.network.model.CleanServerCatalog
 import com.roadshield.core.network.model.CustomServerNode
@@ -18,6 +21,7 @@ import com.roadshield.core.network.model.sanitizeUtlsFingerprint
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -62,7 +66,10 @@ class SingboxConfigGenerator(
     ): String {
         val problems = profile.validateForRuntime()
         require(problems.isEmpty()) { "Invalid RoadShield runtime profile: ${problems.joinToString("; ")}" }
-        val cleanedDns = profile.smartDns.dohHost.trim().lowercase()
+        val cleanedDns =
+            profile.smartDns.dohHost
+                .trim()
+                .lowercase()
         val effectiveProfile =
             if (cleanedDns.isBlank() || cleanedDns.contains("dns.mullvad.net")) {
                 profile.copy(smartDns = SmartDnsConfig(dohHost = "dns.comss.one"))
@@ -235,8 +242,19 @@ class SingboxConfigGenerator(
     private fun buildRuntimeConfig(
         profile: RoadShieldProfile,
         tp: TransportProfileSettings,
-    ): JsonObject =
-        buildJsonObject {
+    ): JsonObject {
+        val meshPlan =
+            if (profile.mesh.enabled && profile.routingMode != RoutingMode.DNS_ONLY) {
+                MeshPlanner.plan(
+                    nodes = profile.activeCustomServers(),
+                    settings = profile.mesh,
+                    availableGeoCountries = MeshPlanner.BUNDLED_GEO_COUNTRIES.toSet(),
+                    nowMs = System.currentTimeMillis(),
+                )
+            } else {
+                null
+            }
+        return buildJsonObject {
             putJsonObject("log") {
                 put("level", "info")
                 put("timestamp", true)
@@ -254,9 +272,10 @@ class SingboxConfigGenerator(
             }
             put("dns", buildRuntimeDns(profile, tp))
             put("inbounds", buildRuntimeInbounds(profile, tp))
-            put("outbounds", buildRuntimeOutbounds(profile, tp))
-            put("route", buildRuntimeRoute(profile, tp))
+            put("outbounds", buildRuntimeOutbounds(profile, tp, meshPlan))
+            put("route", buildRuntimeRoute(profile, tp, meshPlan))
         }
+    }
 
     private fun buildRuntimeDns(
         profile: RoadShieldProfile,
@@ -401,15 +420,20 @@ class SingboxConfigGenerator(
     private fun buildRuntimeRoute(
         profile: RoadShieldProfile,
         tp: TransportProfileSettings,
+        meshPlan: MeshPlan? = null,
     ): JsonObject =
         buildJsonObject {
             put("auto_detect_interface", true)
+            val meshActive = meshPlan != null && meshPlan.globalGroupTags.isNotEmpty()
             put(
                 "final",
-                if (profile.routingMode == RoutingMode.FULL_TUNNEL) {
-                    OutboundChannel.PRIMARY_AUTO.outboundTag
-                } else {
-                    OutboundChannel.DIRECT.outboundTag
+                when {
+                    // Smart mode keeps unmatched traffic direct (mesh geoip rules still route
+                    // matched destinations); only full tunnel routes everything via the mesh.
+                    profile.routingMode == RoutingMode.FULL_TUNNEL && meshActive -> MeshSettings.MESH_AUTO_TAG
+                    profile.routingMode == RoutingMode.FULL_TUNNEL ->
+                        OutboundChannel.PRIMARY_AUTO.outboundTag
+                    else -> OutboundChannel.DIRECT.outboundTag
                 },
             )
             putJsonArray("rules") {
@@ -595,13 +619,27 @@ class SingboxConfigGenerator(
                         },
                     )
                 }
-                if (profile.routingMode == RoutingMode.SMART && profile.geoipRuDirect) {
+                val ruDirectEnabled =
+                    profile.geoipRuDirect &&
+                        (profile.routingMode == RoutingMode.SMART || meshActive)
+                if (ruDirectEnabled) {
                     add(
                         buildJsonObject {
                             putJsonArray("rule_set") { add("rs-geoip-ru") }
                             put("outbound", "direct-out")
                         },
                     )
+                }
+                // MeshVPN SmartRoute: destination-country geoip -> that country's path group.
+                if (meshActive) {
+                    meshPlan!!.countryGroups.forEach { group ->
+                        add(
+                            buildJsonObject {
+                                putJsonArray("rule_set") { add(group.ruleSetTag) }
+                                put("outbound", group.groupTag)
+                            },
+                        )
+                    }
                 }
             }
             putJsonArray("rule_set") {
@@ -613,8 +651,16 @@ class SingboxConfigGenerator(
                 if (profile.dataSaverEnabled) {
                     add(localRuleSet("rs-ads-block"))
                 }
-                if (profile.routingMode == RoutingMode.SMART && profile.geoipRuDirect) {
+                val ruRuleSetEnabled =
+                    profile.geoipRuDirect &&
+                        (profile.routingMode == RoutingMode.SMART || meshActive)
+                if (ruRuleSetEnabled) {
                     add(localRuleSet("rs-geoip-ru"))
+                }
+                if (meshActive) {
+                    meshPlan!!.geoRuleSetTags.forEach { tag ->
+                        add(localRuleSet(tag))
+                    }
                 }
             }
         }
@@ -622,6 +668,7 @@ class SingboxConfigGenerator(
     private fun buildRuntimeOutbounds(
         profile: RoadShieldProfile,
         tp: TransportProfileSettings,
+        meshPlan: MeshPlan? = null,
     ): JsonArray =
         buildJsonArray {
             val warpTag = OutboundChannel.WARP.outboundTag
@@ -635,8 +682,9 @@ class SingboxConfigGenerator(
             val customServers =
                 profile.activeCustomServers().sortedWith(
                     compareByDescending<CustomServerNode> { it.pinned }
-                        .thenByDescending { it.verifiedHf || it.verifiedClaude }
-                        .thenByDescending { it.qualityScore }
+                        .thenByDescending {
+                            listOf(it.verifiedHf, it.verifiedClaude, it.verifiedTelegram, it.verifiedYoutube).count { v -> v }
+                        }.thenByDescending { it.qualityScore }
                         .thenBy { if (it.lastLatencyMs > 0) it.lastLatencyMs else Long.MAX_VALUE },
                 )
             val relayPresets =
@@ -906,7 +954,14 @@ class SingboxConfigGenerator(
                         profile.worker.backupProxyIps +
                             relayPresets.map { it.proxyIp }
                     ).distinct().filterNot { it.equals(profile.worker.proxyIp, true) }
-                add(buildWorkerOutbound(workerTag, profile.worker.copy(backupProxyIps = backupList), effectiveTlsPreset != TlsFragmentPreset.CLEAN, effectiveTlsPreset == TlsFragmentPreset.STRONG))
+                add(
+                    buildWorkerOutbound(
+                        workerTag,
+                        profile.worker.copy(backupProxyIps = backupList),
+                        effectiveTlsPreset != TlsFragmentPreset.CLEAN,
+                        effectiveTlsPreset == TlsFragmentPreset.STRONG,
+                    ),
+                )
                 relayPresets.forEach { relay ->
                     val fallbacks =
                         (
@@ -924,9 +979,56 @@ class SingboxConfigGenerator(
                     )
                 }
             }
+            val fragmentEnabled = effectiveTlsPreset != TlsFragmentPreset.CLEAN
+            val fragmentRecord = effectiveTlsPreset == TlsFragmentPreset.STRONG
             customServers.forEach { node ->
-                add(buildCustomOutbound(node, effectiveTlsPreset != TlsFragmentPreset.CLEAN, effectiveTlsPreset == TlsFragmentPreset.STRONG))
+                add(buildCustomOutbound(node, fragmentEnabled, fragmentRecord))
             }
+
+            // ---- MeshVPN: entry -> exit chained clones, country groups, global mesh group ----
+            if (meshPlan != null && meshPlan.paths.isNotEmpty()) {
+                val nodeByTag = customServers.associateBy { it.outboundTag }
+                meshPlan.paths.filter { it.isChain }.forEach { path ->
+                    val entryTag = path.entryTag ?: return@forEach
+                    val exitNode = nodeByTag[path.exitTag] ?: return@forEach
+                    val exitOutbound = buildCustomOutbound(exitNode, fragmentEnabled, fragmentRecord)
+                    val chained = exitOutbound.toMutableMap()
+                    chained["tag"] = JsonPrimitive(path.outboundTag)
+                    chained["detour"] = JsonPrimitive(entryTag)
+                    add(JsonObject(chained))
+                }
+                val meshInterval = if (profile.transitMode) "45s" else "${tp.urltestIntervalSec}s"
+                val meshTolerance = if (profile.transitMode) 100 else tp.urltestToleranceMs
+                meshPlan.countryGroups.forEach { group ->
+                    add(
+                        buildJsonObject {
+                            put("type", "urltest")
+                            put("tag", group.groupTag)
+                            putJsonArray("outbounds") { group.pathTags.forEach { add(it) } }
+                            put("url", "https://detectportal.firefox.com/canonical.html")
+                            put("interval", meshInterval)
+                            put("tolerance", meshTolerance)
+                            put("idle_timeout", "30m")
+                            put("interrupt_exist_connections", false)
+                        },
+                    )
+                }
+                if (meshPlan.globalGroupTags.isNotEmpty()) {
+                    add(
+                        buildJsonObject {
+                            put("type", "urltest")
+                            put("tag", MeshSettings.MESH_AUTO_TAG)
+                            putJsonArray("outbounds") { meshPlan.globalGroupTags.forEach { add(it) } }
+                            put("url", "https://detectportal.firefox.com/canonical.html")
+                            put("interval", meshInterval)
+                            put("tolerance", meshTolerance)
+                            put("idle_timeout", "30m")
+                            put("interrupt_exist_connections", false)
+                        },
+                    )
+                }
+            }
+
             add(
                 buildJsonObject {
                     put("type", "direct")

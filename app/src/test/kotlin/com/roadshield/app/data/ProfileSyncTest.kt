@@ -209,7 +209,14 @@ class ProfileSyncTest {
     fun `autoConnectOnBoot roundtrips through routing sync record`() {
         val source = profile().copy(autoConnectOnBoot = true)
         val encoded = ProfileSyncCodec.encodeRecords(source, null)
-        assertEquals("true", encoded.getValue("routing").jsonObject.getValue("auto_connect_on_boot").jsonPrimitive.content)
+        assertEquals(
+            "true",
+            encoded
+                .getValue("routing")
+                .jsonObject
+                .getValue("auto_connect_on_boot")
+                .jsonPrimitive.content,
+        )
         val base = profile().copy(autoConnectOnBoot = false)
         val applied = ProfileSyncCodec.applyRecords(base, mapOf("routing" to encoded.getValue("routing")))
         assertTrue(applied.appliedKeys.contains("routing"))
@@ -224,5 +231,53 @@ class ProfileSyncTest {
         val applied = ProfileSyncCodec.applyRecords(base, mapOf("servers" to encoded.getValue("servers")))
         assertTrue(applied.appliedKeys.contains("servers"))
         assertEquals(listOf("https://example.com/sub1.txt"), applied.profile.subscriptionUrls)
+    }
+
+    @Test
+    fun `mesh settings roundtrip through nested snake_case routing mesh object`() {
+        val source =
+            profile().copy(
+                mesh =
+                    com.roadshield.core.network.mesh.MeshSettings(
+                        enabled = true,
+                        smartExit = false,
+                        multiHop = false,
+                        maxCountryGroups = 7,
+                        maxPathsPerCountry = 4,
+                        maxEntries = 6,
+                        maxGlobalPaths = 12,
+                        autoRefresh = false,
+                    ),
+            )
+        val encoded = ProfileSyncCodec.encodeRecords(source, null)
+        val meshObj =
+            encoded
+                .getValue("routing")
+                .jsonObject
+                .getValue("mesh")
+                .jsonObject
+        assertEquals("true", meshObj.getValue("enabled").jsonPrimitive.content)
+        assertEquals("false", meshObj.getValue("smart_exit").jsonPrimitive.content)
+        assertEquals("7", meshObj.getValue("max_country_groups").jsonPrimitive.content)
+        assertEquals("4", meshObj.getValue("max_paths_per_country").jsonPrimitive.content)
+        // CamelCase keys must NOT leak into the cross-platform wire object.
+        assertFalse(meshObj.containsKey("smartExit"))
+        assertFalse(meshObj.containsKey("maxCountryGroups"))
+
+        val applied =
+            ProfileSyncCodec.applyRecords(
+                profile(),
+                mapOf("routing" to encoded.getValue("routing")),
+            )
+        assertTrue(applied.appliedKeys.contains("routing"))
+        val mesh = applied.profile.mesh
+        assertTrue(mesh.enabled)
+        assertFalse(mesh.smartExit)
+        assertFalse(mesh.multiHop)
+        assertEquals(7, mesh.maxCountryGroups)
+        assertEquals(4, mesh.maxPathsPerCountry)
+        assertEquals(6, mesh.maxEntries)
+        assertEquals(12, mesh.maxGlobalPaths)
+        assertFalse(mesh.autoRefresh)
     }
 }

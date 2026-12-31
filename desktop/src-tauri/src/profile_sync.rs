@@ -38,10 +38,7 @@ pub fn load_meta(path: &Path) -> SyncMetaFile {
         .unwrap_or_default()
 }
 
-pub fn save_meta(
-    path: &Path,
-    meta: &SyncMetaFile,
-) -> Result<(), String> {
+pub fn save_meta(path: &Path, meta: &SyncMetaFile) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -61,7 +58,10 @@ fn clean(value: &str) -> bool {
 }
 
 fn safe_host(value: &str) -> bool {
-    clean(value) && !value.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '&'))
+    clean(value)
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '&'))
 }
 
 fn valid_domain(domain: &str) -> bool {
@@ -93,6 +93,8 @@ fn encode_custom_server_for_android(node: &crate::servers::CustomServerNode) -> 
         "port": node.port,
         "enabled": node.enabled,
         "region": node.region,
+        "country_code": node.country_code,
+        "countryCode": node.country_code,
         "uuidOrPassword": node.uuid_or_password,
         "sni": node.sni,
         "flow": node.flow,
@@ -161,7 +163,12 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         .get("wg_reserved")
         .or_else(|| obj.get("wgReserved"))
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok())).take(3).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .take(3)
+                .collect()
+        })
         .unwrap_or_default();
     let node = crate::servers::CustomServerNode {
         id: str_any("id", "id"),
@@ -171,6 +178,7 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         port: port_u64 as u16,
         enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         region: str_any("region", "region"),
+        country_code: str_any("country_code", "countryCode"),
         uuid_or_password: str_any("uuid_or_password", "uuidOrPassword"),
         sni: str_any("sni", "sni"),
         flow: str_any("flow", "flow"),
@@ -194,19 +202,44 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         wg_address_v4: str_any("wg_address_v4", "wgAddressV4"),
         wg_address_v6: str_any("wg_address_v6", "wgAddressV6"),
         wg_reserved,
-        jc: obj.get("jc").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()),
-        jmin: obj.get("jmin").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()),
-        jmax: obj.get("jmax").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()),
+        jc: obj
+            .get("jc")
+            .and_then(Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok()),
+        jmin: obj
+            .get("jmin")
+            .and_then(Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok()),
+        jmax: obj
+            .get("jmax")
+            .and_then(Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok()),
         quality_score: obj
             .get("quality_score")
             .or_else(|| obj.get("qualityScore"))
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(100) as u8,
-        verified_hf: obj.get("verified_hf").or_else(|| obj.get("verifiedHf")).and_then(Value::as_bool).unwrap_or(false),
-        verified_claude: obj.get("verified_claude").or_else(|| obj.get("verifiedClaude")).and_then(Value::as_bool).unwrap_or(false),
-        verified_telegram: obj.get("verified_telegram").or_else(|| obj.get("verifiedTelegram")).and_then(Value::as_bool).unwrap_or(false),
-        verified_youtube: obj.get("verified_youtube").or_else(|| obj.get("verifiedYoutube")).and_then(Value::as_bool).unwrap_or(false),
+        verified_hf: obj
+            .get("verified_hf")
+            .or_else(|| obj.get("verifiedHf"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        verified_claude: obj
+            .get("verified_claude")
+            .or_else(|| obj.get("verifiedClaude"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        verified_telegram: obj
+            .get("verified_telegram")
+            .or_else(|| obj.get("verifiedTelegram"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        verified_youtube: obj
+            .get("verified_youtube")
+            .or_else(|| obj.get("verifiedYoutube"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         pinned: obj.get("pinned").and_then(Value::as_bool).unwrap_or(false),
         last_verified_ms: obj
             .get("last_verified_ms")
@@ -340,9 +373,15 @@ fn encode_values_with_networks(
             "mobile_profile": profile.mobile_profile.normalized(),
             "process_proxy": profile.process_proxy,
             "process_direct": profile.process_direct,
+            // MeshVPN SmartRoute settings travel as one nested object whose fields
+            // are exactly the snake_case MeshSettings contract (parity with Android).
+            "mesh": serde_json::to_value(&profile.mesh).unwrap_or_else(|_| json!({})),
         }),
     ));
-    if !profile.extra_worker_relays.is_empty() || !profile.custom_servers.is_empty() || !profile.subscription_urls.is_empty() {
+    if !profile.extra_worker_relays.is_empty()
+        || !profile.custom_servers.is_empty()
+        || !profile.subscription_urls.is_empty()
+    {
         let servers_json: Vec<Value> = profile
             .custom_servers
             .iter()
@@ -406,10 +445,7 @@ pub fn build_local_records_with_networks(
         .collect()
 }
 
-fn record_value<'a>(
-    remote: &'a [SyncRecord],
-    key: &str,
-) -> Option<&'a Value> {
+fn record_value<'a>(remote: &'a [SyncRecord], key: &str) -> Option<&'a Value> {
     remote
         .iter()
         .filter(|record| record.key == key && record.updated_at <= i64::MAX / 2)
@@ -447,10 +483,7 @@ fn parse_domains(value: &Value) -> Option<(Vec<String>, Vec<String>)> {
     Some((proxy.into_iter().collect(), direct.into_iter().collect()))
 }
 
-fn apply_routing(
-    profile: &mut ProfileInput,
-    value: &Value,
-) -> bool {
+fn apply_routing(profile: &mut ProfileInput, value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
@@ -526,13 +559,17 @@ fn apply_routing(
         }
     }
     if let Some(raw) = object.get("wifi_profile") {
-        if let Ok(wp) = serde_json::from_value::<crate::config::TransportProfileSettings>(raw.clone()) {
+        if let Ok(wp) =
+            serde_json::from_value::<crate::config::TransportProfileSettings>(raw.clone())
+        {
             candidate.wifi_profile = wp.normalized();
             provided += 1;
         }
     }
     if let Some(raw) = object.get("mobile_profile") {
-        if let Ok(mp) = serde_json::from_value::<crate::config::TransportProfileSettings>(raw.clone()) {
+        if let Ok(mp) =
+            serde_json::from_value::<crate::config::TransportProfileSettings>(raw.clone())
+        {
             candidate.mobile_profile = mp.normalized();
             provided += 1;
         }
@@ -546,7 +583,12 @@ fn apply_routing(
     }
     if let Some(raw) = object.get("huggingface_channel") {
         match raw.as_str() {
-            Some(ch @ ("primary-auto-out" | "warp-amnezia-out" | "cf-worker-vless-out" | "direct-out")) => {
+            Some(
+                ch @ ("primary-auto-out"
+                | "warp-amnezia-out"
+                | "cf-worker-vless-out"
+                | "direct-out"),
+            ) => {
                 candidate.huggingface_channel = ch.into();
                 provided += 1;
             }
@@ -633,6 +675,15 @@ fn apply_routing(
             provided += 1;
         }
     }
+    // Nested MeshVPN settings object (single source of truth for mesh_* fields).
+    if let Some(raw_mesh) = object.get("mesh") {
+        if !raw_mesh.is_null() {
+            candidate.mesh = serde_json::from_value::<crate::mesh::MeshSettings>(raw_mesh.clone())
+                .unwrap_or_default()
+                .normalized();
+            provided += 1;
+        }
+    }
     if provided == 0 {
         return false;
     }
@@ -640,10 +691,7 @@ fn apply_routing(
     true
 }
 
-pub fn apply_records(
-    profile: &ProfileInput,
-    remote: &[SyncRecord],
-) -> (ProfileInput, Vec<String>) {
+pub fn apply_records(profile: &ProfileInput, remote: &[SyncRecord]) -> (ProfileInput, Vec<String>) {
     let mut updated = profile.clone();
     let mut applied = Vec::new();
     if let Some(value) = record_value(remote, KEY_WARP) {
@@ -700,7 +748,12 @@ pub fn apply_records(
                 let uuid = object.get("uuid")?.as_str()?;
                 let domain = object.get("domain")?.as_str()?;
                 let proxy_ip = object.get("proxy_ip")?.as_str()?;
-                if !safe_host(server) || !safe_host(domain) || !safe_host(proxy_ip) || !clean(uuid) || uuid.chars().any(char::is_whitespace) {
+                if !safe_host(server)
+                    || !safe_host(domain)
+                    || !safe_host(proxy_ip)
+                    || !clean(uuid)
+                    || uuid.chars().any(char::is_whitespace)
+                {
                     return None;
                 }
                 updated.worker_server = server.to_string();
@@ -716,7 +769,10 @@ pub fn apply_records(
     }
     if let Some(value) = record_value(remote, KEY_SMART_DNS) {
         if let Some(doh_host) = value.get("doh_host").and_then(Value::as_str) {
-            if !doh_host.trim().is_empty() && !doh_host.contains('<') && !doh_host.chars().any(char::is_whitespace) {
+            if !doh_host.trim().is_empty()
+                && !doh_host.contains('<')
+                && !doh_host.chars().any(char::is_whitespace)
+            {
                 updated.smart_dns_host = doh_host.trim().to_string();
                 if let Some(fb) = value.get("fallback_dns_host").and_then(Value::as_str) {
                     if !fb.contains('<') && !fb.chars().any(char::is_whitespace) {
@@ -786,7 +842,11 @@ pub fn apply_records(
                     .iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
-                    .filter(|u| u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_whitespace))
+                    .filter(|u| {
+                        u.starts_with("https://")
+                            && u.len() <= 512
+                            && !u.chars().any(char::is_whitespace)
+                    })
                     .map(|s| s.to_string())
                     .take(32)
                     .collect();
@@ -885,12 +945,21 @@ mod tests {
         let first = build_local_records(&profile, &meta, 1000);
         assert!(first.iter().all(|record| record.updated_at == 1000));
         let applied_keys: Vec<String> = first.iter().map(|record| record.key.clone()).collect();
-        let meta = update_meta_after_merge(&profile, &SyncMetaFile::default(), &first, &applied_keys, 1000);
+        let meta = update_meta_after_merge(
+            &profile,
+            &SyncMetaFile::default(),
+            &first,
+            &applied_keys,
+            1000,
+        );
         let second = build_local_records(&profile, &meta, 2000);
         assert!(second.iter().all(|record| record.updated_at == 1000));
         profile.custom_proxy_domains = vec!["new.example.org".into()];
         let third = build_local_records(&profile, &meta, 3000);
-        let domains = third.iter().find(|record| record.key == KEY_DOMAINS).unwrap();
+        let domains = third
+            .iter()
+            .find(|record| record.key == KEY_DOMAINS)
+            .unwrap();
         assert_eq!(domains.updated_at, 3000);
         let empty_domains = ProfileInput {
             custom_proxy_domains: vec![],
@@ -910,7 +979,10 @@ mod tests {
         let cleared = build_local_records(&empty_domains, &domains_meta, 4000);
         assert!(cleared.iter().any(|record| {
             record.key == KEY_DOMAINS
-                && record.value.as_array().is_some_and(|items| items.is_empty())
+                && record
+                    .value
+                    .as_array()
+                    .is_some_and(|items| items.is_empty())
                 && record.updated_at == 4000
         }));
     }
@@ -990,7 +1062,10 @@ mod tests {
         assert!(applied.contains(&KEY_WORKER.to_string()));
         assert_eq!(updated.warp_private_key, "android-warp-key");
         assert_eq!(updated.worker_uuid, "android-uuid");
-        assert_eq!(updated.custom_proxy_domains, vec!["api.example.org", "claude.ai"]);
+        assert_eq!(
+            updated.custom_proxy_domains,
+            vec!["api.example.org", "claude.ai"]
+        );
         assert_eq!(updated.custom_direct_domains, vec!["direct.example.org"]);
         assert_eq!(updated.smart_dns_host, "dns.google");
         assert!(updated.full_tunnel_mode);
@@ -1022,9 +1097,15 @@ mod tests {
         p.extra_worker_relays = vec!["nl".into()];
         let np_json = r#"{"records":[]}"#;
 
-        let local = build_local_records_with_networks(&p, Some(np_json), &SyncMetaFile::default(), 5000);
-        let servers_rec = local.iter().find(|r| r.key == KEY_SERVERS).expect("servers rec");
-        let list = servers_rec.value["custom_servers"].as_array().expect("list");
+        let local =
+            build_local_records_with_networks(&p, Some(np_json), &SyncMetaFile::default(), 5000);
+        let servers_rec = local
+            .iter()
+            .find(|r| r.key == KEY_SERVERS)
+            .expect("servers rec");
+        let list = servers_rec.value["custom_servers"]
+            .as_array()
+            .expect("list");
         assert_eq!(list[0]["protocol"], "VLESS_REALITY");
         assert_eq!(list[0]["fingerprint"], "chrome");
         assert_eq!(list[0]["grpcServiceName"], "tun");
@@ -1053,6 +1134,9 @@ mod tests {
         assert_eq!(merged.telegram_channel, "cf-worker-vless-out");
         assert_eq!(merged.claude_channel, "warp-amnezia-out");
         assert_eq!(merged.ai_general_channel, "warp-amnezia-out");
-        assert_eq!(merged.subscription_urls, vec!["https://example.com/sub.txt"]);
+        assert_eq!(
+            merged.subscription_urls,
+            vec!["https://example.com/sub.txt"]
+        );
     }
 }

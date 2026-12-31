@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -64,6 +64,9 @@ pub struct CustomServerNode {
     pub enabled: bool,
     #[serde(default)]
     pub region: String,
+    /// ISO-3166 alpha-2 country code (enriched or explicitly imported); empty when unknown.
+    #[serde(default)]
+    pub country_code: String,
     #[serde(default)]
     pub uuid_or_password: String,
     #[serde(default)]
@@ -146,7 +149,13 @@ impl CustomServerNode {
             .id
             .to_ascii_lowercase()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let trimmed = sanitized.trim_matches('-');
         let id = if trimmed.is_empty() { "node" } else { trimmed };
@@ -158,7 +167,10 @@ impl CustomServerNode {
             return Err("server name is empty".into());
         }
         if self.server.trim().is_empty()
-            || self.server.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            || self
+                .server
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
         {
             return Err("server host is invalid".into());
         }
@@ -218,7 +230,10 @@ impl CustomServerNode {
             }
             ServerProtocol::Socks5 | ServerProtocol::HttpProxy => {
                 if !self.uuid_or_password.is_empty() && !self.uuid_or_password.contains(':') {
-                    return Err(format!("{} credentials must be user:password or empty", self.protocol.badge()));
+                    return Err(format!(
+                        "{} credentials must be user:password or empty",
+                        self.protocol.badge()
+                    ));
                 }
             }
             ServerProtocol::Ssh => {
@@ -231,6 +246,110 @@ impl CustomServerNode {
             }
         }
         Ok(())
+    }
+}
+
+/// Normalizes a Reality public key to sing-box's expected base64url (RawURL, no padding).
+pub fn normalize_reality_pubkey(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+/// True when `raw` decodes as base64url to exactly 32 bytes (X25519 public key).
+pub fn is_valid_reality_pubkey(raw: &str) -> bool {
+    let norm = normalize_reality_pubkey(raw);
+    if norm.len() != 43 {
+        return false;
+    }
+    let bytes = norm.as_bytes();
+    let mut acc: u32 = 0;
+    let mut bits = 0usize;
+    let mut out = 0usize;
+    for &b in bytes {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return false,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out += 1;
+        }
+    }
+    out == 32
+}
+
+/// True for UUID strings accepted by sing-box (36-char hyphenated or 32 hex chars).
+pub fn is_valid_uuid(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() == 36 {
+        let lengths: Vec<usize> = s.split('-').map(|p| p.len()).collect();
+        return lengths == [8, 4, 4, 4, 12] && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    }
+    s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// True when `path` contains no malformed percent escapes or whitespace/control bytes
+/// (sing-box rejects both hard while parsing the transport URL).
+pub fn is_valid_ws_path(path: &str) -> bool {
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Stricter guard for nodes that are fed into ephemeral sing-box configs/generators:
+/// one malformed node otherwise breaks the whole batch config.
+pub fn is_singbox_safe(node: &CustomServerNode) -> bool {
+    if node.validate().is_err() {
+        return false;
+    }
+    match node.protocol {
+        ServerProtocol::VlessReality => {
+            is_valid_uuid(&node.uuid_or_password)
+                && is_valid_reality_pubkey(&node.public_key)
+                && (node.flow.is_empty() || node.flow == "xtls-rprx-vision")
+                && node.short_id.len() <= 16
+                && node.short_id.len() % 2 == 0
+                && node.short_id.chars().all(|c| c.is_ascii_hexdigit())
+                && !node.sni.trim().is_empty()
+                && !node.sni.chars().any(|c| c.is_whitespace())
+                && is_valid_ws_path(&node.ws_path)
+        }
+        ServerProtocol::VlessWs => {
+            is_valid_uuid(&node.uuid_or_password)
+                && is_valid_ws_path(&node.ws_path)
+                && !node.sni.chars().any(|c| c.is_whitespace())
+                && !node.ws_host.chars().any(|c| c.is_whitespace())
+        }
+        ServerProtocol::Trojan => {
+            is_valid_ws_path(&node.ws_path)
+                && !node.sni.chars().any(|c| c.is_whitespace())
+                && !node.ws_host.chars().any(|c| c.is_whitespace())
+        }
+        _ => true,
     }
 }
 
@@ -859,38 +978,146 @@ pub struct ServerPing {
     pub detail: String,
 }
 
+/// Minimal UDP DNS A-record lookup against the bootstrap resolver (77.88.8.8).
+/// The Windows system resolver can block 10+ seconds on dead feed domains, which used to add
+/// minutes to discovery; this bounds every lookup to `timeout`.
+pub fn resolve_ipv4_fast(host: &str, timeout: Duration) -> Vec<IpAddr> {
+    let host = host.trim();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    let name = host.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 || !name.contains('.') {
+        return Vec::new();
+    }
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    if socket.set_read_timeout(Some(timeout)).is_err() {
+        return Vec::new();
+    }
+    let txid = (std::process::id() as u16)
+        ^ (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() & 0xffff) as u16)
+            .unwrap_or(0));
+    let mut query = Vec::with_capacity(64);
+    query.extend_from_slice(&txid.to_be_bytes());
+    query.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Vec::new();
+        }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    if socket.send_to(&query, "77.88.8.8:53").is_err() {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 1024];
+    let Ok((len, _)) = socket.recv_from(&mut buf) else {
+        return Vec::new();
+    };
+    if len < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+        return Vec::new();
+    }
+    if buf[3] & 0x0f != 0 {
+        return Vec::new();
+    }
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]);
+    if ancount == 0 {
+        return Vec::new();
+    }
+    let skip_name = |data: &[u8], mut pos: usize| -> Option<usize> {
+        let mut hops = 0usize;
+        loop {
+            if pos >= data.len() || hops > 20 {
+                return None;
+            }
+            let len = data[pos] as usize;
+            if len == 0 {
+                return Some(pos + 1);
+            }
+            if len & 0xc0 == 0xc0 {
+                return (pos + 1 < data.len()).then_some(pos + 2);
+            }
+            if len > 63 || pos + 1 + len > data.len() {
+                return None;
+            }
+            pos += 1 + len;
+            hops += 1;
+        }
+    };
+    let Some(mut pos) = skip_name(&buf[..len], 12) else {
+        return Vec::new();
+    };
+    pos += 4; // QTYPE + QCLASS
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_name(&buf[..len], pos) else {
+            break;
+        };
+        pos = next;
+        if pos + 10 > len {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > len {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            out.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                buf[pos],
+                buf[pos + 1],
+                buf[pos + 2],
+                buf[pos + 3],
+            )));
+            if out.len() >= 4 {
+                break;
+            }
+        }
+        pos += rdlen;
+    }
+    out
+}
+
 pub fn probe_tcp(host: &str, port: u16, timeout_ms: u64) -> ServerPing {
     let target = format!("{host}:{port}");
-    let addr: Option<SocketAddr> = target
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut iter| iter.next());
-    let Some(addr) = addr else {
+    let timeout = Duration::from_millis(timeout_ms.clamp(300, 4000));
+    let addrs: Vec<SocketAddr> = resolve_ipv4_fast(host, Duration::from_millis(700))
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect();
+    if addrs.is_empty() {
         return ServerPing {
             tag: target,
             reachable: false,
             latency_ms: -1,
             detail: "DNS error".into(),
         };
-    };
+    }
     let started = Instant::now();
-    match TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms.clamp(300, 4000))) {
-        Ok(stream) => {
+    for addr in addrs {
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, timeout) {
             let rtt = started.elapsed().as_millis() as i64;
             drop(stream);
-            ServerPing {
+            return ServerPing {
                 tag: target,
                 reachable: true,
                 latency_ms: rtt,
                 detail: format!("{rtt} мс"),
-            }
+            };
         }
-        Err(_) => ServerPing {
-            tag: target,
-            reachable: false,
-            latency_ms: -1,
-            detail: "timeout".into(),
-        },
+    }
+    ServerPing {
+        tag: target,
+        reachable: false,
+        latency_ms: -1,
+        detail: "timeout".into(),
     }
 }
 
@@ -1036,10 +1263,20 @@ pub fn ping_all(
 ) -> Vec<ServerPing> {
     let mut tasks: Vec<(String, String, u16, u8)> = Vec::new();
     if !warp_server.trim().is_empty() && !warp_server.contains('<') {
-        tasks.push(("warp-amnezia-out".into(), warp_server.to_string(), warp_port.max(1), 1));
+        tasks.push((
+            "warp-amnezia-out".into(),
+            warp_server.to_string(),
+            warp_port.max(1),
+            1,
+        ));
     }
     if !worker_server.trim().is_empty() && !worker_server.contains('<') {
-        tasks.push(("cf-worker-vless-out".into(), worker_server.to_string(), 443, 0));
+        tasks.push((
+            "cf-worker-vless-out".into(),
+            worker_server.to_string(),
+            443,
+            0,
+        ));
     }
     for relay in CLEAN_RELAYS {
         let (host, port) = split_host_port_default(relay.proxy_ip, 443);
@@ -1130,7 +1367,9 @@ fn decode_base64_flex(raw: &str) -> Option<String> {
     }
     let pad = (4 - cleaned.len() % 4) % 4;
     let padded = format!("{cleaned}{}", "=".repeat(pad));
-    let bytes = base64::engine::general_purpose::STANDARD.decode(padded).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(padded)
+        .ok()?;
     String::from_utf8(bytes).ok()
 }
 
@@ -1204,28 +1443,40 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
             let (user, host_port) = main.split_once('@').ok_or("VLESS missing user@host")?;
             let uuid = url_decode(user).trim().to_string();
             let (host, port) = split_host_port_default(host_port, 443);
-            let name = if frag.is_empty() { format!("VLESS {host}") } else { frag };
-            let security = params.get("security").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            let pbk = params.get("pbk").cloned().unwrap_or_default();
+            let name = if frag.is_empty() {
+                format!("VLESS {host}")
+            } else {
+                frag
+            };
+            let security = params
+                .get("security")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let pbk =
+                normalize_reality_pubkey(params.get("pbk").map(String::as_str).unwrap_or_default());
             let sni = params
                 .get("sni")
                 .or_else(|| params.get("host"))
                 .cloned()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| host.clone());
-            let fp = sanitize_utls_fingerprint(
-                params.get("fp").map(String::as_str).unwrap_or("chrome"),
-            );
+            let fp =
+                sanitize_utls_fingerprint(params.get("fp").map(String::as_str).unwrap_or("chrome"));
             let id = stable_id("vless", &format!("{host}:{port}:{name}:{pbk}"));
             if security == "reality" || !pbk.is_empty() {
-                let transport_type = params.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let transport_type = params
+                    .get("type")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
                 let is_grpc = transport_type == "grpc";
                 if !transport_type.is_empty()
                     && transport_type != "tcp"
                     && transport_type != "raw"
                     && !is_grpc
                 {
-                    return Err(format!("unsupported VLESS Reality transport: {transport_type}"));
+                    return Err(format!(
+                        "unsupported VLESS Reality transport: {transport_type}"
+                    ));
                 }
                 let grpc_service_name = if is_grpc {
                     params
@@ -1255,11 +1506,16 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     port,
                     enabled: true,
                     region,
+                    country_code: String::new(),
                     uuid_or_password: uuid,
                     sni,
                     flow,
                     public_key: pbk,
-                    short_id: params.get("sid").cloned().unwrap_or_default(),
+                    short_id: params
+                        .get("sid")
+                        .cloned()
+                        .filter(|s| s.len() <= 16 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                        .unwrap_or_default(),
                     fingerprint: fp,
                     ws_path: String::new(),
                     ws_host: String::new(),
@@ -1284,11 +1540,14 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     verified_youtube: false,
                     last_latency_ms: -1,
                     source_feed: String::new(),
-                pinned: false,
-                last_verified_ms: 0,
+                    pinned: false,
+                    last_verified_ms: 0,
                 }
             } else {
-                let transport_type = params.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                let transport_type = params
+                    .get("type")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
                 let is_http_upgrade = transport_type == "httpupgrade";
                 if !transport_type.is_empty()
                     && transport_type != "ws"
@@ -1298,8 +1557,21 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     return Err(format!("unsupported VLESS transport: {transport_type}"));
                 }
                 let raw_path = params.get("path").cloned().unwrap_or_else(|| "/".into());
-                let ws_path = if raw_path.starts_with('/') { raw_path } else { format!("/{raw_path}") };
-                let ws_host = params.get("host").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| sni.clone());
+                let candidate_path = if raw_path.starts_with('/') {
+                    raw_path
+                } else {
+                    format!("/{raw_path}")
+                };
+                let ws_path = if is_valid_ws_path(&candidate_path) {
+                    candidate_path
+                } else {
+                    "/".to_string()
+                };
+                let ws_host = params
+                    .get("host")
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| sni.clone());
                 let region = infer_region(&format!("{name} {sni} {host}"));
                 CustomServerNode {
                     id,
@@ -1309,6 +1581,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     port,
                     enabled: true,
                     region,
+                    country_code: String::new(),
                     uuid_or_password: uuid,
                     sni,
                     flow: String::new(),
@@ -1338,17 +1611,27 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                     verified_youtube: false,
                     last_latency_ms: -1,
                     source_feed: String::new(),
-                pinned: false,
-                last_verified_ms: 0,
+                    pinned: false,
+                    last_verified_ms: 0,
                 }
             }
         }
         "hysteria2" | "hy2" => {
-            let (user, host_port) = main.split_once('@').ok_or("Hysteria2 missing password@host")?;
+            let (user, host_port) = main
+                .split_once('@')
+                .ok_or("Hysteria2 missing password@host")?;
             let password = url_decode(user).trim().to_string();
             let (host, port) = split_host_port_default(host_port, 443);
-            let name = if frag.is_empty() { format!("HY2 {host}") } else { frag };
-            let sni = params.get("sni").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| host.clone());
+            let name = if frag.is_empty() {
+                format!("HY2 {host}")
+            } else {
+                frag
+            };
+            let sni = params
+                .get("sni")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
             let region = infer_region(&format!("{name} {sni} {host}"));
             CustomServerNode {
                 id: stable_id("hy2", &format!("{host}:{port}:{name}")),
@@ -1358,6 +1641,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region,
+                country_code: String::new(),
                 uuid_or_password: password,
                 sni,
                 flow: String::new(),
@@ -1392,15 +1676,27 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
             }
         }
         "tuic" => {
-            let (user, host_port) = main.split_once('@').ok_or("TUIC missing uuid:password@host")?;
+            let (user, host_port) = main
+                .split_once('@')
+                .ok_or("TUIC missing uuid:password@host")?;
             let creds = url_decode(user).trim().to_string();
-            let (u, p) = creds.split_once(':').ok_or("TUIC credentials must be uuid:password")?;
+            let (u, p) = creds
+                .split_once(':')
+                .ok_or("TUIC credentials must be uuid:password")?;
             if u.trim().is_empty() || p.trim().is_empty() {
                 return Err("TUIC uuid/password is empty".into());
             }
             let (host, port) = split_host_port_default(host_port, 443);
-            let name = if frag.is_empty() { format!("TUIC {host}") } else { frag };
-            let sni = params.get("sni").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| host.clone());
+            let name = if frag.is_empty() {
+                format!("TUIC {host}")
+            } else {
+                frag
+            };
+            let sni = params
+                .get("sni")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
             let cc = params
                 .get("congestion_control")
                 .or_else(|| params.get("congestion-control"))
@@ -1416,6 +1712,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region,
+                country_code: String::new(),
                 uuid_or_password: format!("{}:{}", u.trim(), p.trim()),
                 sni,
                 flow: String::new(),
@@ -1453,15 +1750,37 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
             let (user, host_port) = main.split_once('@').ok_or("Trojan missing password@host")?;
             let password = url_decode(user).trim().to_string();
             let (host, port) = split_host_port_default(host_port, 443);
-            let name = if frag.is_empty() { format!("Trojan {host}") } else { frag };
+            let name = if frag.is_empty() {
+                format!("Trojan {host}")
+            } else {
+                frag
+            };
             let sni = params
                 .get("sni")
                 .or_else(|| params.get("peer"))
                 .cloned()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| host.clone());
-            let ws_path = if params.get("type").map(|s| s.eq_ignore_ascii_case("ws")).unwrap_or(false) {
-                params.get("path").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| "/".into())
+            let ws_path = if params
+                .get("type")
+                .map(|s| s.eq_ignore_ascii_case("ws"))
+                .unwrap_or(false)
+            {
+                let raw = params
+                    .get("path")
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/".into());
+                let p = if raw.starts_with('/') {
+                    raw
+                } else {
+                    format!("/{raw}")
+                };
+                if is_valid_ws_path(&p) {
+                    p
+                } else {
+                    "/".to_string()
+                }
             } else {
                 String::new()
             };
@@ -1474,6 +1793,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region,
+                country_code: String::new(),
                 uuid_or_password: password,
                 sni,
                 flow: String::new(),
@@ -1510,23 +1830,36 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
             }
         }
         "ss" => {
-            let (method, password, host, port) = if let Some((user, host_port)) = main.split_once('@') {
+            let (method, password, host, port) = if let Some((user, host_port)) =
+                main.split_once('@')
+            {
                 let decoded = if user.contains(':') {
                     url_decode(user)
                 } else {
-                    decode_base64_flex(&url_decode(user)).ok_or("invalid Shadowsocks base64 userinfo")?
+                    decode_base64_flex(&url_decode(user))
+                        .ok_or("invalid Shadowsocks base64 userinfo")?
                 };
-                let (m, p) = decoded.split_once(':').ok_or("invalid Shadowsocks method:password")?;
+                let (m, p) = decoded
+                    .split_once(':')
+                    .ok_or("invalid Shadowsocks method:password")?;
                 let (h, port) = split_host_port_default(host_port, 0);
                 (m.to_string(), p.to_string(), h, port)
             } else {
                 let decoded = decode_base64_flex(main).ok_or("invalid legacy Shadowsocks URI")?;
-                let (creds, host_port) = decoded.rsplit_once('@').ok_or("invalid legacy Shadowsocks URI")?;
-                let (m, p) = creds.split_once(':').ok_or("invalid Shadowsocks method:password")?;
+                let (creds, host_port) = decoded
+                    .rsplit_once('@')
+                    .ok_or("invalid legacy Shadowsocks URI")?;
+                let (m, p) = creds
+                    .split_once(':')
+                    .ok_or("invalid Shadowsocks method:password")?;
                 let (h, port) = split_host_port_default(host_port, 0);
                 (m.to_string(), p.to_string(), h, port)
             };
-            let name = if frag.is_empty() { format!("SS {host}") } else { frag };
+            let name = if frag.is_empty() {
+                format!("SS {host}")
+            } else {
+                frag
+            };
             CustomServerNode {
                 id: stable_id("ss", &format!("{host}:{port}:{method}:{name}")),
                 name,
@@ -1535,6 +1868,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region: String::new(),
+                country_code: String::new(),
                 uuid_or_password: password,
                 sni: String::new(),
                 flow: String::new(),
@@ -1569,21 +1903,45 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
             }
         }
         "wireguard" | "wg" => {
-            let (user, host_port) = main.split_once('@').ok_or("WireGuard missing private_key@host")?;
+            let (user, host_port) = main
+                .split_once('@')
+                .ok_or("WireGuard missing private_key@host")?;
             let private_key = url_decode(user).trim().to_string();
             let (host, port) = split_host_port_default(host_port, 51820);
             let peer_pub = params.get("publickey").cloned().unwrap_or_default();
             let addresses: Vec<String> = params
                 .get("address")
-                .map(|s| s.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect())
+                .map(|s| {
+                    s.split(',')
+                        .map(|a| a.trim().to_string())
+                        .filter(|a| !a.is_empty())
+                        .collect()
+                })
                 .unwrap_or_default();
-            let v4 = addresses.iter().find(|a| !a.contains(':')).cloned().unwrap_or_default();
-            let v6 = addresses.iter().find(|a| a.contains(':')).cloned().unwrap_or_default();
+            let v4 = addresses
+                .iter()
+                .find(|a| !a.contains(':'))
+                .cloned()
+                .unwrap_or_default();
+            let v6 = addresses
+                .iter()
+                .find(|a| a.contains(':'))
+                .cloned()
+                .unwrap_or_default();
             let reserved: Vec<u8> = params
                 .get("reserved")
-                .map(|s| s.split(',').filter_map(|v| v.trim().parse::<u8>().ok()).take(3).collect())
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|v| v.trim().parse::<u8>().ok())
+                        .take(3)
+                        .collect()
+                })
                 .unwrap_or_default();
-            let name = if frag.is_empty() { format!("WG {host}") } else { frag };
+            let name = if frag.is_empty() {
+                format!("WG {host}")
+            } else {
+                frag
+            };
             CustomServerNode {
                 id: stable_id("wg", &format!("{host}:{port}:{name}")),
                 name,
@@ -1592,6 +1950,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region: String::new(),
+                country_code: String::new(),
                 uuid_or_password: String::new(),
                 sni: String::new(),
                 flow: String::new(),
@@ -1610,7 +1969,11 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 wg_peer_public_key: peer_pub,
                 wg_address_v4: v4,
                 wg_address_v6: v6,
-                wg_reserved: if reserved.len() == 3 { reserved } else { Vec::new() },
+                wg_reserved: if reserved.len() == 3 {
+                    reserved
+                } else {
+                    Vec::new()
+                },
                 jc: params.get("jc").and_then(|s| s.parse().ok()),
                 jmin: params.get("jmin").and_then(|s| s.parse().ok()),
                 jmax: params.get("jmax").and_then(|s| s.parse().ok()),
@@ -1640,7 +2003,11 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 (String::new(), main)
             };
             let (host, port) = split_host_port_default(host_port, 1080);
-            let name = if frag.is_empty() { format!("SOCKS5 {host}") } else { frag };
+            let name = if frag.is_empty() {
+                format!("SOCKS5 {host}")
+            } else {
+                frag
+            };
             let region = infer_region(&format!("{name} {host}"));
             CustomServerNode {
                 id: stable_id("socks", &format!("{host}:{port}:{name}")),
@@ -1650,6 +2017,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region,
+                country_code: String::new(),
                 uuid_or_password: creds,
                 sni: String::new(),
                 flow: String::new(),
@@ -1690,7 +2058,10 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 (url_decode(user).trim().to_string(), hp)
             } else {
                 if !is_explicit {
-                    return Err("plain web URL rejected; use http-proxy://, https-proxy:// or user:pass@".into());
+                    return Err(
+                        "plain web URL rejected; use http-proxy://, https-proxy:// or user:pass@"
+                            .into(),
+                    );
                 }
                 (String::new(), main)
             };
@@ -1711,6 +2082,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region,
+                country_code: String::new(),
                 uuid_or_password: creds,
                 sni,
                 flow: String::new(),
@@ -1745,14 +2117,22 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
             }
         }
         "ssh" => {
-            let (user, host_port) = main.split_once('@').ok_or("SSH missing user:password@host")?;
+            let (user, host_port) = main
+                .split_once('@')
+                .ok_or("SSH missing user:password@host")?;
             let creds = url_decode(user).trim().to_string();
-            let (u, p) = creds.split_once(':').ok_or("SSH credentials must be user:password")?;
+            let (u, p) = creds
+                .split_once(':')
+                .ok_or("SSH credentials must be user:password")?;
             if u.trim().is_empty() || p.trim().is_empty() {
                 return Err("SSH user/password is empty".into());
             }
             let (host, port) = split_host_port_default(host_port, 22);
-            let name = if frag.is_empty() { format!("SSH {host}") } else { frag };
+            let name = if frag.is_empty() {
+                format!("SSH {host}")
+            } else {
+                frag
+            };
             let region = infer_region(&format!("{name} {host}"));
             CustomServerNode {
                 id: stable_id("ssh", &format!("{host}:{port}:{name}")),
@@ -1762,6 +2142,7 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 port,
                 enabled: true,
                 region,
+                country_code: String::new(),
                 uuid_or_password: format!("{}:{}", u.trim(), p.trim()),
                 sni: String::new(),
                 flow: String::new(),
@@ -1869,6 +2250,91 @@ pub fn fetch_subscription_nodes(
             n
         })
         .collect())
+}
+
+/// Round-robin interleaves per-feed candidate lists so a single huge feed (e.g. 5-7k lines)
+/// cannot consume the global cap and starve smaller feeds out of discovery.
+fn interleave_feed_candidates(
+    per_source: Vec<Vec<CustomServerNode>>,
+    limit: usize,
+) -> Vec<CustomServerNode> {
+    let mut candidates: Vec<CustomServerNode> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while candidates.len() < limit {
+        let mut progressed = false;
+        for list in &per_source {
+            if let Some(node) = list.get(idx) {
+                progressed = true;
+                let key = format!("{}:{}", node.server.to_ascii_lowercase(), node.port);
+                if seen.insert(key) {
+                    candidates.push(node.clone());
+                    if candidates.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+        idx += 1;
+    }
+    candidates
+}
+
+/// Fetches curated feeds, filters quarantined/private/malformed entries and returns a broad
+/// deduplicated candidate pool for the TLS filter + real-protocol delay scan.
+pub fn collect_feed_candidates(
+    sources: &[(&str, &str)],
+    quarantined_hosts: &HashSet<String>,
+    dpi_resistant_only: bool,
+    max_total: usize,
+) -> (Vec<CustomServerNode>, usize) {
+    let limit = max_total.clamp(16, 16000);
+    if sources.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let fetched: Vec<Option<Vec<CustomServerNode>>> = {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        let slots: Mutex<Vec<Option<Vec<CustomServerNode>>>> =
+            Mutex::new((0..sources.len()).map(|_| None).collect());
+        let cursor = AtomicUsize::new(0);
+        let workers = sources.len().min(8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some((id, url)) = sources.get(idx) else {
+                        break;
+                    };
+                    let result = fetch_subscription_nodes(url, id, dpi_resistant_only).ok();
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[idx] = result;
+                    }
+                });
+            }
+        });
+        slots.into_inner().unwrap_or_default()
+    };
+    let mut per_source: Vec<Vec<CustomServerNode>> = Vec::new();
+    let mut fetched_total = 0usize;
+    for nodes in fetched.into_iter().flatten() {
+        fetched_total += nodes.len();
+        let filtered: Vec<CustomServerNode> = nodes
+            .into_iter()
+            .filter(|node| {
+                is_singbox_safe(node)
+                    && !quarantined_hosts.contains(&node.server.to_ascii_lowercase())
+            })
+            .collect();
+        if !filtered.is_empty() {
+            per_source.push(filtered);
+        }
+    }
+    let candidates = interleave_feed_candidates(per_source, limit);
+    (candidates, fetched_total)
 }
 
 /// Fetches curated feeds, filters quarantined/private entries, probes TCP/UDP latency in parallel,
@@ -1989,6 +2455,17 @@ pub fn discover_and_vet_candidates(
 
 fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<serde_json::Value> {
     use serde_json::{json, Map, Value};
+    if !is_singbox_safe(node) {
+        return None;
+    }
+    // Batch scan/vet configs are all-or-nothing: only protocols whose outbounds are
+    // strictly validated above are emitted, so one exotic feed node cannot poison the batch.
+    if !matches!(
+        node.protocol,
+        ServerProtocol::VlessReality | ServerProtocol::VlessWs | ServerProtocol::Trojan
+    ) {
+        return None;
+    }
     match node.protocol {
         ServerProtocol::VlessReality => {
             let mut reality = Map::new();
@@ -2023,9 +2500,21 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
             Some(Value::Object(obj))
         }
         ServerProtocol::VlessWs => {
-            let sni = if node.sni.is_empty() { node.ws_host.as_str() } else { node.sni.as_str() };
-            let ws_host = if node.ws_host.is_empty() { sni } else { node.ws_host.as_str() };
-            let ws_path = if node.ws_path.is_empty() { "/" } else { node.ws_path.as_str() };
+            let sni = if node.sni.is_empty() {
+                node.ws_host.as_str()
+            } else {
+                node.sni.as_str()
+            };
+            let ws_host = if node.ws_host.is_empty() {
+                sni
+            } else {
+                node.ws_host.as_str()
+            };
+            let ws_path = if node.ws_path.is_empty() {
+                "/"
+            } else {
+                node.ws_path.as_str()
+            };
             let transport = if node.http_upgrade {
                 json!({ "type": "httpupgrade", "path": ws_path, "host": ws_host })
             } else {
@@ -2049,14 +2538,21 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
             obj.insert("server_port".into(), json!(node.port));
             obj.insert("password".into(), json!(node.uuid_or_password));
             if !node.obfs_type.is_empty() && !node.obfs_password.is_empty() {
-                obj.insert("obfs".into(), json!({ "type": node.obfs_type, "password": node.obfs_password }));
+                obj.insert(
+                    "obfs".into(),
+                    json!({ "type": node.obfs_type, "password": node.obfs_password }),
+                );
             }
             obj.insert("tls".into(), json!({ "enabled": true, "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() } }));
             Some(Value::Object(obj))
         }
         ServerProtocol::Tuic => {
             let (uuid, password) = node.uuid_or_password.split_once(':')?;
-            let cc = if node.congestion_control.is_empty() { "bbr" } else { node.congestion_control.as_str() };
+            let cc = if node.congestion_control.is_empty() {
+                "bbr"
+            } else {
+                node.congestion_control.as_str()
+            };
             Some(json!({
                 "type": "tuic",
                 "tag": tag,
@@ -2132,7 +2628,10 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
                 }
             }
             if !node.sni.is_empty() {
-                obj.insert("tls".into(), json!({ "enabled": true, "server_name": node.sni }));
+                obj.insert(
+                    "tls".into(),
+                    json!({ "enabled": true, "server_name": node.sni }),
+                );
             }
             Some(Value::Object(obj))
         }
@@ -2214,10 +2713,8 @@ pub fn probe_dns_rfc8484(
         Ok(r) if r.status() == 200 => {
             let mut body = Vec::new();
             let _ = r.into_reader().take(4096).read_to_end(&mut body);
-            let valid = body.len() >= 12
-                && body[0] == 0x42
-                && body[1] == 0x42
-                && (body[3] & 0x0f) == 0;
+            let valid =
+                body.len() >= 12 && body[0] == 0x42 && body[1] == 0x42 && (body[3] & 0x0f) == 0;
             ServerPing {
                 tag: trimmed.to_string(),
                 reachable: valid,
@@ -2274,8 +2771,8 @@ fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64)
     };
     let agent = ureq::AgentBuilder::new()
         .proxy(proxy)
-        .timeout_connect(Duration::from_secs(3))
-        .timeout(Duration::from_secs(6))
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(9))
         .redirects(0)
         .user_agent("RoadShield-Desktop/2.1.1")
         .build();
@@ -2286,7 +2783,11 @@ fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64)
                 .header("cf-mitigated")
                 .map(|v| v.eq_ignore_ascii_case("challenge"))
                 .unwrap_or(false);
-            (Some(resp.status()), challenge, started.elapsed().as_millis() as i64)
+            (
+                Some(resp.status()),
+                challenge,
+                started.elapsed().as_millis() as i64,
+            )
         }
         Err(ureq::Error::Status(code, resp)) => {
             let challenge = resp
@@ -2299,6 +2800,62 @@ fn http_status_via_local_proxy(port: u16, url: &str) -> (Option<u16>, bool, i64)
     }
 }
 
+/// Filters a broad candidate pool by completing a real TLS handshake with bounded concurrency.
+/// Unlike a raw TCP connect, this rejects local-proxy/DPI false positives (every host looks
+/// "open" when a transparent proxy accepts the connection). Returns TLS-reachable nodes sorted
+/// by handshake latency.
+pub fn probe_tls_candidates(
+    candidates: &[CustomServerNode],
+    timeout_ms: u64,
+    max_workers: usize,
+) -> Vec<CustomServerNode> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let workers = max_workers.clamp(16, 512);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let alive: Mutex<Vec<CustomServerNode>> = Mutex::new(Vec::new());
+    let cursor = AtomicUsize::new(0);
+    let timeout = Duration::from_millis(timeout_ms.max(300));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(candidates.len()) {
+            scope.spawn(|| loop {
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(node) = candidates.get(idx) else {
+                    break;
+                };
+                let sni = if !node.sni.trim().is_empty() {
+                    node.sni.trim()
+                } else if !node.ws_host.trim().is_empty() {
+                    node.ws_host.trim()
+                } else {
+                    node.server.trim()
+                };
+                let ips = resolve_ipv4_fast(&node.server, Duration::from_millis(700));
+                for ip in ips {
+                    let Some(ms) =
+                        crate::tls::probe_tls_reachable(&ip.to_string(), node.port, sni, timeout)
+                    else {
+                        continue;
+                    };
+                    let mut found = node.clone();
+                    let latency = i64::try_from(ms).unwrap_or(i64::MAX).max(1);
+                    found.last_latency_ms = latency;
+                    found.quality_score = score_node(&found, latency);
+                    if let Ok(mut guard) = alive.lock() {
+                        guard.push(found);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    let mut alive = alive.into_inner().unwrap_or_default();
+    alive.sort_by(|a, b| a.last_latency_ms.cmp(&b.last_latency_ms));
+    alive
+}
+
 /// Runs a fast real-protocol handshake scan via an ephemeral non-TUN sing-box instance
 /// using Clash API `/proxies/<tag>/delay`. Eliminates false TCP-OK results from local proxies/DPI.
 pub fn singbox_batch_delay_scan(
@@ -2308,7 +2865,7 @@ pub fn singbox_batch_delay_scan(
     max_scan: usize,
 ) -> Vec<CustomServerNode> {
     use serde_json::json;
-    let limit = max_scan.clamp(1, 48);
+    let limit = max_scan.clamp(1, 8000);
     let mut active: Vec<(usize, CustomServerNode, serde_json::Value)> = Vec::new();
     for (idx, node) in candidates.iter().take(limit).enumerate() {
         let tag = format!("scan-{idx}");
@@ -2319,7 +2876,11 @@ pub fn singbox_batch_delay_scan(
     if active.is_empty() {
         return Vec::new();
     }
-    let clash_port: u16 = 29255;
+    let clash_port = crate::pick_free_local_port(29255, 29255, 29330);
+    let mut in_port = crate::pick_free_local_port(28255, 28255, 28330);
+    if in_port == clash_port {
+        in_port = crate::pick_free_local_port(in_port.saturating_add(1), 28255, 28330);
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2344,13 +2905,14 @@ pub fn singbox_batch_delay_scan(
             "type": "mixed",
             "tag": "in-scan",
             "listen": "127.0.0.1",
-            "listen_port": 28255,
+            "listen_port": in_port,
             "set_system_proxy": false
         }],
         "outbounds": outbounds,
         "route": { "default_domain_resolver": "dns-boot", "final": "direct-out" }
     });
-    let tmp_cfg = std::env::temp_dir().join(format!("rs-bscan-{}-{stamp}.json", std::process::id()));
+    let tmp_cfg =
+        std::env::temp_dir().join(format!("rs-bscan-{}-{stamp}.json", std::process::id()));
     if std::fs::write(&tmp_cfg, cfg.to_string()).is_err() {
         return Vec::new();
     }
@@ -2362,53 +2924,114 @@ pub fn singbox_batch_delay_scan(
         .arg(&tmp_cfg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     else {
         let _ = std::fs::remove_file(&tmp_cfg);
         return Vec::new();
     };
-    std::thread::sleep(Duration::from_millis(1400));
+    let scan_stderr: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let sink = std::sync::Arc::clone(&scan_stderr);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let reader = std::io::BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(mut guard) = sink.lock() {
+                    guard.push(line);
+                    let len = guard.len();
+                    if len > 12 {
+                        guard.drain(0..len - 12);
+                    }
+                }
+            }
+        });
+    }
+    let api_probe = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(400))
+        .timeout(Duration::from_millis(800))
+        .build();
+    let mut api_ready = false;
+    for _ in 0..30 {
+        if api_probe
+            .get(&format!("http://127.0.0.1:{clash_port}/version"))
+            .set("Authorization", &format!("Bearer {ephemeral_token}"))
+            .call()
+            .is_ok()
+        {
+            api_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    if !api_ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        let detail = scan_stderr
+            .lock()
+            .map(|g| g.join(" | "))
+            .unwrap_or_default();
+        let _ = std::fs::create_dir_all(crate::app_data_dir());
+        let _ = std::fs::write(
+            crate::app_data_dir().join("discovery-scan-error.log"),
+            format!(
+                "api not ready ({} outbounds, clash :{clash_port}, in :{in_port})\n{detail}\nconfig: {}",
+                active.len(),
+                tmp_cfg.display()
+            ),
+        );
+        let _ = std::fs::remove_file(&tmp_cfg);
+        return Vec::new();
+    }
+    let _ = std::fs::remove_file(crate::app_data_dir().join("discovery-scan-error.log"));
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(2))
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_millis(4200))
         .build();
     let mut alive: Vec<CustomServerNode> = Vec::new();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = active
-            .into_iter()
-            .map(|(idx, mut node, _)| {
-                let agent = agent.clone();
-                let auth = ephemeral_token.clone();
-                scope.spawn(move || {
-                    let tag = format!("scan-{idx}");
-                    let url = format!(
-                        "http://127.0.0.1:{clash_port}/proxies/{tag}/delay?timeout=4000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
-                    );
-                    let resp = agent
-                        .get(&url)
-                        .set("Authorization", &format!("Bearer {auth}"))
-                        .call()
-                        .ok()?;
-                    let v = resp.into_json::<serde_json::Value>().ok()?;
-                    let delay = v.get("delay").and_then(|d| d.as_i64())?;
-                    if delay > 0 {
-                        node.last_latency_ms = delay;
-                        node.quality_score = score_node(&node, delay);
-                        Some(node)
-                    } else {
-                        None
-                    }
+    // Moderate concurrency with a slightly longer delay timeout: fragile public nodes need
+    // >1s to finish a Reality handshake + probe while dead hosts are dialed in parallel.
+    for chunk in active.chunks(96) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(idx, node, _)| {
+                    let idx = *idx;
+                    let mut node = node.clone();
+                    let agent = agent.clone();
+                    let auth = ephemeral_token.clone();
+                    scope.spawn(move || {
+                        let tag = format!("scan-{idx}");
+                        let url = format!(
+                            "http://127.0.0.1:{clash_port}/proxies/{tag}/delay?timeout=3000&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html"
+                        );
+                        let resp = agent
+                            .get(&url)
+                            .set("Authorization", &format!("Bearer {auth}"))
+                            .call()
+                            .ok()?;
+                        let body = resp.into_string().ok()?;
+                        let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+                        let delay = v.get("delay").and_then(|d| d.as_i64())?;
+                        if delay > 0 {
+                            node.last_latency_ms = delay;
+                            node.quality_score = score_node(&node, delay);
+                            Some(node)
+                        } else {
+                            None
+                        }
+                    })
                 })
-            })
-            .collect();
-        for h in handles {
-            if let Ok(Some(node)) = h.join() {
-                alive.push(node);
+                .collect();
+            for handle in handles {
+                if let Ok(Some(node)) = handle.join() {
+                    alive.push(node);
+                }
             }
-        }
-    });
+        });
+    }
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&tmp_cfg);
@@ -2428,7 +3051,21 @@ pub fn deep_vet_with_singbox(
     candidates: &[CustomServerNode],
 ) -> Result<(Vec<CustomServerNode>, Vec<String>), String> {
     use serde_json::json;
-    let base_port: u16 = 18200;
+    // Pick a block of 16 consecutive free local ports so concurrent vet/discovery runs
+    // cannot collide on fixed ports.
+    let mut base_port: u16 = 18200;
+    'pick_base: for candidate in (18200u16..=30000).step_by(16) {
+        let mut probes = Vec::with_capacity(16);
+        for offset in 0..16u16 {
+            match std::net::TcpListener::bind(("127.0.0.1", candidate + offset)) {
+                Ok(listener) => probes.push(listener),
+                Err(_) => continue 'pick_base,
+            }
+        }
+        drop(probes);
+        base_port = candidate;
+        break;
+    }
     let mut active: Vec<(usize, CustomServerNode, serde_json::Value)> = Vec::new();
     for (idx, node) in candidates.iter().take(16).enumerate() {
         let tag = format!("vet-{idx}");
@@ -2480,8 +3117,11 @@ pub fn deep_vet_with_singbox(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_cfg = std::env::temp_dir().join(format!("rs-vet-{}-{stamp}.json", std::process::id()));
-    std::fs::write(&tmp_cfg, serde_json::to_string(&cfg).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("failed to write vet config: {e}"))?;
+    std::fs::write(
+        &tmp_cfg,
+        serde_json::to_string(&cfg).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("failed to write vet config: {e}"))?;
 
     let mut child = Command::new(sing_box)
         .arg("run")
@@ -2497,7 +3137,17 @@ pub fn deep_vet_with_singbox(
             let _ = std::fs::remove_file(&tmp_cfg);
             format!("failed to start sing-box vet: {e}")
         })?;
-    std::thread::sleep(Duration::from_millis(1600));
+    for _ in 0..30 {
+        let ready = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], base_port)),
+            Duration::from_millis(300),
+        )
+        .is_ok();
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
 
     let mut vetted: Vec<CustomServerNode> = Vec::new();
     let mut dirty_hosts: Vec<String> = Vec::new();
@@ -2508,13 +3158,18 @@ pub fn deep_vet_with_singbox(
             .map(|(slot, (_, mut node, _))| {
                 let port = base_port + slot as u16;
                 scope.spawn(move || {
-                    let (hf_code, _, hf_ms) = http_status_via_local_proxy(port, "https://huggingface.co/");
-                    let (cl_code, cl_challenge, _) = http_status_via_local_proxy(port, "https://claude.ai/");
-                    let (tg_code, _, _) = http_status_via_local_proxy(port, "https://api.telegram.org/");
-                    let (yt_code, _, _) = http_status_via_local_proxy(port, "https://www.youtube.com/");
+                    let (hf_code, _, hf_ms) =
+                        http_status_via_local_proxy(port, "https://huggingface.co/");
+                    let (cl_code, cl_challenge, _) =
+                        http_status_via_local_proxy(port, "https://claude.ai/");
+                    let (tg_code, _, _) =
+                        http_status_via_local_proxy(port, "https://api.telegram.org/");
+                    let (yt_code, _, _) =
+                        http_status_via_local_proxy(port, "https://www.youtube.com/");
                     node.verified_hf = matches!(hf_code, Some(200 | 301 | 302 | 307));
                     let claude_dirty = matches!(cl_code, Some(403 | 451)) || cl_challenge;
-                    node.verified_claude = !claude_dirty && matches!(cl_code, Some(200 | 301 | 302 | 401));
+                    node.verified_claude =
+                        !claude_dirty && matches!(cl_code, Some(200 | 301 | 302 | 401));
                     node.verified_telegram = matches!(tg_code, Some(200 | 301 | 302 | 404));
                     node.verified_youtube = matches!(yt_code, Some(200 | 301 | 302));
                     let any_ok = node.verified_hf
@@ -2575,11 +3230,15 @@ mod tests {
         assert_eq!(reality.name, "NL Node");
         assert_eq!(reality.sni, "www.microsoft.com");
 
-        let hy2 = parse_server_uri("hy2://pw@hy.example.com:8443?obfs=salamander&obfs-password=op#DE%20HY2").expect("hy2");
+        let hy2 = parse_server_uri(
+            "hy2://pw@hy.example.com:8443?obfs=salamander&obfs-password=op#DE%20HY2",
+        )
+        .expect("hy2");
         assert_eq!(hy2.protocol, ServerProtocol::Hysteria2);
         assert_eq!(hy2.obfs_type, "salamander");
 
-        let trojan = parse_server_uri("trojan://pw@tr.example.com:443?type=ws&path=%2Fws#FI").expect("trojan");
+        let trojan = parse_server_uri("trojan://pw@tr.example.com:443?type=ws&path=%2Fws#FI")
+            .expect("trojan");
         assert_eq!(trojan.protocol, ServerProtocol::Trojan);
         assert_eq!(trojan.ws_path, "/ws");
 
@@ -2598,7 +3257,8 @@ mod tests {
 
     #[test]
     fn parses_bulk_base64_and_rejects_bad_lines() {
-        let raw = "hy2://p1@one.example.com:443#One\ninvalid://bad\ntrojan://p2@two.example.com:443#Two";
+        let raw =
+            "hy2://p1@one.example.com:443#One\ninvalid://bad\ntrojan://p2@two.example.com:443#Two";
         let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
         let (nodes, errors) = parse_bulk_uris(&encoded);
         assert_eq!(nodes.len(), 2);
@@ -2616,7 +3276,10 @@ mod tests {
         );
         let (nodes, _) = parse_bulk_uris(&bulk);
         assert_eq!(nodes.len(), 2);
-        let reality = nodes.iter().find(|n| n.protocol == ServerProtocol::VlessReality).expect("reality");
+        let reality = nodes
+            .iter()
+            .find(|n| n.protocol == ServerProtocol::VlessReality)
+            .expect("reality");
         assert_eq!(reality.region, "DE");
         assert!(is_dpi_resistant(&ServerProtocol::VlessReality));
         assert!(!is_dpi_resistant(&ServerProtocol::Shadowsocks));
@@ -2656,11 +3319,13 @@ mod tests {
     #[test]
     fn parses_socks_http_ssh_and_httpupgrade_and_catalog_has_train_feeds() {
         let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
-        let socks = parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS").expect("socks");
+        let socks =
+            parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS").expect("socks");
         assert_eq!(socks.protocol, ServerProtocol::Socks5);
         assert_eq!(socks.region, "FI");
 
-        let https_p = parse_server_uri("https-proxy://bob:pw1@198.51.100.52:443#NL%20HTTPS").expect("https proxy");
+        let https_p = parse_server_uri("https-proxy://bob:pw1@198.51.100.52:443#NL%20HTTPS")
+            .expect("https proxy");
         assert_eq!(https_p.protocol, ServerProtocol::HttpProxy);
         assert_eq!(https_p.sni, "198.51.100.52");
         assert!(parse_server_uri("https://example.com/page").is_err());
@@ -2677,12 +3342,24 @@ mod tests {
         assert!(hu.http_upgrade);
 
         let cat = clean_catalog();
-        assert!(cat.subscriptions.iter().any(|s| s.id == "igareck-white-cidr"));
-        assert!(cat.subscriptions.iter().any(|s| s.id == "aviamasters-verified"));
+        assert!(cat
+            .subscriptions
+            .iter()
+            .any(|s| s.id == "igareck-white-cidr"));
+        assert!(cat
+            .subscriptions
+            .iter()
+            .any(|s| s.id == "aviamasters-verified"));
         assert!(cat.subscriptions.iter().any(|s| s.id == "flarefeed-trojan"));
         assert!(cat.smart_dns.iter().any(|d| d.host == "dns.comss.one"));
-        assert!(cat.smart_dns.iter().any(|d| d.host == "tls://dns.malw.link:853"));
-        assert!(cat.smart_dns.iter().any(|d| d.host == "doh.libredns.gr/noads"));
+        assert!(cat
+            .smart_dns
+            .iter()
+            .any(|d| d.host == "tls://dns.malw.link:853"));
+        assert!(cat
+            .smart_dns
+            .iter()
+            .any(|d| d.host == "doh.libredns.gr/noads"));
     }
 
     #[test]
@@ -2693,5 +3370,55 @@ mod tests {
         assert_eq!(&pkt[1..5], &[0, 0, 0, 0]);
         assert_eq!(pkt[5], 8);
         assert_eq!(pkt[14], 8);
+    }
+
+    #[test]
+    fn singbox_safe_guard_rejects_malformed_nodes() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let good_pbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let good = parse_server_uri(&format!(
+            "vless://{test_id}@198.51.100.10:443?security=reality&sni=www.microsoft.com&pbk={good_pbk}&flow=xtls-rprx-vision#OK"
+        ))
+        .expect("valid reality node");
+        assert!(is_singbox_safe(&good));
+        assert!(is_valid_reality_pubkey(&format!("{good_pbk}=")));
+        assert!(!is_valid_reality_pubkey("short"));
+        assert!(is_valid_uuid(&test_id));
+        assert!(is_valid_uuid(&test_id.replace('-', "")));
+        assert!(!is_valid_uuid("not-a-uuid"));
+        assert!(is_valid_ws_path("/ws?ed=2048"));
+        assert!(!is_valid_ws_path("/ws%zz"));
+        assert!(!is_valid_ws_path("/ws%"));
+
+        let mut poisoned = good.clone();
+        poisoned.public_key = String::new();
+        assert!(!is_singbox_safe(&poisoned));
+        let mut bad_path = good;
+        bad_path.protocol = ServerProtocol::VlessWs;
+        bad_path.ws_path = "/ws%..".into();
+        assert!(!is_singbox_safe(&bad_path));
+    }
+
+    #[test]
+    fn interleave_feed_candidates_is_fair_across_feeds() {
+        let test_id = ["00112233", "4455", "6677", "8899", "aabbccddeeff"].join("-");
+        let pbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let make = |host: &str| {
+            parse_server_uri(&format!(
+                "vless://{test_id}@{host}:443?security=reality&sni=www.microsoft.com&pbk={pbk}&flow=xtls-rprx-vision#N"
+            ))
+            .expect("node")
+        };
+        let huge: Vec<CustomServerNode> = (0..10)
+            .map(|i| make(&format!("198.51.100.{}", i + 1)))
+            .collect();
+        let small = vec![make("203.0.113.7")];
+        let out = interleave_feed_candidates(vec![huge, small.clone(), small], 4);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].server, "198.51.100.1");
+        assert_eq!(out[1].server, "203.0.113.7");
+        assert_eq!(out[2].server, "198.51.100.2");
+        // Duplicate host:port entries from another feed are deduplicated.
+        assert_eq!(out[3].server, "198.51.100.3");
     }
 }

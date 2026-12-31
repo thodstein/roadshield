@@ -26,7 +26,11 @@ pub struct IpDnsAuditResult {
     pub error: Option<String>,
 }
 
-fn build_http_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<ureq::Agent, String> {
+fn build_http_agent(
+    proxy_port: u16,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> Result<ureq::Agent, String> {
     let proxy_url = match (proxy_user, proxy_pass) {
         (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {
             format!("http://{user}:{pass}@127.0.0.1:{proxy_port}")
@@ -56,7 +60,10 @@ pub fn parse_exit_ip(body: &str) -> Option<ExitIpInfo> {
     let ip = value.get("ip")?.as_str()?.to_string();
     Some(ExitIpInfo {
         ip,
-        country: value.get("country").and_then(|v| v.as_str()).map(String::from),
+        country: value
+            .get("country")
+            .and_then(|v| v.as_str())
+            .map(String::from),
         org: value
             .get("org")
             .or_else(|| value.get("asn"))
@@ -152,10 +159,7 @@ pub fn compute_leak_verdict(
             }
         }
         if dns_resolver.is_some() {
-            return (
-                "PROTECTED".into(),
-                "IP и DNS скрыты туннелем".into(),
-            );
+            return ("PROTECTED".into(), "IP и DNS скрыты туннелем".into());
         }
         return (
             "WARNING".into(),
@@ -168,7 +172,11 @@ pub fn compute_leak_verdict(
     )
 }
 
-pub fn run_audit_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> IpDnsAuditResult {
+pub fn run_audit_on_port(
+    proxy_port: u16,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> IpDnsAuditResult {
     let direct_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .user_agent("RoadShield-Desktop/2.1.0")
@@ -243,14 +251,19 @@ impl LiveDomainSniffer {
         }
     }
 
-    pub fn record(&mut self, host: &str, route: SniffedRoute, now_ms: i64) -> Option<SniffedDomain> {
+    pub fn record(
+        &mut self,
+        host: &str,
+        route: SniffedRoute,
+        now_ms: i64,
+    ) -> Option<SniffedDomain> {
         let normalized = host.trim().to_lowercase().trim_end_matches('.').to_string();
         if normalized.is_empty()
             || normalized.len() > 253
             || normalized.contains("..")
-            || !normalized
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+            || !normalized.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' || c == '_'
+            })
         {
             return None;
         }
@@ -297,7 +310,10 @@ impl LiveDomainSniffer {
                 .and_then(|v| v.as_array())
                 .map(|list| list.iter().filter_map(|c| c.as_str()).collect())
                 .unwrap_or_default();
-            let route = if chains.iter().any(|c| *c == "ai-leak-guard-block" || *c == "reject" || *c == "block") {
+            let route = if chains
+                .iter()
+                .any(|c| *c == "ai-leak-guard-block" || *c == "reject" || *c == "block")
+            {
                 SniffedRoute::Blocked
             } else if chains.is_empty() || chains.iter().any(|c| *c == "direct-out") {
                 SniffedRoute::Direct
@@ -318,11 +334,18 @@ impl LiveDomainSniffer {
         count
     }
 
-    pub fn fetch_from_clash_api(clash_secret: &str, now_ms: i64) -> Result<Vec<SniffedDomain>, String> {
+    pub fn fetch_from_clash_api(
+        clash_secret: &str,
+        now_ms: i64,
+    ) -> Result<Vec<SniffedDomain>, String> {
         Self::fetch_from_clash_api_on_port(9090, clash_secret, now_ms)
     }
 
-    pub fn fetch_from_clash_api_on_port(clash_port: u16, clash_secret: &str, now_ms: i64) -> Result<Vec<SniffedDomain>, String> {
+    pub fn fetch_from_clash_api_on_port(
+        clash_port: u16,
+        clash_secret: &str,
+        now_ms: i64,
+    ) -> Result<Vec<SniffedDomain>, String> {
         let response = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(2))
             .build()
@@ -396,8 +419,8 @@ where
                 continue;
             }
             let temp = target_dir.join(format!(".{}.tmp", artifact.file_name));
-            let write_ok = std::fs::write(&temp, &bytes).is_ok()
-                && std::fs::rename(&temp, &target).is_ok();
+            let write_ok =
+                std::fs::write(&temp, &bytes).is_ok() && std::fs::rename(&temp, &target).is_ok();
             if write_ok {
                 applied = true;
                 break;
@@ -429,7 +452,10 @@ pub fn fetch_srs_through_tunnel_on_port(
     url: &str,
 ) -> Result<Vec<u8>, String> {
     let agent = build_http_agent(proxy_port, proxy_user, proxy_pass)?;
-    let response = agent.get(url).call().map_err(|e| format!("HTTP error: {e}"))?;
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("HTTP error: {e}"))?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -492,7 +518,10 @@ pub fn run_tunnel_speedtest(
         .build();
     let targets = [
         ("https://speed.cloudflare.com/__down?bytes=3000000", None),
-        ("https://ash-speed.hetzner.com/100MB.bin", Some("bytes=0-3145727")),
+        (
+            "https://ash-speed.hetzner.com/100MB.bin",
+            Some("bytes=0-3145727"),
+        ),
     ];
     let mut last_err = String::new();
     for (url, range_hdr) in targets {
@@ -551,11 +580,18 @@ pub fn run_tunnel_speedtest(
 }
 
 /// Claude Safety Indicator: fail-closed on 403/451/Cloudflare Challenge for claude.ai and api.anthropic.com.
-pub fn check_claude_safety(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<(bool, String, Option<String>), String> {
+pub fn check_claude_safety(
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> Result<(bool, String, Option<String>), String> {
     check_claude_safety_on_port(10808, proxy_user, proxy_pass)
 }
 
-pub fn check_claude_safety_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<(bool, String, Option<String>), String> {
+pub fn check_claude_safety_on_port(
+    proxy_port: u16,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> Result<(bool, String, Option<String>), String> {
     let agent = build_http_agent(proxy_port, proxy_user, proxy_pass)?;
     let timer = |service: &str, url: &str| -> HealthItem {
         let started = std::time::Instant::now();
@@ -576,7 +612,9 @@ pub fn check_claude_safety_on_port(proxy_port: u16, proxy_user: Option<&str>, pr
                     .unwrap_or(false);
                 classify(service, Some(code), latency, challenge, None)
             }
-            Err(ureq::Error::Transport(t)) => classify(service, None, -1, false, Some(&t.to_string())),
+            Err(ureq::Error::Transport(t)) => {
+                classify(service, None, -1, false, Some(&t.to_string()))
+            }
         }
     };
     let claude = timer("Claude", "https://claude.ai/");
@@ -604,12 +642,20 @@ mod tests {
 
     #[test]
     fn audit_parsers_handle_valid_and_broken_json() {
-        assert_eq!(parse_direct_ip(r#"{"ip":"203.0.113.9"}"#).as_deref(), Some("203.0.113.9"));
-        let exit = parse_exit_ip(r#"{"ip":"198.51.100.7","country":"US","org":"AS13335 Cloudflare"}"#).unwrap();
+        assert_eq!(
+            parse_direct_ip(r#"{"ip":"203.0.113.9"}"#).as_deref(),
+            Some("203.0.113.9")
+        );
+        let exit =
+            parse_exit_ip(r#"{"ip":"198.51.100.7","country":"US","org":"AS13335 Cloudflare"}"#)
+                .unwrap();
         assert_eq!(exit.ip, "198.51.100.7");
         assert_eq!(exit.country.as_deref(), Some("US"));
         assert_eq!(exit.org.as_deref(), Some("AS13335 Cloudflare"));
-        assert_eq!(parse_dns_resolver(r#"{"dns":{"ip":"1.1.1.1","geo":"Cloudflare"}}"#).as_deref(), Some("1.1.1.1 (Cloudflare)"));
+        assert_eq!(
+            parse_dns_resolver(r#"{"dns":{"ip":"1.1.1.1","geo":"Cloudflare"}}"#).as_deref(),
+            Some("1.1.1.1 (Cloudflare)")
+        );
         assert!(parse_direct_ip("{broken").is_none());
         assert!(parse_exit_ip("{\"country\":\"US\"}").is_none());
     }
@@ -627,19 +673,43 @@ mod tests {
             org: Some("AS12345 Local".into()),
         };
         assert_eq!(
-            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_nl), Some("1.1.1.1 (United States)"), None).0,
+            compute_leak_verdict(
+                Some("203.0.113.9"),
+                Some(&exit_nl),
+                Some("1.1.1.1 (United States)"),
+                None
+            )
+            .0,
             "PROTECTED"
         );
         assert_eq!(
-            compute_leak_verdict(Some("198.51.100.7"), Some(&exit_nl), Some("1.1.1.1 (US)"), None).0,
+            compute_leak_verdict(
+                Some("198.51.100.7"),
+                Some(&exit_nl),
+                Some("1.1.1.1 (US)"),
+                None
+            )
+            .0,
             "LEAK"
         );
         assert_eq!(
-            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_nl), Some("77.88.8.8 (Russia)"), None).0,
+            compute_leak_verdict(
+                Some("203.0.113.9"),
+                Some(&exit_nl),
+                Some("77.88.8.8 (Russia)"),
+                None
+            )
+            .0,
             "LEAK"
         );
         assert_eq!(
-            compute_leak_verdict(Some("203.0.113.9"), Some(&exit_ru), Some("1.1.1.1 (US)"), None).0,
+            compute_leak_verdict(
+                Some("203.0.113.9"),
+                Some(&exit_ru),
+                Some("1.1.1.1 (US)"),
+                None
+            )
+            .0,
             "WARNING"
         );
         assert_eq!(
@@ -652,12 +722,22 @@ mod tests {
     fn sniffer_ring_buffer_and_clash_parser() {
         let mut sniffer = LiveDomainSniffer::new(30);
         for i in 0..40 {
-            sniffer.record(&format!("sub{i}.example.org"), if i % 2 == 0 { SniffedRoute::Proxy } else { SniffedRoute::Direct }, i);
+            sniffer.record(
+                &format!("sub{i}.example.org"),
+                if i % 2 == 0 {
+                    SniffedRoute::Proxy
+                } else {
+                    SniffedRoute::Direct
+                },
+                i,
+            );
         }
         let snapshot = sniffer.snapshot();
         assert_eq!(snapshot.len(), 30);
         assert_eq!(snapshot.first().unwrap().host, "sub39.example.org");
-        assert!(snapshot.iter().all(|entry| entry.host != "sub9.example.org"));
+        assert!(snapshot
+            .iter()
+            .all(|entry| entry.host != "sub9.example.org"));
 
         let payload = r#"{"connections":[
             {"metadata":{"host":"API.Anthropic.com"},"chains":["warp-amnezia-out","claude-out"]},
@@ -667,7 +747,10 @@ mod tests {
         ]}"#;
         let parsed = LiveDomainSniffer::parse_clash_connections(payload);
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0], ("api.anthropic.com".to_string(), SniffedRoute::Proxy));
+        assert_eq!(
+            parsed[0],
+            ("api.anthropic.com".to_string(), SniffedRoute::Proxy)
+        );
         assert_eq!(parsed[1].1, SniffedRoute::Direct);
         assert_eq!(parsed[2].1, SniffedRoute::Blocked);
         assert_eq!(sniffer.record_clash_connections(payload, 500), 3);
@@ -685,7 +768,10 @@ mod tests {
             SrsArtifact {
                 tag: "rs-anthropic".into(),
                 file_name: "rs-anthropic.srs".into(),
-                urls: vec!["https://rules.example/a1".into(), "https://rules.example/a2".into()],
+                urls: vec![
+                    "https://rules.example/a1".into(),
+                    "https://rules.example/a2".into(),
+                ],
                 sha256: good_sha,
             },
             SrsArtifact {
@@ -710,7 +796,10 @@ mod tests {
         assert_eq!(result.failed_tags, vec!["rs-youtube"]);
         assert_eq!(result.last_updated_epoch_ms, 1234);
         assert_eq!(std::fs::read(dir.join("rs-anthropic.srs")).unwrap(), good);
-        assert_eq!(std::fs::read(dir.join("rs-youtube.srs")).unwrap(), b"previous-valid");
+        assert_eq!(
+            std::fs::read(dir.join("rs-youtube.srs")).unwrap(),
+            b"previous-valid"
+        );
 
         let unsafe_result = update_srs(
             &dir,
@@ -729,11 +818,28 @@ mod tests {
 
     #[test]
     fn embedded_manifest_matches_core_rules_count() {
-        let manifest: SrsManifest =
-            serde_json::from_str(include_str!("../../../app/src/main/assets/srs-manifest.json")).unwrap();
-        assert_eq!(manifest.artifacts.len(), 7);
-        assert!(manifest.artifacts.iter().all(|a| a.sha256.len() == 64 && !a.urls.is_empty()));
-        let names: HashSet<&str> = manifest.artifacts.iter().map(|a| a.file_name.as_str()).collect();
+        let manifest: SrsManifest = serde_json::from_str(include_str!(
+            "../../../app/src/main/assets/srs-manifest.json"
+        ))
+        .unwrap();
+        let rules_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/rules");
+        let rule_files = std::fs::read_dir(&rules_dir)
+            .expect("app rules directory")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("srs"))
+            .count();
+        assert_eq!(manifest.artifacts.len(), rule_files);
+        assert_eq!(manifest.artifacts.len(), 39);
+        assert!(manifest
+            .artifacts
+            .iter()
+            .all(|a| a.sha256.len() == 64 && !a.urls.is_empty()));
+        let names: HashSet<&str> = manifest
+            .artifacts
+            .iter()
+            .map(|a| a.file_name.as_str())
+            .collect();
         assert!(names.contains("rs-telegram.srs"));
         assert!(names.contains("rs-anthropic.srs"));
         assert!(names.contains("rs-openai.srs"));
@@ -741,5 +847,7 @@ mod tests {
         assert!(names.contains("rs-youtube.srs"));
         assert!(names.contains("rs-ads-block.srs"));
         assert!(names.contains("rs-geoip-ru.srs"));
+        assert!(names.contains("rs-geoip-de.srs"));
+        assert!(names.contains("rs-geoip-us.srs"));
     }
 }

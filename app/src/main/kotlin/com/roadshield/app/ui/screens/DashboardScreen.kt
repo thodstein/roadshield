@@ -83,6 +83,7 @@ fun DashboardScreen(
     onOpenWifi: () -> Unit,
     onOpenServers: () -> Unit = {},
     onOpenDns: () -> Unit = {},
+    onOpenMesh: () -> Unit = {},
 ) {
     val profile by vm.profile.collectAsState()
     val state by vm.connectionState.collectAsState()
@@ -102,6 +103,8 @@ fun DashboardScreen(
     val busy by vm.busy.collectAsState()
     val speedtest by vm.speedtest.collectAsState()
     val suggestWifi by vm.suggestFullTunnelWifi.collectAsState()
+    val meshPlan by vm.meshPlan.collectAsState()
+    val meshStatus by vm.meshStatus.collectAsState()
     val context = LocalContext.current
     val copyToClipboard: (String) -> Unit = { text ->
         val manager = context.getSystemService(android.content.ClipboardManager::class.java)
@@ -180,6 +183,30 @@ fun DashboardScreen(
                     null -> "Проверка связи…"
                 }
         }
+
+    val meshActive =
+        state == ConnectionState.CONNECTED &&
+            !isDnsOnly &&
+            profile.mesh.enabled &&
+            meshStatus.exitName.isNotBlank()
+    val modeSummary =
+        when {
+            state != ConnectionState.CONNECTED -> "Туннель не запущен · нажмите СТАРТ"
+            isDnsOnly -> "Только DNS (VPN-туннель выключен)"
+            meshActive ->
+                "MeshVPN активен · ${meshStatus.entryName.ifBlank { "—" }} → ${meshStatus.exitName}" +
+                    (if (meshStatus.activeCountryName.isNotBlank()) " (${meshStatus.activeCountryName})" else "")
+            profile.mesh.enabled -> "Mesh включён, но туннель запущен без mesh-маршрута — переподключите"
+            else -> "VPN (обычный режим) · ${channel.ifBlank { selectedServerTitle }}"
+        }
+    val modeColor =
+        when {
+            state != ConnectionState.CONNECTED -> RoadShieldMuted
+            meshActive -> RoadShieldGreen
+            profile.mesh.enabled && !isDnsOnly -> RoadShieldYellow
+            else -> MaterialTheme.colorScheme.primary
+        }
+    val healthOkCount = health.count { it.status == HealthStatus.GREEN }
 
     val modeHint =
         when (profile.routingMode) {
@@ -376,6 +403,52 @@ fun DashboardScreen(
                     )
                 }
 
+                Surface(
+                    color = modeColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(modeColor))
+                        Text(
+                            text = modeSummary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = modeColor,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.clickable { vm.refreshHealth() },
+                ) {
+                    Text(
+                        text =
+                            when {
+                                healthChecking -> "Светофор: проверка…"
+                                health.isNotEmpty() -> "Светофор: $healthOkCount/${health.size} сервисов · обновить"
+                                else -> "Светофор: нажмите, чтобы проверить сервисы"
+                            },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color =
+                            when {
+                                health.isEmpty() || healthChecking -> RoadShieldMuted
+                                healthOkCount >= 5 -> RoadShieldGreen
+                                healthOkCount > 0 -> RoadShieldYellow
+                                else -> RoadShieldRed
+                            },
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+
                 if (state == ConnectionState.CONNECTED && !tunnelExitIp.isNullOrBlank()) {
                     Text(
                         tunnelExitIp!!,
@@ -525,6 +598,64 @@ fun DashboardScreen(
             }
         }
 
+        // MeshVPN SmartRoute hero entry
+        RsCard(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenMesh() },
+        ) {
+            Row(
+                Modifier.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                MeshGlyph(modifier = Modifier.size(38.dp), tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("MeshVPN", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                        if (profile.mesh.enabled) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = RoadShieldGreen.copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    "ВКЛ",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RoadShieldGreen,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    val meshSubtitle =
+                        when {
+                            profile.mesh.enabled && meshPlan.countryGroups.isNotEmpty() ->
+                                "${meshPlan.countryGroups.size} стран · " +
+                                    "${meshPlan.paths.count { it.isChain }} цепочек · " +
+                                    "${meshPlan.usableNodes} туннелей"
+                            profile.mesh.enabled -> "Построение mesh-маршрутов…"
+                            else -> "Тысячи туннелей в одной кнопке: вход рядом, выход рядом с сайтом"
+                        }
+                    Text(
+                        meshSubtitle,
+                        fontSize = 11.sp,
+                        color = RoadShieldMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                androidx.compose.material3.Switch(
+                    checked = profile.mesh.enabled,
+                    onCheckedChange = { vm.setMeshEnabled(it) },
+                )
+            }
+        }
+
         // Quick shortcuts: DNS presets or scenarios
         RsCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -597,7 +728,14 @@ fun DashboardScreen(
                                 "$ok/${health.size}",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (ok >= 5) RoadShieldGreen else if (ok > 0) RoadShieldYellow else RoadShieldRed,
+                                color =
+                                    if (ok >= 5) {
+                                        RoadShieldGreen
+                                    } else if (ok > 0) {
+                                        RoadShieldYellow
+                                    } else {
+                                        RoadShieldRed
+                                    },
                             )
                         }
                         TextButton(
@@ -640,7 +778,13 @@ fun DashboardScreen(
                                     ) {
                                         Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
                                         Column(Modifier.weight(1f)) {
-                                            Text(item.service.title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                item.service.title,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                             Text(
                                                 if (item.latencyMs >= 0) "${item.latencyMs} мс" else "недост.",
                                                 fontSize = 10.sp,
@@ -656,30 +800,30 @@ fun DashboardScreen(
                     }
                 }
                 claudeSafety?.let { safety ->
-                        if (!safety.safe) {
-                            Surface(
-                                color = RoadShieldRed.copy(alpha = 0.14f),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                    if (!safety.safe) {
+                        Surface(
+                            color = RoadShieldRed.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        safety.warning ?: "Риск IP для Claude",
-                                        color = RoadShieldRed,
-                                        fontSize = 11.sp,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Button(onClick = { vm.switchClaudeRoute() }) {
-                                        Text("Сменить", fontSize = 10.sp)
-                                    }
+                                Text(
+                                    safety.warning ?: "Риск IP для Claude",
+                                    color = RoadShieldRed,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(onClick = { vm.switchClaudeRoute() }) {
+                                    Text("Сменить", fontSize = 10.sp)
                                 }
                             }
                         }
                     }
+                }
             }
         }
 
@@ -705,7 +849,11 @@ fun DashboardScreen(
                         Text(res.leakSummary, fontSize = 11.sp, color = RoadShieldMuted)
                     }
                     Text("Прямой IP: ${res.directIp ?: "—"}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                    Text("Выход: ${res.exitIp?.let { "${it.ip} (${it.country ?: "?"})" } ?: "—"}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text(
+                        "Выход: ${res.exitIp?.let { "${it.ip} (${it.country ?: "?"})" } ?: "—"}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
                     Text("DNS: ${res.dnsResolver ?: "—"}", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
             }

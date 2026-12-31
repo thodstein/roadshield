@@ -12,6 +12,8 @@ import org.junit.Test
 import java.util.Base64
 
 class ServerUriParserTest {
+    private val validPbk = "A".repeat(43)
+
     @Test
     fun `parses vless reality uri`() {
         val uri =
@@ -86,7 +88,7 @@ class ServerUriParserTest {
             ServerUriParser
                 .parse(
                     "vless://00112233-4455-6677-8899-aabbccddeeff@rel.example.com:443" +
-                        "?security=reality&sni=www.microsoft.com&pbk=TESTPUBKEY123&sid=aa#EU%20Reality",
+                        "?security=reality&sni=www.microsoft.com&pbk=$validPbk&sid=aa#EU%20Reality",
                 ).getOrThrow()
         val profile =
             RoadShieldProfile(
@@ -173,14 +175,29 @@ class ServerUriParserTest {
         assertFalse(ServerQualityScorer.isDpiResistant(ServerProtocol.SHADOWSOCKS))
         val realityScore = ServerQualityScorer.score(realityNode, 60)
         assertEquals("S", ServerQualityScorer.tier(realityScore))
-        val ssNode = CustomServerNode(id = "ss-1", name = "SS", protocol = ServerProtocol.SHADOWSOCKS, server = "198.51.100.30", port = 8388, ssMethod = "aes-256-gcm", uuidOrPassword = "p")
+        val ssNode =
+            CustomServerNode(
+                id = "ss-1",
+                name = "SS",
+                protocol = ServerProtocol.SHADOWSOCKS,
+                server = "198.51.100.30",
+                port = 8388,
+                ssMethod = "aes-256-gcm",
+                uuidOrPassword = "p",
+            )
         assertTrue(realityScore > ServerQualityScorer.score(ssNode, 60))
     }
 
     @Test
     fun `pac fromProfile includes huggingface while default matches reference`() {
-        val gen = com.roadshield.core.network.pac.PacGenerator()
-        val refPac = gen.generate(com.roadshield.core.network.pac.PacConfig())
+        val gen =
+            com.roadshield.core.network.pac
+                .PacGenerator()
+        val refPac =
+            gen.generate(
+                com.roadshield.core.network.pac
+                    .PacConfig(),
+            )
         assertFalse(refPac.contains("huggingface.co"))
         val profile =
             RoadShieldProfile(
@@ -188,7 +205,9 @@ class ServerUriParserTest {
                 worker = WorkerConfig(),
                 clashApiSecret = "secret",
             )
-        val fromProf = com.roadshield.core.network.pac.PacGenerator.fromProfile(profile)
+        val fromProf =
+            com.roadshield.core.network.pac.PacGenerator
+                .fromProfile(profile)
         assertTrue(fromProf.customProxyDomains.contains("huggingface.co"))
         assertTrue(fromProf.customProxyDomains.contains("hf.co"))
     }
@@ -203,8 +222,9 @@ class ServerUriParserTest {
         val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
         val grpc =
             ServerUriParser
-                .parse("vless://$id@198.51.100.30:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=KEYG&fp=qq&flow=xtls-rprx-vision#DE%20gRPC")
-                .getOrThrow()
+                .parse(
+                    "vless://$id@198.51.100.30:443?security=reality&type=grpc&serviceName=tun&sni=www.cloudflare.com&pbk=$validPbk&fp=qq&flow=xtls-rprx-vision#DE%20gRPC",
+                ).getOrThrow()
         assertEquals("tun", grpc.grpcServiceName)
         assertEquals("chrome", grpc.fingerprint)
         assertEquals("", grpc.flow)
@@ -230,7 +250,13 @@ class ServerUriParserTest {
         val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
 
         val grpcOb = byTag.getValue(grpc.outboundTag)
-        assertEquals("chrome", grpcOb["tls"]!!.jsonObject["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+        assertEquals(
+            "chrome",
+            grpcOb["tls"]!!
+                .jsonObject["utls"]!!
+                .jsonObject["fingerprint"]!!
+                .jsonPrimitive.content,
+        )
         assertEquals("grpc", grpcOb["transport"]!!.jsonObject["type"]!!.jsonPrimitive.content)
         assertFalse(grpcOb.containsKey("flow"))
 
@@ -319,10 +345,10 @@ class ServerUriParserTest {
     fun `v142 decodes html-encoded amp, wires chosen DoH to dns-proxy, adds compact feeds and RU direct services`() {
         val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
         val ampUri =
-            "vless://$id@198.51.100.77:443?security=reality&amp;type=tcp&amp;sni=www.microsoft.com&amp;pbk=KEYAMP&amp;flow=xtls-rprx-vision#LT%20Amp"
+            "vless://$id@198.51.100.77:443?security=reality&amp;type=tcp&amp;sni=www.microsoft.com&amp;pbk=$validPbk&amp;flow=xtls-rprx-vision#LT%20Amp"
         val parsed = ServerUriParser.parse(ampUri).getOrThrow()
         assertEquals(ServerProtocol.VLESS_REALITY, parsed.protocol)
-        assertEquals("KEYAMP", parsed.publicKey)
+        assertEquals(validPbk, parsed.publicKey)
         assertEquals("www.microsoft.com", parsed.sni)
 
         val compactNode = parsed.copy(sourceFeed = "slxkware-white")
@@ -366,8 +392,9 @@ class ServerUriParserTest {
                 .getOrThrow()
         val pinnedReality =
             ServerUriParser
-                .parse("vless://$id@198.51.100.82:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=KEYPIN&flow=xtls-rprx-vision#Pinned")
-                .getOrThrow()
+                .parse(
+                    "vless://$id@198.51.100.82:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=$validPbk&flow=xtls-rprx-vision#Pinned",
+                ).getOrThrow()
                 .copy(pinned = true)
 
         val profile =
@@ -398,10 +425,28 @@ class ServerUriParserTest {
         assertEquals("unfiltered.adguard-dns.com", dnsFb["server"]!!.jsonPrimitive.content)
 
         val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
-        assertEquals("true", byTag.getValue(ws.outboundTag)["tls"]!!.jsonObject["fragment"]!!.jsonPrimitive.content)
-        assertEquals("true", byTag.getValue("cf-worker-vless-out")["tls"]!!.jsonObject["fragment"]!!.jsonPrimitive.content)
+        assertEquals(
+            "true",
+            byTag
+                .getValue(ws.outboundTag)["tls"]!!
+                .jsonObject["fragment"]!!
+                .jsonPrimitive.content,
+        )
+        assertEquals(
+            "true",
+            byTag
+                .getValue("cf-worker-vless-out")["tls"]!!
+                .jsonObject["fragment"]!!
+                .jsonPrimitive.content,
+        )
         assertFalse(byTag.getValue(pinnedReality.outboundTag)["tls"]!!.jsonObject.containsKey("fragment"))
-        assertEquals(pinnedReality.outboundTag, byTag.getValue("primary-auto-out")["outbounds"]!!.jsonArray[0].jsonPrimitive.content)
+        assertEquals(
+            pinnedReality.outboundTag,
+            byTag
+                .getValue("primary-auto-out")["outbounds"]!!
+                .jsonArray[0]
+                .jsonPrimitive.content,
+        )
     }
 
     @Test
@@ -409,11 +454,11 @@ class ServerUriParserTest {
         val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
         val deNode =
             ServerUriParser
-                .parse("vless://$id@198.51.100.70:443?security=reality&sni=www.microsoft.com&pbk=KEYDE&fp=chrome#DE%20Fast")
+                .parse("vless://$id@198.51.100.70:443?security=reality&sni=www.microsoft.com&pbk=$validPbk&fp=chrome#DE%20Fast")
                 .getOrThrow()
         val nlNode =
             ServerUriParser
-                .parse("vless://$id@198.51.100.71:443?security=reality&sni=www.microsoft.com&pbk=KEYNL&fp=chrome#NL%20AI")
+                .parse("vless://$id@198.51.100.71:443?security=reality&sni=www.microsoft.com&pbk=$validPbk&fp=chrome#NL%20AI")
                 .getOrThrow()
 
         val profile =
@@ -513,5 +558,41 @@ class ServerUriParserTest {
         assertEquals("dns-proxy", root["dns"]!!.jsonObject["final"]!!.jsonPrimitive.content)
         val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject["tag"]!!.jsonPrimitive.content }
         assertEquals(listOf("direct-out"), outbounds)
+    }
+
+    @Test
+    fun `singbox safe guard rejects poison nodes and activeCustomServers skips them`() {
+        val id = listOf("00112233", "4455", "6677", "8899", "aabbccddeeff").joinToString("-")
+        val good =
+            ServerUriParser
+                .parse(
+                    "vless://$id@198.51.100.10:443?security=reality&sni=www.microsoft.com&pbk=$validPbk&sid=aa&flow=xtls-rprx-vision#Good",
+                ).getOrThrow()
+        assertTrue(good.isSingboxSafe())
+        assertTrue(isValidRealityPublicKey("$validPbk="))
+        assertTrue(isValidServerUuid(id))
+        assertTrue(isValidServerUuid(id.replace("-", "")))
+        assertFalse(isValidRealityPublicKey("short"))
+        assertFalse(isValidServerUuid("not-a-uuid"))
+        assertTrue(isValidWsPath("/ws?ed=2048"))
+        assertFalse(isValidWsPath("/ws%zz"))
+        assertFalse(isValidWsPath("/ws path"))
+
+        val emptyKey = good.copy(publicKey = "")
+        assertFalse(emptyKey.isSingboxSafe())
+        val oddSid = good.copy(shortId = "abc")
+        assertFalse(oddSid.isSingboxSafe())
+        val badPath = good.copy(protocol = ServerProtocol.VLESS_WS, uuidOrPassword = id, wsPath = "/ws%..")
+        assertFalse(badPath.isSingboxSafe())
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker = WorkerConfig(),
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(good, emptyKey, oddSid, badPath),
+            )
+        assertEquals(listOf(good.id), profile.activeCustomServers().map { it.id })
     }
 }

@@ -8,14 +8,20 @@ import com.roadshield.app.data.SyncPeer
 import com.roadshield.app.util.AppEntry
 import com.roadshield.app.util.InstalledApps
 import com.roadshield.core.health.HealResult
+import com.roadshield.core.network.mesh.MeshPlan
+import com.roadshield.core.network.mesh.MeshPlanner
+import com.roadshield.core.network.mesh.MeshSettings
 import com.roadshield.core.network.model.DomainRoute
 import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.RoutingMode
 import com.roadshield.core.network.model.ServiceGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,6 +61,27 @@ class RoadShieldViewModel(
     val siteTroubleshoot = repository.siteTroubleshoot
     val suggestFullTunnelWifi = repository.suggestFullTunnelWifi
     val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
+    val meshStatus = repository.meshStatus
+
+    val meshPlan: StateFlow<MeshPlan> =
+        repository.profile
+            .map { p ->
+                MeshPlanner.plan(
+                    nodes = p.activeCustomServers(),
+                    settings = p.mesh,
+                    availableGeoCountries = MeshPlanner.BUNDLED_GEO_COUNTRIES.toSet(),
+                    nowMs = System.currentTimeMillis(),
+                )
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000),
+                initialValue =
+                    MeshPlanner.plan(
+                        nodes = repository.profile.value.activeCustomServers(),
+                        settings = repository.profile.value.mesh,
+                        availableGeoCountries = MeshPlanner.BUNDLED_GEO_COUNTRIES.toSet(),
+                    ),
+            )
 
     private val _apps = MutableStateFlow<List<AppEntry>>(emptyList())
     val apps: StateFlow<List<AppEntry>> = _apps
@@ -67,7 +94,11 @@ class RoadShieldViewModel(
     private val _lastHealResult = MutableStateFlow<HealResult?>(null)
     val lastHealResult: StateFlow<HealResult?> = _lastHealResult
 
-    data class PendingPairing(val host: String, val port: Int, val pin: String)
+    data class PendingPairing(
+        val host: String,
+        val port: Int,
+        val pin: String,
+    )
 
     private val _pendingPairing = MutableStateFlow<PendingPairing?>(null)
     val pendingPairing: StateFlow<PendingPairing?> = _pendingPairing
@@ -75,7 +106,12 @@ class RoadShieldViewModel(
     fun handleSyncPairingUri(rawUri: String) {
         val parsed = runCatching { android.net.Uri.parse(rawUri) }.getOrNull() ?: return
         val ip = parsed.getQueryParameter("ip").orEmpty().trim()
-        val pin = parsed.getQueryParameter("pin").orEmpty().filter(Char::isDigit).take(6)
+        val pin =
+            parsed
+                .getQueryParameter("pin")
+                .orEmpty()
+                .filter(Char::isDigit)
+                .take(6)
         val port = parsed.getQueryParameter("port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 45873
         if (ip.isEmpty() || pin.length != 6) return
         _pendingPairing.value = PendingPairing(ip, port, pin)
@@ -97,6 +133,12 @@ class RoadShieldViewModel(
     fun connect() = repository.connect()
 
     fun disconnect() = repository.disconnect()
+
+    fun setMeshEnabled(enabled: Boolean) = repository.setMeshEnabled(enabled)
+
+    fun updateMeshSettings(transform: (MeshSettings) -> MeshSettings) = repository.updateMeshSettings(transform)
+
+    fun refreshMesh() = repository.refreshMesh()
 
     fun fixConnection() {
         viewModelScope.launch {
@@ -181,7 +223,9 @@ class RoadShieldViewModel(
 
     fun updateTransportProfile(
         isMobile: Boolean,
-        transform: (com.roadshield.core.network.model.TransportProfileSettings) -> com.roadshield.core.network.model.TransportProfileSettings,
+        transform: (
+            com.roadshield.core.network.model.TransportProfileSettings,
+        ) -> com.roadshield.core.network.model.TransportProfileSettings,
     ) = repository.updateTransportProfile(isMobile, transform)
 
     fun diagnoseSite(domain: String) = repository.diagnoseSite(domain)

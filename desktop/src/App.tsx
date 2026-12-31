@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { HomeTab } from "./components/HomeTab";
+import { MeshTab } from "./components/MeshTab";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PrivateRelayWizardModal } from "./components/PrivateRelayWizardModal";
 import { RoutesTab } from "./components/RoutesTab";
@@ -19,6 +20,8 @@ import {
   type DesktopUpdateInfo,
   type HealthItem,
   type LiveConnection,
+  type MeshOverview,
+  type MeshSettings,
   type NetworkProfile,
   type Preset,
   type ProfileForm,
@@ -43,7 +46,7 @@ const THEME_KEY = "roadshield_theme";
 const ACCENT_KEY = "roadshield_accent";
 
 export default function App() {
-  const [tab, setTab] = useState<"home" | "servers" | "routes" | "settings">("home");
+  const [tab, setTab] = useState<"home" | "servers" | "routes" | "mesh" | "settings">("home");
   const [profile, setProfile] = useState<ProfileForm>(initialProfile);
   const [profileSaved, setProfileSaved] = useState(false);
   const [status, setStatus] = useState<TunnelStatus>(initialStatus);
@@ -69,19 +72,8 @@ export default function App() {
   const [edgePings, setEdgePings] = useState<ServerPing[]>([]);
   const [pings, setPings] = useState<Record<string, ServerPing>>({});
   const [catalog, setCatalog] = useState<CleanCatalog>({ relays: [], edge_ips: [], smart_dns: [], subscriptions: [] });
-  const [selectedFeeds, setSelectedFeeds] = useState<string[]>([
-    "subzio-trojan",
-    "flarefeed-trojan",
-    "flarefeed-ru",
-    "flarefeed-fastest",
-    "flarefeed-top500",
-    "aviamasters-verified",
-    "zieng-lite",
-    "zieng-vless",
-    "slxkware-white",
-    "aviamasters-ru",
-    "subzio-hy2",
-  ]);
+  const [selectedFeeds, setSelectedFeeds] = useState<string[]>([]);
+  const feedsInitializedRef = useRef(false);
   const [customSubUrl, setCustomSubUrl] = useState("");
   const [dpiOnly, setDpiOnly] = useState(true);
   const [preset, setPreset] = useState<Preset | null>(null);
@@ -125,6 +117,7 @@ export default function App() {
   const [speedtest, setSpeedtest] = useState<SpeedtestResult | null>(null);
   const [quickProbe, setQuickProbe] = useState<QuickProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
+  const [meshOverview, setMeshOverview] = useState<MeshOverview | null>(null);
   const wasRunningRef = useRef(false);
 
   const pushToast = useCallback((text: string, kind: ToastItem["kind"] = "info") => {
@@ -151,6 +144,14 @@ export default function App() {
     localStorage.setItem(ACCENT_KEY, accent);
   }, [accent]);
 
+  const loadMeshOverview = useCallback(async () => {
+    try {
+      setMeshOverview(await invoke<MeshOverview>("get_mesh_overview"));
+    } catch {
+      setMeshOverview(null);
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const [st, configured, hLock] = await Promise.all([
@@ -164,6 +165,7 @@ export default function App() {
       void invoke<WatchdogStatus>("get_watchdog_status").then(setWatchdog).catch(() => {});
       void invoke<boolean>("get_kill_switch_status").then(setKillSwitchActive).catch(() => {});
       void invoke<DailyTraffic[]>("get_traffic_stats").then(setTrafficStats).catch(() => {});
+      void loadMeshOverview();
       try {
         await invoke<string>("ping_service");
         setServiceOnline(true);
@@ -173,11 +175,21 @@ export default function App() {
     } catch (err) {
       pushToast(`Нет связи с ядром Tauri: ${String(err)}`, "error");
     }
-  }, [pushToast]);
+  }, [pushToast, loadMeshOverview]);
 
   useEffect(() => {
     void refresh();
-    void invoke<CleanCatalog>("get_clean_catalog").then(setCatalog).catch(() => {});
+    void invoke<CleanCatalog>("get_clean_catalog")
+      .then((c) => {
+        setCatalog(c);
+        // Live nodes migrate between feeds; default to every source so discovery is not
+        // limited to a stale shortlist.
+        if (!feedsInitializedRef.current && c.subscriptions.length > 0) {
+          feedsInitializedRef.current = true;
+          setSelectedFeeds(c.subscriptions.map((s) => s.id));
+        }
+      })
+      .catch(() => {});
     void invoke<QuarantineEntry[]>("get_quarantine").then(setQuarantine).catch(() => {});
     void invoke<NetworkProfile[]>("get_network_profiles").then(setNetProfiles).catch(() => {});
     void invoke<{ network_key: string; ssid: string; is_wifi: boolean; is_new_wifi: boolean; competing_vpn?: string | null }>("get_current_network_info").then(setNetInfo).catch(() => {});
@@ -201,6 +213,7 @@ export default function App() {
     if (!status.running) {
       setQuickProbe(null);
       setProbing(false);
+      setClashProxies({});
       wasRunningRef.current = false;
       return;
     }
@@ -212,14 +225,24 @@ export default function App() {
           .then((res) => setQuickProbe(res))
           .catch(() => setQuickProbe({ ok: false, latency_ms: -1, exit_ip: null, detail: "Ошибка проверки выхода" }))
           .finally(() => setProbing(false));
-        if (!profile.data_saver_enabled) {
-          void invoke<HealthItem[]>("check_health").then(setHealth).catch(() => {});
-          void invoke<ClaudeSafety>("check_claude_safety").then(setClaude).catch(() => {});
-        }
+        void invoke<HealthItem[]>("check_health").then(setHealth).catch(() => {});
+        void invoke<ClaudeSafety>("check_claude_safety").then(setClaude).catch(() => {});
       }, 2200);
       return () => window.clearTimeout(t);
     }
   }, [status.running, profile.data_saver_enabled]);
+
+  // Keep the exit-status pill honest while the tunnel is live: public nodes can die minutes
+  // after connecting, so re-probe periodically instead of trusting the first check forever.
+  useEffect(() => {
+    if (!status.running) return;
+    const timer = window.setInterval(() => {
+      void invoke<QuickProbeResult>("quick_probe_tunnel")
+        .then((res) => setQuickProbe(res))
+        .catch(() => {});
+    }, 25000);
+    return () => window.clearInterval(timer);
+  }, [status.running]);
 
   useEffect(() => {
     if (!status.running) {
@@ -296,53 +319,128 @@ export default function App() {
       setConnections(await invoke<LiveConnection[]>("get_live_connections"));
     });
 
-  const runDiscover = () =>
-    run("Подбор серверов", async () => {
-      const res = await invoke<{
-        nodes: CustomServerNode[];
-        fetched: number;
-        alive: number;
-        verified_clean: number;
-        quarantined_count: number;
-      }>("discover_quality_servers", {
-        feedIds: selectedFeeds,
-        customUrl: customSubUrl.trim() || null,
-        dpiResistantOnly: dpiOnly,
-        deepVerify: true,
-      });
-      if (res.nodes.length === 0) {
-        pushToast(`Проверено ${res.fetched}, доступных DPI-стойких серверов не найдено`, "info");
-        return;
+  // Shared discover + merge + persist body used by the Servers tab and MeshVPN refresh.
+  const performDiscover = async (feedIdsOverride?: string[], dpiOverride?: boolean) => {
+    const res = await invoke<{
+      nodes: CustomServerNode[];
+      fetched: number;
+      alive: number;
+      verified_clean: number;
+      quarantined_count: number;
+    }>("discover_quality_servers", {
+      feedIds: feedIdsOverride ?? selectedFeeds,
+      customUrl: customSubUrl.trim() || null,
+      dpiResistantOnly: dpiOverride ?? dpiOnly,
+      deepVerify: true,
+    });
+    if (res.nodes.length === 0) {
+      const quarantineHint =
+        quarantine.length > 0 ? " (часть узлов в карантине — сбросьте карантин в «Опциях»)" : "";
+      pushToast(`Проверено ${res.fetched}, доступных DPI-стойких серверов не найдено${quarantineHint}`, "info");
+      return;
+    }
+    const pinnedOld = profile.custom_servers.filter((old) => old.pinned);
+    // Avoid resurrecting nodes that were already vetted (last_verified_ms > 0) and failed
+    // every service check, while keeping fresh/unvetted or verified old nodes.
+    const keepOld = profile.custom_servers.filter(
+      (old) =>
+        !old.pinned &&
+        (old.verified_hf ||
+          old.verified_claude ||
+          old.verified_telegram ||
+          (old.last_verified_ms || 0) === 0 ||
+          (old.last_latency_ms || -1) > 0),
+    );
+    const mergedMap = new Map<string, CustomServerNode>();
+    for (const node of [...pinnedOld, ...res.nodes, ...keepOld]) {
+      const key = `${node.server}:${node.port}`;
+      const existing = mergedMap.get(key);
+      if (!existing) {
+        mergedMap.set(key, node);
+      } else if (existing.pinned && !node.pinned) {
+        mergedMap.set(key, { ...node, pinned: true });
       }
-      const pinnedOld = profile.custom_servers.filter((old) => old.pinned);
-      // Avoid resurrecting unverified dead nodes after a fresh scan.
-      const keepOld =
-        res.nodes.length >= 4
-          ? profile.custom_servers.filter((old) => !old.pinned && (old.verified_hf || old.verified_claude || old.verified_telegram))
-          : profile.custom_servers.filter((old) => !old.pinned);
-      const mergedMap = new Map<string, CustomServerNode>();
-      for (const node of [...pinnedOld, ...res.nodes, ...keepOld]) {
-        const key = `${node.server}:${node.port}`;
-        const existing = mergedMap.get(key);
-        if (!existing) {
-          mergedMap.set(key, node);
-        } else if (existing.pinned && !node.pinned) {
-          mergedMap.set(key, { ...node, pinned: true });
-        }
+    }
+    const merged = Array.from(mergedMap.values())
+      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+      .slice(0, 32);
+    const next = { ...profile, custom_servers: merged };
+    if (profileSaved) {
+      await persistProfile(
+        next,
+        `Отобрано ${res.nodes.length} (чистых HF+Claude+TG: ${res.verified_clean}, карантин: ${res.quarantined_count})`,
+      );
+    } else {
+      setProfile(next);
+      pushToast(`Отобрано ${res.nodes.length} (сохраните профиль)`, "success");
+    }
+  };
+
+  const runDiscover = () => run("Подбор серверов", performDiscover);
+
+  const updateMeshSettings = (settings: MeshSettings) =>
+    run("MeshVPN", async () => {
+      const overview = await invoke<MeshOverview>("set_mesh_settings", { settings });
+      setMeshOverview(overview);
+      await reloadProfile();
+      await refresh();
+    });
+
+  const toggleMesh = (enabled: boolean) =>
+    updateMeshSettings({
+      ...(meshOverview?.settings ?? profile.mesh ?? initialProfile.mesh),
+      enabled,
+    });
+
+  // Reuses the existing discover merge, then deep-vets the pool so the planner
+  // ranks real reachability; vet/persist failures are non-fatal for the overview.
+  const refreshMesh = () =>
+    run("MeshVPN", async () => {
+      try {
+        const allFeeds = catalog.subscriptions.length > 0 ? catalog.subscriptions.map((s) => s.id) : [];
+        await performDiscover(allFeeds, false);
+      } catch (err) {
+        pushToast(`Подбор серверов: ${String(err)}`, "error");
       }
-      const merged = Array.from(mergedMap.values())
-        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
-        .slice(0, 32);
-      const next = { ...profile, custom_servers: merged };
-      if (profileSaved) {
-        await persistProfile(
-          next,
-          `Отобрано ${res.nodes.length} (чистых HF+Claude+TG: ${res.verified_clean}, карантин: ${res.quarantined_count})`,
+      try {
+        const vet = await invoke<{ nodes: CustomServerNode[]; verified_clean: number }>(
+          "vet_existing_servers",
         );
-      } else {
-        setProfile(next);
-        pushToast(`Отобрано ${res.nodes.length} (сохраните профиль)`, "success");
+        if (profileSaved && vet.nodes.length > 0) {
+          await persistProfile(
+            { ...profile, custom_servers: vet.nodes },
+            `MeshVPN: проверено узлов ${vet.nodes.length}, чистых ${vet.verified_clean}`,
+          );
+        }
+      } catch {
+        // Deep vet is optional here: discover already ran deep verification.
       }
+      await reloadProfile().catch(() => {});
+      await loadMeshOverview();
+      // Apply the rebuilt mesh to a running tunnel: stop + start so sing-box loads the new groups.
+      try {
+        const cur = await invoke<TunnelStatus>("get_status");
+        if (cur.running) {
+          await invoke<string>("toggle_tunnel");
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          await invoke<string>("toggle_tunnel");
+        }
+      } catch (err) {
+        pushToast(`Перезапуск туннеля: ${String(err)}`, "error");
+      }
+      await refresh();
+      try {
+        setHealth(await invoke<HealthItem[]>("check_health"));
+      } catch {
+        // Health refresh after reconnect is best-effort.
+      }
+    });
+
+  const checkHealthNow = () =>
+    void run("Светофор", async () => {
+      setHealth(await invoke<HealthItem[]>("check_health"));
+      setClaude(await invoke<ClaudeSafety>("check_claude_safety"));
+      setQuarantine(await invoke<QuarantineEntry[]>("get_quarantine"));
     });
 
   const toggleRelay = (relay: RelayPreset) =>
@@ -421,7 +519,7 @@ export default function App() {
               <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
             </div>
             <p className="text-[10px] text-rs-muted">
-              v2.5.0 • {serviceOnline ? "CoreService OK" : "Portable"}
+              v2.6.0 • {serviceOnline ? "CoreService OK" : "Portable"}
               {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
               {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
             </p>
@@ -432,16 +530,26 @@ export default function App() {
             ["home", "Главная"],
             ["servers", "Серверы"],
             ["routes", "Маршруты"],
+            ["mesh", "Меш"],
             ["settings", "Опции"],
           ] as const).map(([key, label]) => (
             <button
               key={key}
               type="button"
               onClick={() => setTab(key)}
-              className={`rounded-lg px-2 py-1 text-[10px] font-medium transition ${
+              aria-current={tab === key ? "page" : undefined}
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rs-accent ${
                 tab === key ? "bg-rs-accent text-slate-950" : "text-rs-muted hover:text-rs-text"
               }`}
             >
+              {key === "mesh" && (
+                <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden="true">
+                  <circle cx="5" cy="6" r="2.2" />
+                  <circle cx="19" cy="6" r="2.2" />
+                  <circle cx="12" cy="18" r="2.2" />
+                  <path d="M7 7.2 10.6 16M17 7.2 13.4 16M7.2 6h9.6" strokeLinecap="round" />
+                </svg>
+              )}
               {label}
             </button>
           ))}
@@ -502,6 +610,7 @@ export default function App() {
         <HomeTab
           status={status}
           profile={profile}
+          meshOverview={meshOverview}
           busy={busy}
           speedUp={speedUp}
           speedDown={speedDown}
@@ -528,13 +637,7 @@ export default function App() {
               pushToast(`Узел обновлён: ${px.primary_now || px.non_worker_now || "auto"}`, "success");
             })
           }
-          onRunHealth={() =>
-            void run("Светофор", async () => {
-              setHealth(await invoke<HealthItem[]>("check_health"));
-              setClaude(await invoke<ClaudeSafety>("check_claude_safety"));
-              setQuarantine(await invoke<QuarantineEntry[]>("get_quarantine"));
-            })
-          }
+          onRunHealth={checkHealthNow}
           onRunAudit={() => void run("IP & DNS Audit", async () => setAudit(await invoke<AuditResult>("run_ip_dns_audit")))}
           onRunSpeedtest={() =>
             void run("Speedtest", async () => {
@@ -733,6 +836,29 @@ export default function App() {
             })
           }
           onUpdateSrs={() => void run("Обновление .srs", async () => setSrs(await invoke<SrsResult>("update_srs", { targetDir: "rules" })))}
+        />
+      )}
+
+      {tab === "mesh" && (
+        <MeshTab
+          profile={profile}
+          overview={meshOverview}
+          busy={busy}
+          status={status}
+          clashProxies={clashProxies}
+          health={health}
+          quickProbe={quickProbe}
+          probing={probing}
+          onToggleEnabled={(enabled) => toggleMesh(enabled)}
+          onApplySettings={(settings) => updateMeshSettings(settings)}
+          onRefresh={() => refreshMesh()}
+          onToggleTunnel={() =>
+            void run("Туннель", async () => {
+              pushToast(await invoke<string>("toggle_tunnel"), "success");
+              await refresh();
+            })
+          }
+          onRunHealth={checkHealthNow}
         />
       )}
 

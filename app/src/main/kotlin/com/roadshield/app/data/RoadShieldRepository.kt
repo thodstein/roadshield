@@ -45,7 +45,6 @@ import com.roadshield.core.network.model.WarpConfig
 import com.roadshield.core.network.model.WorkerConfig
 import com.roadshield.core.network.pac.WindowsProxyCommand
 import com.roadshield.core.network.singbox.SingboxConfigGenerator
-import com.roadshield.core.network.singbox.SingboxConfigMigrator
 import com.roadshield.core.storage.RingLogBuffer
 import com.roadshield.core.storage.SecretKeys
 import com.roadshield.core.storage.SecretStore
@@ -117,6 +116,31 @@ data class ServerProbeStatus(
     val latencyMs: Long = -1L,
     val detail: String = "",
 )
+
+/**
+ * Accept-all TLS context for reachability probes only: node certificates are not trusted
+ * anchors (self-signed, Reality fallback targets), so only a completed handshake is measured.
+ * No application data is ever exchanged over this context.
+ */
+private val probeTlsContext: javax.net.ssl.SSLContext by lazy {
+    val trustAll =
+        object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(
+                chain: Array<out java.security.cert.X509Certificate>?,
+                authType: String?,
+            ) = Unit
+
+            override fun checkServerTrusted(
+                chain: Array<out java.security.cert.X509Certificate>?,
+                authType: String?,
+            ) = Unit
+
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+        }
+    javax.net.ssl.SSLContext.getInstance("TLS").apply {
+        init(null, arrayOf(trustAll), java.security.SecureRandom())
+    }
+}
 
 /**
  * Single source of truth for the Android UI. Coordinates the profile, secrets, generators,
@@ -218,6 +242,13 @@ class RoadShieldRepository(
     private val _suggestFullTunnelWifi = MutableStateFlow<String?>(null)
     val suggestFullTunnelWifi: StateFlow<String?> = _suggestFullTunnelWifi
 
+    private val _meshStatus =
+        MutableStateFlow(
+            com.roadshield.core.network.mesh
+                .MeshStatus(),
+        )
+    val meshStatus: StateFlow<com.roadshield.core.network.mesh.MeshStatus> = _meshStatus
+
     private val dismissedWifiKeys = mutableSetOf<String>()
     private val subRefreshFile: File
         get() = File(context.filesDir, "sub-refresh.json")
@@ -283,7 +314,8 @@ class RoadShieldRepository(
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastMs >= refreshHours * 3_600_000L) {
                         runCatching {
-                            val feedIds = listOf("slxkware-white", "zieng-vless", "flarefeed-ru", "subzio-hy2", "aviamasters-ru", "igareck-mobile")
+                            val feedIds =
+                                listOf("slxkware-white", "zieng-vless", "flarefeed-ru", "subzio-hy2", "aviamasters-ru", "igareck-mobile")
                             val found = discoverQualityServersSync(feedIds, "", true, 16)
                             if (found.isNotEmpty()) {
                                 subRefreshFile.writeText(nowMs.toString())
@@ -303,6 +335,16 @@ class RoadShieldRepository(
                         runCatching { quickProbeTunnelInternal() }
                         if (_profile.value.routingMode != RoutingMode.DNS_ONLY) {
                             runCatching { refreshHealthInternal() }
+                        }
+                        if (_profile.value.mesh.enabled) {
+                            runCatching {
+                                publishMeshStatus(
+                                    phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_CONNECTED,
+                                    message = "MeshVPN активен: умный выход по странам",
+                                )
+                                kotlinx.coroutines.delay(1_800L)
+                                refreshMeshActivePath()
+                            }
                         }
                     }
                 }
@@ -698,7 +740,15 @@ class RoadShieldRepository(
             }
             logBuffer.append("sing-box runtime config generated (${configJson.length} bytes, channel=${selected.label})")
             recordCurrentNetworkProfile(effectiveProfile, selected.channel, selected.udpBlocked)
-            VpnRuntime.setActiveProxyPort(if (effectiveProfile.routingMode == RoutingMode.DNS_ONLY) null else effectiveProfile.hotspot.proxyPort)
+            VpnRuntime.setActiveProxyPort(
+                if (effectiveProfile.routingMode ==
+                    RoutingMode.DNS_ONLY
+                ) {
+                    null
+                } else {
+                    effectiveProfile.hotspot.proxyPort
+                },
+            )
             VpnRuntime.setState(ConnectionState.CONNECTING)
             // Only non-secret fields are needed by the service (split tunneling, hotspot/PAC settings).
             val profileJson = json.encodeToString(RoadShieldProfile.serializer(), sanitize(effectiveProfile))
@@ -871,7 +921,14 @@ class RoadShieldRepository(
             }
             else ->
                 ConnectSelection(
-                    label = if (profile.hasValidWorker()) "Cloudflare Worker" else if (profile.hasValidWarp()) "WARP + AmneziaWG" else "Активный сервер",
+                    label =
+                        if (profile.hasValidWorker()) {
+                            "Cloudflare Worker"
+                        } else if (profile.hasValidWarp()) {
+                            "WARP + AmneziaWG"
+                        } else {
+                            "Активный сервер"
+                        },
                     channel = if (profile.hasValidWorker()) OutboundChannel.WORKER else OutboundChannel.WARP,
                     preferredTag = "",
                     latencyMs = null,
@@ -979,7 +1036,10 @@ class RoadShieldRepository(
                         }
                     _message.value = "Светофор ($modeLabel): $ok/${results.size} доступно"
                 }
-                if (!safety.safe && VpnRuntime.state.value == ConnectionState.CONNECTED && _profile.value.routingMode != RoutingMode.DNS_ONLY) {
+                if (!safety.safe &&
+                    VpnRuntime.state.value == ConnectionState.CONNECTED &&
+                    _profile.value.routingMode != RoutingMode.DNS_ONLY
+                ) {
                     val httpStatus = safety.claude.httpStatus ?: safety.api.httpStatus
                     val reason =
                         when {
@@ -1157,28 +1217,30 @@ class RoadShieldRepository(
                                 .build()
                         val mediaType = "application/dns-message".toMediaType()
                         coroutineScope {
-                            CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.map { preset ->
-                                async {
-                                    val host = preset.host.trim()
-                                    val status =
-                                        when {
-                                            host.startsWith("tls://", true) -> {
-                                                val rest = host.removePrefix("tls://").substringBefore('/')
-                                                val h = rest.substringBefore(':')
-                                                val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
-                                                probeDotWithAiCheck(host, h, p)
+                            CleanServerCatalog.CLEAN_SMART_DNS_PRESETS
+                                .map { preset ->
+                                    async {
+                                        val host = preset.host.trim()
+                                        val status =
+                                            when {
+                                                host.startsWith("tls://", true) -> {
+                                                    val rest = host.removePrefix("tls://").substringBefore('/')
+                                                    val h = rest.substringBefore(':')
+                                                    val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                                                    probeDotWithAiCheck(host, h, p)
+                                                }
+                                                host.startsWith("quic://", true) -> {
+                                                    val rest = host.removePrefix("quic://").substringBefore('/')
+                                                    val h = rest.substringBefore(':')
+                                                    val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
+                                                    probeUdpQuic(h, p, 3000).copy(tag = host)
+                                                }
+                                                else -> probeDohWithAiCheck(client, mediaType, host)
                                             }
-                                            host.startsWith("quic://", true) -> {
-                                                val rest = host.removePrefix("quic://").substringBefore('/')
-                                                val h = rest.substringBefore(':')
-                                                val p = rest.substringAfter(':', "853").toIntOrNull() ?: 853
-                                                probeUdpQuic(h, p, 3000).copy(tag = host)
-                                            }
-                                            else -> probeDohWithAiCheck(client, mediaType, host)
-                                        }
-                                    host to status
-                                }
-                            }.awaitAll().toMap()
+                                        host to status
+                                    }
+                                }.awaitAll()
+                                .toMap()
                         }
                     }
                 _smartDnsPings.value = results
@@ -1207,7 +1269,10 @@ class RoadShieldRepository(
         }
     }
 
-    private fun buildDnsAQuery(domain: String, txId: Int = 0x4242): ByteArray {
+    private fun buildDnsAQuery(
+        domain: String,
+        txId: Int = 0x4242,
+    ): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         out.write((txId shr 8) and 0xFF)
         out.write(txId and 0xFF)
@@ -1294,7 +1359,9 @@ class RoadShieldRepository(
     ): ServerProbeStatus =
         runCatching {
             val started = System.nanoTime()
-            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            val factory =
+                javax.net.ssl.SSLSocketFactory
+                    .getDefault() as javax.net.ssl.SSLSocketFactory
             val raw = java.net.Socket()
             raw.connect(java.net.InetSocketAddress(host, port), 3500)
             raw.soTimeout = 3500
@@ -1304,7 +1371,10 @@ class RoadShieldRepository(
                 val out = sock.getOutputStream()
                 val inp = sock.getInputStream()
 
-                fun query(domain: String, txId: Int): Pair<Boolean, String?> {
+                fun query(
+                    domain: String,
+                    txId: Int,
+                ): Pair<Boolean, String?> {
                     val q = buildDnsAQuery(domain, txId)
                     out.write((q.size shr 8) and 0xFF)
                     out.write(q.size and 0xFF)
@@ -1359,10 +1429,16 @@ class RoadShieldRepository(
         mediaType: okhttp3.MediaType,
         host: String,
     ): ServerProbeStatus {
-        val url = com.roadshield.core.network.model.SmartDnsConfig(host).dohUrl
+        val url =
+            com.roadshield.core.network.model
+                .SmartDnsConfig(host)
+                .dohUrl
         val started = System.nanoTime()
 
-        fun queryDoh(domain: String, txId: Int): Pair<Int, String?> {
+        fun queryDoh(
+            domain: String,
+            txId: Int,
+        ): Pair<Int, String?> {
             val body = buildDnsAQuery(domain, txId).toRequestBody(mediaType)
             val req =
                 Request
@@ -1387,7 +1463,12 @@ class RoadShieldRepository(
             val (code, cgIp) = queryDoh("chatgpt.com", 0x4242)
             val ms = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
             if (code == 505) {
-                val h = host.removePrefix("https://").removePrefix("http://").substringBefore('/').substringBefore(':')
+                val h =
+                    host
+                        .removePrefix("https://")
+                        .removePrefix("http://")
+                        .substringBefore('/')
+                        .substringBefore(':')
                 return@runCatching probeTcpHost(h, 443, 2500).copy(tag = host, detail = "$ms мс (HTTP/2 DoH)")
             }
             if (code != 200) {
@@ -1474,8 +1555,12 @@ class RoadShieldRepository(
                         val proxyClient =
                             OkHttpClient
                                 .Builder()
-                                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current))))
-                                .proxyAuthenticator { _, response ->
+                                .proxy(
+                                    java.net.Proxy(
+                                        java.net.Proxy.Type.HTTP,
+                                        java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current)),
+                                    ),
+                                ).proxyAuthenticator { _, response ->
                                     response.request
                                         .newBuilder()
                                         .header(
@@ -1553,7 +1638,10 @@ class RoadShieldRepository(
     }
 
     suspend fun connectIfAutoBootEnabled() {
-        if (_profile.value.warp.privateKey.isBlank() && _profile.value.customServers.isEmpty()) {
+        if (_profile.value.warp.privateKey
+                .isBlank() &&
+            _profile.value.customServers.isEmpty()
+        ) {
             hydrate()
         }
         if (!_profile.value.autoConnectOnBoot) return
@@ -1767,6 +1855,228 @@ class RoadShieldRepository(
         }
     }
 
+    // ---- MeshVPN (SmartRoute): country exits + entry -> exit chained paths ----
+
+    fun currentMeshPlan(): com.roadshield.core.network.mesh.MeshPlan =
+        com.roadshield.core.network.mesh.MeshPlanner.plan(
+            nodes = _profile.value.activeCustomServers(),
+            settings = _profile.value.mesh,
+            availableGeoCountries =
+                com.roadshield.core.network.mesh.MeshPlanner.BUNDLED_GEO_COUNTRIES
+                    .toSet(),
+            nowMs = System.currentTimeMillis(),
+        )
+
+    fun setMeshEnabled(enabled: Boolean) {
+        updateProfile(if (enabled) "MeshVPN включён: умный выход по странам" else "MeshVPN выключен") {
+            it.copy(mesh = it.mesh.copy(enabled = enabled))
+        }
+        if (!enabled) {
+            _meshStatus.value =
+                _meshStatus.value.copy(
+                    activePathKind = "",
+                    entryName = "",
+                    exitName = "",
+                    activeCountryCode = "",
+                    activeCountryName = "",
+                    entryCountryCode = "",
+                    exitCountryCode = "",
+                    entryLatencyMs = -1L,
+                    exitLatencyMs = -1L,
+                    phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_IDLE,
+                )
+        }
+        publishMeshStatus()
+        if (enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) connect()
+    }
+
+    fun updateMeshSettings(transform: (com.roadshield.core.network.mesh.MeshSettings) -> com.roadshield.core.network.mesh.MeshSettings) {
+        updateProfile("Настройки MeshVPN обновлены") { p ->
+            p.copy(mesh = transform(p.mesh))
+        }
+        publishMeshStatus()
+        if (_profile.value.mesh.enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) connect()
+    }
+
+    fun publishMeshStatus(
+        phase: String? = null,
+        message: String? = null,
+    ) {
+        val plan = currentMeshPlan()
+        val previous = _meshStatus.value
+        val liveCount =
+            _profile.value.customServers.count { it.lastLatencyMs in 1..15_000L }
+        _meshStatus.value =
+            com.roadshield.core.network.mesh.MeshStatus(
+                active = _profile.value.mesh.enabled && plan.paths.isNotEmpty(),
+                phase = phase ?: previous.phase,
+                totalTunnels = plan.totalCandidates,
+                liveTunnels = liveCount,
+                chainPaths = plan.paths.count { it.isChain },
+                countries = plan.countryGroups.size,
+                activeCountryCode = previous.activeCountryCode,
+                activeCountryName = previous.activeCountryName,
+                entryName = previous.entryName,
+                exitName = previous.exitName,
+                entryCountryCode = previous.entryCountryCode,
+                exitCountryCode = previous.exitCountryCode,
+                entryLatencyMs = previous.entryLatencyMs,
+                exitLatencyMs = previous.exitLatencyMs,
+                activePathKind = previous.activePathKind,
+                message = message ?: previous.message,
+                lastUpdatedMs = System.currentTimeMillis(),
+            )
+    }
+
+    /**
+     * Rebuilds the mesh pool end-to-end: refreshes compact anti-DPI feeds, re-probes nodes
+     * through the running sing-box Clash API when connected, re-plans country groups/chains
+     * and reloads the tunnel so the new mesh configuration takes effect.
+     */
+    fun refreshMesh() {
+        scope.launch {
+            _busy.value = true
+            try {
+                _meshStatus.value =
+                    _meshStatus.value.copy(
+                        phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_DISCOVERING,
+                        message = "Обновление пула туннелей из живых фидов…",
+                    )
+                runCatching {
+                    discoverQualityServersSync(
+                        feedIds = emptyList(),
+                        customSubUrl = "",
+                        dpiResistantOnly = true,
+                        maxKeep = 24,
+                    )
+                }
+                _meshStatus.value =
+                    _meshStatus.value.copy(
+                        phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_PROBING,
+                        message = "Проверка задержек и доступности сервисов…",
+                    )
+                if (VpnRuntime.state.value == ConnectionState.CONNECTED &&
+                    _profile.value.routingMode != RoutingMode.DNS_ONLY
+                ) {
+                    runCatching { vetServersViaClashApi(removeDead = false) }
+                }
+                publishMeshStatus(
+                    phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_BUILDING,
+                    message = "Построение mesh-маршрутов и цепочек…",
+                )
+                val plan = currentMeshPlan()
+                if (_profile.value.mesh.enabled &&
+                    VpnRuntime.state.value == ConnectionState.CONNECTED
+                ) {
+                    connect()
+                    kotlinx.coroutines.delay(2_500L)
+                }
+                publishMeshStatus(
+                    phase =
+                        if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                            com.roadshield.core.network.mesh.MeshStatus.PHASE_CONNECTED
+                        } else {
+                            com.roadshield.core.network.mesh.MeshStatus.PHASE_IDLE
+                        },
+                    message =
+                        "Туннелей: ${plan.usableNodes}, стран: ${plan.countryGroups.size}, " +
+                            "цепочек: ${plan.paths.count { it.isChain }}",
+                )
+                runCatching { refreshMeshActivePath() }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                _meshStatus.value =
+                    _meshStatus.value.copy(
+                        phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_ERROR,
+                        message = "Не удалось обновить MeshVPN: ${err.javaClass.simpleName}",
+                    )
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    /** Best-effort resolution of the currently selected mesh path via the Clash API. */
+    private suspend fun refreshMeshActivePath() =
+        withContext(Dispatchers.IO) {
+            val secret = _profile.value.clashApiSecret
+            val base = "http://127.0.0.1:9090"
+
+            fun clashNow(group: String): String? =
+                runCatching {
+                    val client =
+                        okhttp3.OkHttpClient
+                            .Builder()
+                            .connectTimeout(1, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                            .build()
+                    val request =
+                        okhttp3.Request
+                            .Builder()
+                            .url("$base/proxies/${java.net.URLEncoder.encode(group, "UTF-8")}")
+                            .header("Authorization", "Bearer $secret")
+                            .build()
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val body = response.body?.string().orEmpty()
+                        org.json
+                            .JSONObject(body)
+                            .optString("now")
+                            .takeIf { it.isNotBlank() }
+                    }
+                }.getOrNull()
+
+            val rootNow = clashNow(com.roadshield.core.network.mesh.MeshSettings.MESH_AUTO_TAG) ?: return@withContext
+            val plan = currentMeshPlan()
+            var pathTag = rootNow
+            var groupCountry = ""
+            if (rootNow.startsWith("mesh-") && rootNow.endsWith("-auto")) {
+                groupCountry =
+                    plan.countryGroups
+                        .firstOrNull { it.groupTag == rootNow }
+                        ?.countryCode
+                        .orEmpty()
+                pathTag = clashNow(rootNow) ?: rootNow
+            }
+            val byTag = _profile.value.customServers.associateBy { it.outboundTag }
+            val path = plan.paths.firstOrNull { it.outboundTag == pathTag }
+            val exitTag = path?.exitTag ?: pathTag
+            val entryTag = path?.entryTag
+            val exitNode = byTag[exitTag]
+            val entryNode = entryTag?.let { byTag[it] }
+            val exitCountry =
+                groupCountry.ifBlank {
+                    exitNode
+                        ?.let {
+                            com.roadshield.core.network.mesh.MeshGeo
+                                .countryOf(it)
+                        }.orEmpty()
+                }
+            val entryCountry =
+                entryNode
+                    ?.let {
+                        com.roadshield.core.network.mesh.MeshGeo
+                            .countryOf(it)
+                    }.orEmpty()
+            _meshStatus.value =
+                _meshStatus.value.copy(
+                    phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_CONNECTED,
+                    activeCountryCode = exitCountry,
+                    activeCountryName =
+                        com.roadshield.core.network.mesh.MeshGeo
+                            .countryNameRu(exitCountry),
+                    entryName = entryNode?.name.orEmpty(),
+                    exitName = exitNode?.name.orEmpty(),
+                    entryCountryCode = entryCountry,
+                    exitCountryCode = exitCountry,
+                    entryLatencyMs = entryNode?.lastLatencyMs ?: -1L,
+                    exitLatencyMs = exitNode?.lastLatencyMs ?: -1L,
+                    activePathKind = path?.kind ?: com.roadshield.core.network.mesh.MeshPath.KIND_DIRECT,
+                    lastUpdatedMs = System.currentTimeMillis(),
+                )
+        }
+
     fun setBypassGoogleAuth(enabled: Boolean) {
         updateProfile(
             if (enabled) {
@@ -1792,7 +2102,9 @@ class RoadShieldRepository(
 
     fun updateTransportProfile(
         isMobile: Boolean,
-        transform: (com.roadshield.core.network.model.TransportProfileSettings) -> com.roadshield.core.network.model.TransportProfileSettings,
+        transform: (
+            com.roadshield.core.network.model.TransportProfileSettings,
+        ) -> com.roadshield.core.network.model.TransportProfileSettings,
     ) {
         val label = if (isMobile) "Профиль Мобильная сеть обновлён" else "Профиль Wi-Fi обновлён"
         updateProfile(label) { p ->
@@ -1878,7 +2190,15 @@ class RoadShieldRepository(
             p.bypassMediaTravel && matches(com.roadshield.core.network.model.ServiceDomains.MEDIA_TRAVEL_DOMAINS) -> "media-travel-out"
             p.bypassProductivity && matches(com.roadshield.core.network.model.ServiceDomains.PRODUCTIVITY_DOMAINS) -> "primary-auto-out"
             p.bypassSocialComm && matches(com.roadshield.core.network.model.ServiceDomains.SOCIAL_COMM_DOMAINS) -> "non-worker-auto-out"
-            p.customDomains.any { it.route == DomainRoute.PROXY && (domain == it.domain || domain.endsWith(".${it.domain}")) } -> "primary-auto-out"
+            p.customDomains.any {
+                it.route == DomainRoute.PROXY &&
+                    (
+                        domain == it.domain ||
+                            domain.endsWith(
+                                ".${it.domain}",
+                            )
+                    )
+            } -> "primary-auto-out"
             p.routingMode == RoutingMode.FULL_TUNNEL -> "primary-auto-out"
             else -> "direct-out"
         }
@@ -1901,7 +2221,15 @@ class RoadShieldRepository(
             return
         }
         val cleanTag = outboundTag.trim()
-        updateProfile(if (cleanTag.isBlank() || cleanTag == "auto") "Привязка $serviceKey сброшена на авто" else "Узел для $serviceKey: $cleanTag") {
+        updateProfile(
+            if (cleanTag.isBlank() ||
+                cleanTag == "auto"
+            ) {
+                "Привязка $serviceKey сброшена на авто"
+            } else {
+                "Узел для $serviceKey: $cleanTag"
+            },
+        ) {
             val next = it.serviceNodeBindings.toMutableMap()
             if (cleanTag.isBlank() || cleanTag == "auto") {
                 next.remove(serviceKey)
@@ -1940,7 +2268,9 @@ class RoadShieldRepository(
                         bypassProductivity = true,
                         watchdogEnabled = true,
                         geoipRuDirect = true,
-                        smartDns = com.roadshield.core.network.model.SmartDnsConfig(dohHost = "dns.comss.one"),
+                        smartDns =
+                            com.roadshield.core.network.model
+                                .SmartDnsConfig(dohHost = "dns.comss.one"),
                         activeScenario = "ai_pro",
                     )
                 }
@@ -2003,7 +2333,11 @@ class RoadShieldRepository(
                                     val obj = el as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
                                     val meta = obj["metadata"] as? kotlinx.serialization.json.JsonObject
                                     val host =
-                                        (meta?.get("host") as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+                                        (
+                                            meta?.get(
+                                                "host",
+                                            ) as? kotlinx.serialization.json.JsonPrimitive
+                                        )?.content?.takeIf { it.isNotBlank() }
                                             ?: (meta?.get("destinationIP") as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
                                     if (host.isBlank()) return@mapNotNull null
                                     val chains =
@@ -2014,11 +2348,18 @@ class RoadShieldRepository(
                                         id = (obj["id"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty(),
                                         host = host,
                                         network = (meta?.get("network") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "tcp",
-                                        dstPort = (meta?.get("destinationPort") as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty(),
+                                        dstPort =
+                                            (
+                                                meta?.get(
+                                                    "destinationPort",
+                                                ) as? kotlinx.serialization.json.JsonPrimitive
+                                            )?.content.orEmpty(),
                                         chains = chains,
                                         rule = (obj["rule"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty(),
-                                        uploadBytes = (obj["upload"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L,
-                                        downloadBytes = (obj["download"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L,
+                                        uploadBytes =
+                                            (obj["upload"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L,
+                                        downloadBytes =
+                                            (obj["download"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() ?: 0L,
                                     )
                                 }.sortedByDescending { it.uploadBytes + it.downloadBytes }
                                 .take(80)
@@ -2103,7 +2444,14 @@ class RoadShieldRepository(
             it.copy(
                 extraWorkerRelays = nextRelays,
                 worker = it.worker.copy(backupProxyIps = nextBackups),
-                preferredServerTag = if (it.preferredServerTag == relay.outboundTag && relayId !in nextRelays) "" else it.preferredServerTag,
+                preferredServerTag =
+                    if (it.preferredServerTag == relay.outboundTag &&
+                        relayId !in nextRelays
+                    ) {
+                        ""
+                    } else {
+                        it.preferredServerTag
+                    },
             )
         }
     }
@@ -2368,16 +2716,7 @@ class RoadShieldRepository(
                     _profile.value.subscriptionUrls.forEachIndexed { idx, u ->
                         if (u.startsWith("https://") && !u.contains(' ')) add("sub-$idx" to u)
                     }
-                    listOf(
-                        "subzio-trojan",
-                        "flarefeed-trojan",
-                        "flarefeed-ru",
-                        "flarefeed-fastest",
-                        "flarefeed-top500",
-                        "aviamasters-verified",
-                        "zieng-lite",
-                        "subzio-hy2",
-                    ).forEach { id -> CleanServerCatalog.findSubscription(id)?.let { add(it.id to it.url) } }
+                    CleanServerCatalog.SUBSCRIPTION_SOURCES.forEach { add(it.id to it.url) }
                 }
             }
         val quarantinedHosts =
@@ -2395,55 +2734,84 @@ class RoadShieldRepository(
                         .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
                         .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
                         .build()
+                val perSourceLists =
+                    coroutineScope {
+                        val feedSem = kotlinx.coroutines.sync.Semaphore(6)
+                        val jobs =
+                            sources.map { (feedId, url) ->
+                                async<List<CustomServerNode>> {
+                                    feedSem.acquire()
+                                    try {
+                                        val req =
+                                            okhttp3.Request
+                                                .Builder()
+                                                .url(url)
+                                                .header("User-Agent", "RoadShield/2.1.0")
+                                                .build()
+                                        client.newCall(req).execute().use { resp ->
+                                            if (!resp.isSuccessful) return@use emptyList()
+                                            val body = resp.body ?: return@use emptyList()
+                                            val bytes =
+                                                body.source().let { src ->
+                                                    src.request(2L * 1024 * 1024)
+                                                    src.buffer.snapshot().utf8()
+                                                }
+                                            val (parsed, _) = ServerUriParser.parseBulk(bytes)
+                                            parsed.mapNotNull { raw ->
+                                                if (dpiResistantOnly && !ServerQualityScorer.isDpiResistant(raw.protocol)) {
+                                                    return@mapNotNull null
+                                                }
+                                                if (raw.server.lowercase() in quarantinedHosts) return@mapNotNull null
+                                                val node =
+                                                    raw.copy(
+                                                        sourceFeed = feedId,
+                                                        fingerprint =
+                                                            com.roadshield.core.network.model
+                                                                .sanitizeUtlsFingerprint(raw.fingerprint),
+                                                    )
+                                                if (node.isSingboxSafe()) node else null
+                                            }
+                                        }
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (err: Throwable) {
+                                        log("feed fetch failed ($feedId: ${err.javaClass.simpleName})")
+                                        emptyList()
+                                    } finally {
+                                        feedSem.release()
+                                    }
+                                }
+                            }
+                        jobs.awaitAll().filter { it.isNotEmpty() }
+                    }
+                // Round-robin so a single huge feed cannot consume the candidate cap alone.
                 val candidates = mutableListOf<CustomServerNode>()
                 val seenHostPort = mutableSetOf<String>()
-                val perFeedCap = (80 / sources.size.coerceAtLeast(1)).coerceIn(8, 20)
-                for ((feedId, url) in sources) {
-                    if (candidates.size >= 96) break
-                    var addedForFeed = 0
-                    runCatching {
-                        val req =
-                            okhttp3.Request
-                                .Builder()
-                                .url(url)
-                                .header("User-Agent", "RoadShield/2.1.0")
-                                .build()
-                        client.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@use
-                            val body = resp.body ?: return@use
-                            val bytes = body.source().let { src ->
-                                src.request(2L * 1024 * 1024)
-                                src.buffer.snapshot().utf8()
-                            }
-                            val (parsed, _) = ServerUriParser.parseBulk(bytes)
-                            for (node in parsed) {
-                                if (dpiResistantOnly && !ServerQualityScorer.isDpiResistant(node.protocol)) continue
-                                if (node.server.lowercase() in quarantinedHosts) continue
-                                val key = "${node.server.lowercase()}:${node.port}"
-                                if (seenHostPort.add(key)) {
-                                    candidates +=
-                                        node.copy(
-                                            sourceFeed = feedId,
-                                            fingerprint = com.roadshield.core.network.model.sanitizeUtlsFingerprint(node.fingerprint),
-                                        )
-                                    addedForFeed++
-                                }
-                                if (addedForFeed >= perFeedCap || candidates.size >= 96) break
-                            }
+                val candidateLimit = 1200
+                var feedIndex = 0
+                while (candidates.size < candidateLimit) {
+                    var progressed = false
+                    for (list in perSourceLists) {
+                        val node = list.getOrNull(feedIndex) ?: continue
+                        progressed = true
+                        if (seenHostPort.add("${node.server.lowercase()}:${node.port}")) {
+                            candidates += node
+                            if (candidates.size >= candidateLimit) break
                         }
-                    }.onFailure { log("feed fetch failed ($feedId: ${it.javaClass.simpleName})") }
+                    }
+                    if (!progressed) break
+                    feedIndex++
                 }
                 if (candidates.isEmpty()) return@withContext emptyList<Pair<CustomServerNode, ServerProbeStatus>>()
-                val sem = kotlinx.coroutines.sync.Semaphore(16)
+                val sem = kotlinx.coroutines.sync.Semaphore(40)
                 coroutineScope {
                     val alive =
                         candidates
-                            .take(96)
                             .map { node ->
                                 async {
                                     sem.acquire()
                                     try {
-                                        val st = probeCustomServer(node, 1800)
+                                        val st = probeCustomServer(node, 1100)
                                         if (st.reachable) {
                                             val scored =
                                                 node.copy(
@@ -2460,7 +2828,11 @@ class RoadShieldRepository(
                                 }
                             }.awaitAll()
                             .filterNotNull()
-                            .sortedWith(compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> { it.first.qualityScore }.thenBy { it.second.latencyMs })
+                            .sortedWith(
+                                compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> {
+                                    it.first.qualityScore
+                                }.thenBy { it.second.latencyMs },
+                            )
                     val limit = maxKeep.coerceIn(1, 20)
                     val selected = mutableListOf<Pair<CustomServerNode, ServerProbeStatus>>()
                     val bucketCounts = mutableMapOf<String, Int>()
@@ -2484,7 +2856,11 @@ class RoadShieldRepository(
                         if (selected.size >= limit) break
                         selected += pair
                     }
-                    selected.sortedWith(compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> { it.first.qualityScore }.thenBy { it.second.latencyMs })
+                    selected.sortedWith(
+                        compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> {
+                            it.first.qualityScore
+                        }.thenBy { it.second.latencyMs },
+                    )
                 }
             }
 
@@ -2496,7 +2872,9 @@ class RoadShieldRepository(
         val newPings = outcome.associate { it.first.outboundTag to it.second }
         _serverPings.value = _serverPings.value + newPings
         val best = outcome.first()
-        updateProfile("Отобрано серверов: ${newNodes.size} (авто urltest, лучший: ${best.first.name}, ${best.second.latencyMs} мс)") { prev ->
+        updateProfile(
+            "Отобрано серверов: ${newNodes.size} (авто urltest, лучший: ${best.first.name}, ${best.second.latencyMs} мс)",
+        ) { prev ->
             val pinned = prev.customServers.filter { it.pinned }
             val merged = mutableListOf<CustomServerNode>()
             merged.addAll(pinned)
@@ -2526,7 +2904,10 @@ class RoadShieldRepository(
     private suspend fun quickProbeTunnelInternal() {
         val current = _profile.value
         if (current.routingMode == RoutingMode.DNS_ONLY) {
-            val host = current.smartDns.dohHost.ifBlank { "tls://dns.malw.link:853" }.trim()
+            val host =
+                current.smartDns.dohHost
+                    .ifBlank { "tls://dns.malw.link:853" }
+                    .trim()
             val result =
                 withContext(Dispatchers.IO) {
                     val status =
@@ -2568,9 +2949,11 @@ class RoadShieldRepository(
                             .proxy(proxy)
                             .proxyAuthenticator { _, response ->
                                 val cred = okhttp3.Credentials.basic(current.hotspot.username, current.hotspot.password)
-                                response.request.newBuilder().header("Proxy-Authorization", cred).build()
-                            }
-                            .connectTimeout(3, TimeUnit.SECONDS)
+                                response.request
+                                    .newBuilder()
+                                    .header("Proxy-Authorization", cred)
+                                    .build()
+                            }.connectTimeout(3, TimeUnit.SECONDS)
                             .readTimeout(6, TimeUnit.SECONDS)
                             .build()
                     val req = Request.Builder().url("https://api.ipify.org?format=json").build()
@@ -2616,41 +2999,42 @@ class RoadShieldRepository(
                                 .build()
                         val pingMap = mutableMapOf<String, ServerProbeStatus>()
                         val nodes =
-                            current.customServers.map { node ->
-                                val tagEnc = java.net.URLEncoder.encode(node.outboundTag, "UTF-8")
-                                val req =
-                                    Request
-                                        .Builder()
-                                        .url("http://127.0.0.1:9090/proxies/$tagEnc/delay?timeout=5000&url=https://huggingface.co/")
-                                        .header("Authorization", "Bearer ${current.clashApiSecret}")
-                                        .build()
-                                val delayMs =
-                                    runCatching {
-                                        client.newCall(req).execute().use { resp ->
-                                            if (!resp.isSuccessful) return@use -1L
-                                            val body = resp.body?.string().orEmpty()
-                                            json.parseToJsonElement(body).let { el ->
-                                                (el as? kotlinx.serialization.json.JsonObject)
-                                                    ?.get("delay")
-                                                    ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() }
-                                                    ?: -1L
+                            current.customServers
+                                .map { node ->
+                                    val tagEnc = java.net.URLEncoder.encode(node.outboundTag, "UTF-8")
+                                    val req =
+                                        Request
+                                            .Builder()
+                                            .url("http://127.0.0.1:9090/proxies/$tagEnc/delay?timeout=5000&url=https://huggingface.co/")
+                                            .header("Authorization", "Bearer ${current.clashApiSecret}")
+                                            .build()
+                                    val delayMs =
+                                        runCatching {
+                                            client.newCall(req).execute().use { resp ->
+                                                if (!resp.isSuccessful) return@use -1L
+                                                val body = resp.body?.string().orEmpty()
+                                                json.parseToJsonElement(body).let { el ->
+                                                    (el as? kotlinx.serialization.json.JsonObject)
+                                                        ?.get("delay")
+                                                        ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() }
+                                                        ?: -1L
+                                                }
                                             }
-                                        }
-                                    }.getOrDefault(-1L)
-                                val ok = delayMs > 0
-                                pingMap[node.outboundTag] =
-                                    ServerProbeStatus(
-                                        tag = node.outboundTag,
-                                        reachable = ok,
-                                        latencyMs = delayMs,
-                                        detail = if (ok) "HF $delayMs мс" else "недоступен",
+                                        }.getOrDefault(-1L)
+                                    val ok = delayMs > 0
+                                    pingMap[node.outboundTag] =
+                                        ServerProbeStatus(
+                                            tag = node.outboundTag,
+                                            reachable = ok,
+                                            latencyMs = delayMs,
+                                            detail = if (ok) "HF $delayMs мс" else "недоступен",
+                                        )
+                                    node.copy(
+                                        lastLatencyMs = delayMs,
+                                        verifiedHf = ok,
+                                        qualityScore = ServerQualityScorer.score(node.copy(verifiedHf = ok), delayMs),
                                     )
-                                node.copy(
-                                    lastLatencyMs = delayMs,
-                                    verifiedHf = ok,
-                                    qualityScore = ServerQualityScorer.score(node.copy(verifiedHf = ok), delayMs),
-                                )
-                            }.sortedWith(compareByDescending<CustomServerNode> { it.verifiedHf }.thenByDescending { it.qualityScore })
+                                }.sortedWith(compareByDescending<CustomServerNode> { it.verifiedHf }.thenByDescending { it.qualityScore })
                         nodes to pingMap
                     }
                 _serverPings.value = _serverPings.value + updated.second
@@ -2710,8 +3094,12 @@ class RoadShieldRepository(
                         val proxyClient =
                             OkHttpClient
                                 .Builder()
-                                .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current))))
-                                .proxyAuthenticator { _, response ->
+                                .proxy(
+                                    java.net.Proxy(
+                                        java.net.Proxy.Type.HTTP,
+                                        java.net.InetSocketAddress("127.0.0.1", activeProxyPort(current)),
+                                    ),
+                                ).proxyAuthenticator { _, response ->
                                     response.request
                                         .newBuilder()
                                         .header(
@@ -2725,29 +3113,37 @@ class RoadShieldRepository(
                         val probeUrl = java.net.URLEncoder.encode("https://detectportal.firefox.com/canonical.html", "UTF-8")
                         val alive =
                             coroutineScope {
-                                nodes.take(12).map { node ->
-                                    async {
-                                        val encoded = java.net.URLEncoder.encode(node.outboundTag, "UTF-8")
-                                        val req =
-                                            Request
-                                                .Builder()
-                                                .url("http://127.0.0.1:9090/proxies/$encoded/delay?timeout=3500&url=$probeUrl")
-                                                .header("Authorization", "Bearer $secret")
-                                                .build()
-                                        val delayMs =
-                                            runCatching {
-                                                clashClient.newCall(req).execute().use { resp ->
-                                                    if (!resp.isSuccessful) return@use -1L
-                                                    val body = resp.body?.string().orEmpty()
-                                                    (json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject)
-                                                        ?.get("delay")
-                                                        ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull() }
-                                                        ?: -1L
-                                                }
-                                            }.getOrDefault(-1L)
-                                        if (delayMs > 0) node to delayMs else null
-                                    }
-                                }.awaitAll().filterNotNull().sortedBy { it.second }
+                                nodes
+                                    .take(12)
+                                    .map { node ->
+                                        async {
+                                            val encoded = java.net.URLEncoder.encode(node.outboundTag, "UTF-8")
+                                            val req =
+                                                Request
+                                                    .Builder()
+                                                    .url("http://127.0.0.1:9090/proxies/$encoded/delay?timeout=3500&url=$probeUrl")
+                                                    .header("Authorization", "Bearer $secret")
+                                                    .build()
+                                            val delayMs =
+                                                runCatching {
+                                                    clashClient.newCall(req).execute().use { resp ->
+                                                        if (!resp.isSuccessful) return@use -1L
+                                                        val body = resp.body?.string().orEmpty()
+                                                        (json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject)
+                                                            ?.get("delay")
+                                                            ?.let {
+                                                                (it as? kotlinx.serialization.json.JsonPrimitive)
+                                                                    ?.content
+                                                                    ?.toLongOrNull()
+                                                            }
+                                                            ?: -1L
+                                                    }
+                                                }.getOrDefault(-1L)
+                                            if (delayMs > 0) node to delayMs else null
+                                        }
+                                    }.awaitAll()
+                                    .filterNotNull()
+                                    .sortedBy { it.second }
                             }
                         if (alive.isEmpty()) return@withContext null
                         val candidates = alive.take(4)
@@ -2817,8 +3213,13 @@ class RoadShieldRepository(
                     host = node.server,
                     port = node.port,
                     sni = node.sni.ifBlank { node.wsHost.ifBlank { node.server } },
-                    timeoutMs = timeoutMs.coerceAtLeast(2200),
+                    timeoutMs = timeoutMs,
                 ).copy(tag = node.outboundTag)
+            // Reality servers only complete authenticated Reality handshakes; an unauthenticated
+            // TLS probe is forwarded to the SNI decoy and often times out. TCP accept is the best
+            // pre-connect signal; real delay is measured through the running Clash API later.
+            ServerProtocol.VLESS_REALITY ->
+                probeTcpHost(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
             else -> probeTcpHost(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
         }
 
@@ -2831,10 +3232,11 @@ class RoadShieldRepository(
     ): ServerProbeStatus {
         val started = System.nanoTime()
         return try {
-            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            val factory = probeTlsContext.socketFactory
+            val bound = timeoutMs.coerceIn(500, 3500)
             java.net.Socket().use { raw ->
-                raw.connect(java.net.InetSocketAddress(host, port), timeoutMs.coerceIn(500, 3500))
-                raw.soTimeout = timeoutMs.coerceIn(500, 3500)
+                raw.connect(java.net.InetSocketAddress(host, port), bound)
+                raw.soTimeout = bound
                 (factory.createSocket(raw, sni, port, true) as javax.net.ssl.SSLSocket).use { ssl ->
                     val params = ssl.sslParameters
                     runCatching { params.serverNames = listOf(javax.net.ssl.SNIHostName(sni)) }
@@ -2844,6 +3246,8 @@ class RoadShieldRepository(
                     ServerProbeStatus(tag = "$host:$port", reachable = true, latencyMs = latency, detail = "$latency мс (TLS)")
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {
             ServerProbeStatus(tag = "$host:$port", reachable = false, latencyMs = -1L, detail = "TLS ошибка")
         }
@@ -2905,7 +3309,7 @@ class RoadShieldRepository(
                 socket.connect(InetSocketAddress(host, port), timeoutMs.coerceIn(300, 4000))
             }
             val rtt = (System.nanoTime() - started) / 1_000_000
-            ServerProbeStatus(tag = "$host:$port", reachable = true, latencyMs = rtt, detail = "${rtt} мс")
+            ServerProbeStatus(tag = "$host:$port", reachable = true, latencyMs = rtt, detail = "$rtt мс")
         } catch (err: Exception) {
             ServerProbeStatus(tag = "$host:$port", reachable = false, latencyMs = -1L, detail = err.javaClass.simpleName)
         }
@@ -2938,7 +3342,13 @@ class RoadShieldRepository(
                 ServiceGroup.TELEGRAM -> setOf(OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.PRIMARY_AUTO)
                 ServiceGroup.CLAUDE -> setOf(OutboundChannel.WORKER, OutboundChannel.WARP)
                 ServiceGroup.AI_GENERAL -> setOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER)
-                ServiceGroup.HUGGINGFACE -> setOf(OutboundChannel.PRIMARY_AUTO, OutboundChannel.WARP, OutboundChannel.WORKER, OutboundChannel.DIRECT)
+                ServiceGroup.HUGGINGFACE ->
+                    setOf(
+                        OutboundChannel.PRIMARY_AUTO,
+                        OutboundChannel.WARP,
+                        OutboundChannel.WORKER,
+                        OutboundChannel.DIRECT,
+                    )
                 ServiceGroup.YOUTUBE -> setOf(OutboundChannel.WARP, OutboundChannel.DIRECT)
             }
         if (channel !in allowed) {

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-26",
+  "generatedAt": "2026-12-31",
   "source": "https://github.com/SagerNet/sing-geosite (rule-set branch)",
   "artifacts": [
     {
@@ -58,6 +58,249 @@
       "size": 8252
     },
     {
+      "tag": "rs-geoip-ae",
+      "fileName": "rs-geoip-ae.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ae.srs"
+      ],
+      "sha256": "88d472f81f86f6c6e36702f5c7f4cc39b959749e907fe2750207d3548ac02418",
+      "size": 10679
+    },
+    {
+      "tag": "rs-geoip-at",
+      "fileName": "rs-geoip-at.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-at.srs"
+      ],
+      "sha256": "85e709c042afcfc7ebfd4f6ac242377d766445b1c2114233d27c922c5c0e663d",
+      "size": 14334
+    },
+    {
+      "tag": "rs-geoip-au",
+      "fileName": "rs-geoip-au.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-au.srs"
+      ],
+      "sha256": "a04dc38e81c9f49b2a4e5b01f41d29901fd463ecf815aced943dded0e813dc42",
+      "size": 37043
+    },
+    {
+      "tag": "rs-geoip-be",
+      "fileName": "rs-geoip-be.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-be.srs"
+      ],
+      "sha256": "420ed8200b134ada639bb0dc59f4e01a7e72a38aaa0269fbbd8e11739f52bc4e",
+      "size": 7649
+    },
+    {
+      "tag": "rs-geoip-br",
+      "fileName": "rs-geoip-br.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-br.srs"
+      ],
+      "sha256": "29590c1f71f434a697e35a7a04c7124324a4b402cf5cec6148abcc492dbf93a0",
+      "size": 61829
+    },
+    {
+      "tag": "rs-geoip-ca",
+      "fileName": "rs-geoip-ca.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ca.srs"
+      ],
+      "sha256": "9d74533c973d4a9c34c08019637342d050b0d2c01afb71e9f3f9966a5105f53d",
+      "size": 32823
+    },
+    {
+      "tag": "rs-geoip-ch",
+      "fileName": "rs-geoip-ch.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ch.srs"
+      ],
+      "sha256": "0c5db6ed70225cec26e0cfa88165d27297cfda2647ca435fc7474691956864f7",
+      "size": 19123
+    },
+    {
+      "tag": "rs-geoip-cz",
+      "fileName": "rs-geoip-cz.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cz.srs"
+      ],
+      "sha256": "78e85747de051b79cd5bebd35cd10de02bb66a185396950a5fbeb9294764abe4",
+      "size": 13265
+    },
+    {
+      "tag": "rs-geoip-de",
+      "fileName": "rs-geoip-de.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-de.srs"
+      ],
+      "sha256": "e2de9a1b0e0e8af1e697fac126a6d212e30469a53873c452c19a61e6de3651ac",
+      "size": 58842
+    },
+    {
+      "tag": "rs-geoip-dk",
+      "fileName": "rs-geoip-dk.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-dk.srs"
+      ],
+      "sha256": "73bfebbc85e0c479d5caf8b796cabe34bd7246f9830b19f181a0063ea6370b79",
+      "size": 9820
+    },
+    {
+      "tag": "rs-geoip-ee",
+      "fileName": "rs-geoip-ee.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ee.srs"
+      ],
+      "sha256": "25ed245961a84e2d526eee9202bb7d739f69557eee7b0de49b9c0a2c64a3ad75",
+      "size": 4240
+    },
+    {
+      "tag": "rs-geoip-es",
+      "fileName": "rs-geoip-es.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-es.srs"
+      ],
+      "sha256": "3b6b5e43ba1595553cdfb5e9c8da4c14d9ae19bff6a41c7b7082475404570285",
+      "size": 24227
+    },
+    {
+      "tag": "rs-geoip-fi",
+      "fileName": "rs-geoip-fi.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-fi.srs"
+      ],
+      "sha256": "3a25906b2467147a7e7ed7d0f74ba1294e02a69e98f0fe16237db755783def39",
+      "size": 7659
+    },
+    {
+      "tag": "rs-geoip-fr",
+      "fileName": "rs-geoip-fr.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-fr.srs"
+      ],
+      "sha256": "cb80ca45d61e20c55075a424ccc94b03edfa0dfbba679be1c134c6ee288fa496",
+      "size": 30797
+    },
+    {
+      "tag": "rs-geoip-gb",
+      "fileName": "rs-geoip-gb.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-gb.srs"
+      ],
+      "sha256": "3472c2da3658fe6b1e67b164cc39e75f741a745975152c33df33e3f8fc9cc7b6",
+      "size": 50607
+    },
+    {
+      "tag": "rs-geoip-hk",
+      "fileName": "rs-geoip-hk.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-hk.srs"
+      ],
+      "sha256": "16d5e295274367f52c9a0ebe24436073bd49f5205dd42b7ec9a8ea5fd301d8ad",
+      "size": 21642
+    },
+    {
+      "tag": "rs-geoip-il",
+      "fileName": "rs-geoip-il.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-il.srs"
+      ],
+      "sha256": "6f9293a08b7804d9dd33c1220b067b485a4ca085aa12a8082e514f1994ea3107",
+      "size": 5631
+    },
+    {
+      "tag": "rs-geoip-in",
+      "fileName": "rs-geoip-in.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-in.srs"
+      ],
+      "sha256": "9c44fa875e0e8211f0957107911c4bd24776554e4d355214cda25f10de392df1",
+      "size": 47826
+    },
+    {
+      "tag": "rs-geoip-it",
+      "fileName": "rs-geoip-it.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-it.srs"
+      ],
+      "sha256": "69d158d1b1eaebca48ff19a35413fdb312fd15e8228e643301055d0693e9454a",
+      "size": 25103
+    },
+    {
+      "tag": "rs-geoip-jp",
+      "fileName": "rs-geoip-jp.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-jp.srs"
+      ],
+      "sha256": "07d145dd77eac1cb2318ff50f4fc7e4b0c634613dd6e40ddd4b2fe9523fff791",
+      "size": 18431
+    },
+    {
+      "tag": "rs-geoip-kr",
+      "fileName": "rs-geoip-kr.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-kr.srs"
+      ],
+      "sha256": "88a1b7a83b32b9682384695c4881e2ebfdac61a4935fa6444f222b1edc29be38",
+      "size": 6146
+    },
+    {
+      "tag": "rs-geoip-lt",
+      "fileName": "rs-geoip-lt.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-lt.srs"
+      ],
+      "sha256": "d9afeb7ce28e678d54c8dd9b72f70ee70ffa79a5bdb08fda7a7b5a716dc59284",
+      "size": 8045
+    },
+    {
+      "tag": "rs-geoip-lv",
+      "fileName": "rs-geoip-lv.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-lv.srs"
+      ],
+      "sha256": "26c8e7ee5f94f1548de9b203b46447410144387c7ddeff98d3edee209dbe0cf6",
+      "size": 3449
+    },
+    {
+      "tag": "rs-geoip-nl",
+      "fileName": "rs-geoip-nl.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-nl.srs"
+      ],
+      "sha256": "6f6f10323079a84e499129c11a6ecbffa629efa16167a0090057410145683e1c",
+      "size": 40134
+    },
+    {
+      "tag": "rs-geoip-no",
+      "fileName": "rs-geoip-no.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-no.srs"
+      ],
+      "sha256": "bad0d395280187aba2ae536a8ae7735a7b263dec5daddae239728dc8c6692fd9",
+      "size": 10325
+    },
+    {
+      "tag": "rs-geoip-pl",
+      "fileName": "rs-geoip-pl.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-pl.srs"
+      ],
+      "sha256": "91f79a55ef5dc5d7f33419e23ac2d00adbe47ed390a4d59e2716108071c1c7ae",
+      "size": 26803
+    },
+    {
+      "tag": "rs-geoip-ro",
+      "fileName": "rs-geoip-ro.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ro.srs"
+      ],
+      "sha256": "146f88f1eb432450f2cc3e65f48640d7488f45ae4bdb345dcfc12e42f4d90561",
+      "size": 13056
+    },
+    {
       "tag": "rs-geoip-ru",
       "fileName": "rs-geoip-ru.srs",
       "urls": [
@@ -65,6 +308,51 @@
       ],
       "sha256": "77bc1d9328af24e5e79cac3e0c6e6964695a7049c4d65e4beea858f0845595eb",
       "size": 51341
+    },
+    {
+      "tag": "rs-geoip-se",
+      "fileName": "rs-geoip-se.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-se.srs"
+      ],
+      "sha256": "0af57877d4c103030f454d2e9fe9abe40576790e8ce5c37c53046a20f210a769",
+      "size": 16900
+    },
+    {
+      "tag": "rs-geoip-sg",
+      "fileName": "rs-geoip-sg.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-sg.srs"
+      ],
+      "sha256": "474a514985c6c80f75bcdab25bd6f27185f7d40f3f4e87777dba171aea8155af",
+      "size": 12285
+    },
+    {
+      "tag": "rs-geoip-tr",
+      "fileName": "rs-geoip-tr.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-tr.srs"
+      ],
+      "sha256": "763647eafacb81498c4a4d858fce348603018b478ed9cd7666b17003ceb50c09",
+      "size": 13330
+    },
+    {
+      "tag": "rs-geoip-ua",
+      "fileName": "rs-geoip-ua.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ua.srs"
+      ],
+      "sha256": "1b10398961592ee5fb89cc2e8330a822d5a6fee52ba36eef165b89133719b4a7",
+      "size": 17774
+    },
+    {
+      "tag": "rs-geoip-us",
+      "fileName": "rs-geoip-us.srs",
+      "urls": [
+        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-us.srs"
+      ],
+      "sha256": "b0ac12d2f0899f93f68b4a6e119fb97d1fdf3e50a05c92e1a96e07d239d5efcf",
+      "size": 147309
     }
   ]
 }

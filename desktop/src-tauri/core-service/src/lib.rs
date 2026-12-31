@@ -497,72 +497,89 @@ impl TunnelHost {
             return serde_json::json!({"status": "error", "message": "failed to write runtime config"});
         }
         let logs_ref = Arc::clone(&state.logs);
-        if let Ok(mut guard) = logs_ref.lock() {
-            guard.clear();
-        }
-        match Command::new(&self.sing_box)
-            .arg("run")
-            .arg("-D")
-            .arg(&self.workdir)
-            .arg("-c")
-            .arg(&run_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                if let Some(stdout) = child.stdout.take() {
-                    let logs_out = Arc::clone(&logs_ref);
-                    std::thread::spawn(move || {
-                        let reader = BufReader::new(stdout);
-                        for line in reader.lines().map_while(Result::ok) {
-                            push_log(&logs_out, line);
+        let mut last_conflict = String::new();
+        for attempt in 0..2u8 {
+            if let Ok(mut guard) = logs_ref.lock() {
+                guard.clear();
+            }
+            let child_result = Command::new(&self.sing_box)
+                .arg("run")
+                .arg("-D")
+                .arg(&self.workdir)
+                .arg("-c")
+                .arg(&run_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            match child_result {
+                Ok(mut child) => {
+                    if let Some(stdout) = child.stdout.take() {
+                        let logs_out = Arc::clone(&logs_ref);
+                        std::thread::spawn(move || {
+                            let reader = BufReader::new(stdout);
+                            for line in reader.lines().map_while(Result::ok) {
+                                push_log(&logs_out, line);
+                            }
+                        });
+                    }
+                    if let Some(stderr) = child.stderr.take() {
+                        let logs_err = Arc::clone(&logs_ref);
+                        std::thread::spawn(move || {
+                            let reader = BufReader::new(stderr);
+                            for line in reader.lines().map_while(Result::ok) {
+                                push_log(&logs_err, line);
+                            }
+                        });
+                    }
+                    // Detect immediate sing-box startup failures instead of reporting false success.
+                    std::thread::sleep(Duration::from_millis(450));
+                    if let Ok(Some(exit_status)) = child.try_wait() {
+                        let tail: Vec<String> = logs_ref
+                            .lock()
+                            .map(|g| g.iter().rev().take(6).rev().cloned().collect())
+                            .unwrap_or_default();
+                        let detail = if tail.is_empty() {
+                            format!("exit code {:?}", exit_status.code())
+                        } else {
+                            tail.join(" | ")
+                        };
+                        // A stale wintun adapter from a previous crashed run can block creation
+                        // ("file already exists" / "open existing adapter"); retry once.
+                        let adapter_conflict = detail.contains("file already exists")
+                            || detail.contains("open existing adapter");
+                        if attempt == 0 && adapter_conflict {
+                            last_conflict = detail;
+                            std::thread::sleep(Duration::from_millis(900));
+                            continue;
                         }
-                    });
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let logs_err = Arc::clone(&logs_ref);
+                        let _ = std::fs::remove_file(&run_path);
+                        return serde_json::json!({
+                            "status": "error",
+                            "message": format!("sing-box завершился с ошибкой: {detail}"),
+                        });
+                    }
+                    let pid = child.id();
+                    state.child = Some((child, Instant::now()));
+                    state.run_config = Some(run_path.clone());
+                    let cleanup_path = run_path;
                     std::thread::spawn(move || {
-                        let reader = BufReader::new(stderr);
-                        for line in reader.lines().map_while(Result::ok) {
-                            push_log(&logs_err, line);
-                        }
+                        std::thread::sleep(Duration::from_secs(2));
+                        let _ = std::fs::remove_file(&cleanup_path);
                     });
+                    return serde_json::json!({"status": "ok", "running": true, "pid": pid});
                 }
-                // Detect immediate sing-box startup failures instead of reporting false success.
-                std::thread::sleep(Duration::from_millis(450));
-                if let Ok(Some(exit_status)) = child.try_wait() {
+                Err(_) => {
                     let _ = std::fs::remove_file(&run_path);
-                    let tail: Vec<String> = logs_ref
-                        .lock()
-                        .map(|g| g.iter().rev().take(6).rev().cloned().collect())
-                        .unwrap_or_default();
-                    let detail = if tail.is_empty() {
-                        format!("exit code {:?}", exit_status.code())
-                    } else {
-                        tail.join(" | ")
-                    };
-                    return serde_json::json!({
-                        "status": "error",
-                        "message": format!("sing-box завершился с ошибкой: {detail}"),
-                    });
+                    return serde_json::json!({"status": "error", "message": "sing-box spawn failed"});
                 }
-                let pid = child.id();
-                state.child = Some((child, Instant::now()));
-                state.run_config = Some(run_path.clone());
-                let cleanup_path = run_path;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(2));
-                    let _ = std::fs::remove_file(&cleanup_path);
-                });
-                serde_json::json!({"status": "ok", "running": true, "pid": pid})
-            }
-            Err(_) => {
-                let _ = std::fs::remove_file(&run_path);
-                serde_json::json!({"status": "error", "message": "sing-box spawn failed"})
             }
         }
+        let _ = std::fs::remove_file(&run_path);
+        serde_json::json!({
+            "status": "error",
+            "message": format!("sing-box завершился с ошибкой: {last_conflict}"),
+        })
     }
 
     fn stop_json(&self) -> serde_json::Value {

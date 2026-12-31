@@ -84,7 +84,7 @@ object ServerUriParser {
             require(transportType.isEmpty() || transportType == "tcp" || transportType == "raw" || isGrpc) {
                 "Unsupported VLESS Reality transport: $transportType"
             }
-            val publicKey = params["pbk"].orEmpty().trim()
+            val publicKey = normalizeRealityPublicKey(params["pbk"].orEmpty())
             require(publicKey.isNotEmpty()) { "VLESS Reality public key (pbk) is missing" }
             val grpcService =
                 if (isGrpc) {
@@ -125,7 +125,7 @@ object ServerUriParser {
                 uuidOrPassword = uuid,
                 sni = sni,
                 fingerprint = fp,
-                wsPath = if (wsPath.startsWith("/")) wsPath else "/$wsPath",
+                wsPath = sanitizeWsPath(wsPath),
                 wsHost = wsHost,
                 httpUpgrade = isHttpUpgrade,
             )
@@ -197,7 +197,12 @@ object ServerUriParser {
         val port = if (uri.port > 0) uri.port else 443
         val params = parseQuery(uri.rawQuery)
         val sni = params["sni"].orEmpty().ifBlank { params["peer"].orEmpty() }.ifBlank { host }
-        val wsPath = if (params["type"].equals("ws", ignoreCase = true)) params["path"].orEmpty().ifBlank { "/" } else ""
+        val wsPath =
+            if (params["type"].equals("ws", ignoreCase = true)) {
+                sanitizeWsPath(params["path"].orEmpty().ifBlank { "/" })
+            } else {
+                ""
+            }
         val wsHost = params["host"].orEmpty()
         val name = fragmentName(uri, "Trojan $host")
         val id = stableId("trojan", "$host:$port:$name:$wsPath")
@@ -366,7 +371,14 @@ object ServerUriParser {
             throw IllegalArgumentException("Plain web URL rejected; use http-proxy://, https-proxy:// or include user:pass@")
         }
         val host = stripBrackets(requireHost(uri))
-        val port = if (uri.port > 0) uri.port else if (isTls) 443 else 8080
+        val port =
+            if (uri.port > 0) {
+                uri.port
+            } else if (isTls) {
+                443
+            } else {
+                8080
+            }
         val creds = if (rawUser.isBlank()) "" else decode(rawUser).trim()
         val name = fragmentName(uri, "${if (isTls) "HTTPS" else "HTTP"} $host")
         val id = stableId("http", "$host:$port:$name")
@@ -469,7 +481,13 @@ object ServerUriParser {
         }.getOrDefault(value)
 
     private fun decodeBase64Flexible(raw: String): String? {
-        val normalized = raw.trim().replace("\n", "").replace("\r", "").replace('-', '+').replace('_', '/')
+        val normalized =
+            raw
+                .trim()
+                .replace("\n", "")
+                .replace("\r", "")
+                .replace('-', '+')
+                .replace('_', '/')
         if (normalized.isEmpty()) return null
         val padded = normalized + "=".repeat((4 - normalized.length % 4) % 4)
         return runCatching {
@@ -478,7 +496,12 @@ object ServerUriParser {
     }
 
     fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
-        val h = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
+        val h =
+            rawHost
+                .trim()
+                .lowercase()
+                .removePrefix("[")
+                .removeSuffix("]")
         if (h.isEmpty() || h == "localhost" || h.endsWith(".local")) return true
         if (h == "::1" || h == "::") return true
         val parts = h.split('.')
@@ -609,5 +632,12 @@ object ServerUriParser {
             ServerProtocol.SSH -> "ssh://${node.uuidOrPassword}@$host:${node.port}#$frag"
             ServerProtocol.WIREGUARD -> "${node.server}:${node.port}"
         }
+    }
+
+    /** sing-box rejects WS paths with malformed percent escapes/whitespace; fall back to "/". */
+    private fun sanitizeWsPath(raw: String): String {
+        if (raw.isBlank()) return "/"
+        val path = if (raw.startsWith("/")) raw else "/$raw"
+        return if (isValidWsPath(path)) path else "/"
     }
 }

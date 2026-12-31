@@ -4,6 +4,7 @@ import type {
   ClaudeSafety,
   CleanCatalog,
   HealthItem,
+  MeshOverview,
   ProfileForm,
   QuickProbeResult,
   ServerPing,
@@ -12,12 +13,13 @@ import type {
   TunnelStatus,
   WatchdogStatus,
 } from "../types";
-import { customTag, formatRate, formatTimer, protocolBadge, regionFlag, SCENARIOS, tierForScore } from "../utils";
+import { customTag, describeMeshPath, formatRate, formatTimer, protocolBadge, regionFlag, SCENARIOS, tierForScore } from "../utils";
 import { SpeedSparkline } from "./SpeedSparkline";
 
 export function HomeTab(props: {
   status: TunnelStatus;
   profile: ProfileForm;
+  meshOverview: MeshOverview | null;
   busy: boolean;
   speedUp: number;
   speedDown: number;
@@ -52,6 +54,7 @@ export function HomeTab(props: {
   const {
     status,
     profile,
+    meshOverview,
     busy,
     speedUp,
     speedDown,
@@ -72,6 +75,46 @@ export function HomeTab(props: {
   const greenCount = health.filter((h) => h.status === "GREEN").length;
   const tunnelHealthy = status.running && (quickProbe ? quickProbe.ok : greenCount > 0 ? true : null);
   const tunnelFailed = status.running && !probing && ((quickProbe && !quickProbe.ok) || (health.length > 0 && greenCount === 0));
+  const hasClashData = Boolean(
+    clashProxies.primary_now ||
+      clashProxies.non_worker_now ||
+      clashProxies.mesh_auto_now ||
+      clashProxies.mesh_group_now ||
+      clashProxies.mesh_path_now ||
+      clashProxies.claude_now,
+  );
+  const meshActive = status.running && Boolean(profile.mesh?.enabled) && Boolean(clashProxies.mesh_auto_now);
+  const meshLoading = status.running && Boolean(profile.mesh?.enabled) && !meshActive && !hasClashData;
+  const activeMeshPath = meshActive
+    ? describeMeshPath(clashProxies.mesh_path_now || clashProxies.mesh_auto_now, profile, meshOverview?.plan ?? null)
+    : null;
+  const modeSummary = !status.running
+    ? "Туннель не запущен · нажмите СТАРТ"
+    : meshActive
+      ? `MeshVPN активен${activeMeshPath ? ` · ${activeMeshPath.label}` : ""}${activeMeshPath?.countryCode ? ` (${activeMeshPath.countryCode})` : ""}`
+      : meshLoading
+        ? "Определение топологии…"
+        : profile.mesh?.enabled
+          ? "Mesh включён, но туннель запущен без mesh-групп — нажмите СТОП и СТАРТ"
+          : `VPN (один узел) · ${clashProxies.primary_now || status.active_channel}`;
+  const modeTone = !status.running
+    ? "border-rs-border bg-rs-elevated text-rs-muted"
+    : meshActive
+      ? "border-rs-green/40 bg-rs-green/15 text-rs-green"
+      : meshLoading
+        ? "border-rs-border bg-rs-elevated text-rs-muted"
+        : profile.mesh?.enabled
+          ? "border-rs-yellow/40 bg-rs-yellow/15 text-rs-yellow"
+          : "border-rs-accent/40 bg-rs-accent/15 text-rs-accent";
+  const modeDot = !status.running
+    ? "bg-rs-muted"
+    : meshActive
+      ? "bg-rs-green"
+      : meshLoading
+        ? "bg-rs-muted"
+        : profile.mesh?.enabled
+          ? "bg-rs-yellow"
+          : "bg-rs-accent";
 
   return (
     <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
@@ -152,6 +195,16 @@ export function HomeTab(props: {
                     ? `Авто urltest (${profile.custom_servers.length} узлов)`
                     : `Выбран: ${profile.preferred_server_tag}`}
             </p>
+            <div
+              className={`mt-2 inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold ${modeTone}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${modeDot}`} />
+              <span className="truncate" title={modeSummary}>
+                {modeSummary}
+              </span>
+            </div>
             {status.running && (
               <div className="mt-2 space-y-1">
                 <SpeedSparkline samples={speedHistory} />
@@ -175,22 +228,21 @@ export function HomeTab(props: {
               </div>
             )}
           </div>
-          <div className="flex w-full gap-1.5 pt-1">
+          <div className="flex w-full flex-wrap gap-1.5 pt-1">
             <button type="button" onClick={props.onFixConnection} disabled={busy} className="rs-btn flex-1">
               Починить
             </button>
-            {status.running ? (
-              <button type="button" onClick={props.onRetestUrltest} disabled={busy} className="rs-btn flex-1">
-                Сменить узел
-              </button>
-            ) : (
-              <button type="button" onClick={props.onRunHealth} disabled={busy} className="rs-btn flex-1">
-                Светофор
-              </button>
-            )}
+            <button type="button" onClick={props.onRunHealth} disabled={busy} className="rs-btn flex-1">
+              Светофор
+            </button>
             <button type="button" onClick={props.onRunAudit} disabled={busy} className="rs-btn flex-1">
               IP &amp; DNS
             </button>
+            {status.running && (
+              <button type="button" onClick={props.onRetestUrltest} disabled={busy} className="rs-btn flex-1">
+                Сменить узел
+              </button>
+            )}
             {status.running && (
               <button type="button" onClick={props.onRunSpeedtest} disabled={busy} className="rs-btn flex-1">
                 Скорость
@@ -207,6 +259,54 @@ export function HomeTab(props: {
         </section>
 
         <div className="flex flex-col gap-2.5">
+          <section className="rs-card flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-rs-text">Светофор сервисов</h2>
+              {health.length > 0 && (
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${greenCount >= 5 ? "bg-rs-green/15 text-rs-green" : "bg-rs-yellow/15 text-rs-yellow"}`}>
+                  {greenCount}/{health.length}
+                </span>
+              )}
+            </div>
+            {health.length === 0 ? (
+              <p className="text-[11px] text-rs-muted">
+                Нажмите «Светофор» для проверки Telegram, Gemini, Antigravity, ChatGPT, Claude, Hugging Face, Perplexity и Discord.
+              </p>
+            ) : (
+              <div className="grid grid-cols-2 gap-1.5">
+                {health.map((item) => {
+                  const color =
+                    item.status === "GREEN" ? "text-rs-green border-rs-green/25" : item.status === "YELLOW" ? "text-rs-yellow border-rs-yellow/25" : "text-rs-red border-rs-red/25";
+                  const dot = item.status === "GREEN" ? "bg-rs-green" : item.status === "YELLOW" ? "bg-rs-yellow" : "bg-rs-red";
+                  return (
+                    <div key={item.service} className={`flex items-center gap-1.5 rounded-xl border bg-rs-elevated/70 px-2 py-1.5 ${color}`}>
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[10px] font-semibold text-rs-text">{item.service}</p>
+                        <p className="font-mono text-[9px]">{item.latency_ms >= 0 ? `${item.latency_ms} мс` : "недост."}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {claude && (
+              <div className={`mt-1 flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[10px] ${claude.safe ? "bg-rs-green/10 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
+                <span>Claude Safety: {claude.safe ? "узел безопасен" : claude.warning ?? "риск для аккаунта"}</span>
+                {!claude.safe && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={props.onSwitchClaudeRoute}
+                    className="shrink-0 rounded bg-rs-red/25 px-2 py-0.5 text-[9px] font-semibold text-rs-text hover:bg-rs-red/40"
+                  >
+                    Сменить маршрут
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
           <section className="rs-card flex flex-col gap-1.5">
             <h2 className="text-xs font-semibold text-rs-text">Сценарии в 1 клик</h2>
             <div className="grid grid-cols-2 gap-1.5">
@@ -417,54 +517,6 @@ export function HomeTab(props: {
               Без Cloudflare
             </button>
           </div>
-        </section>
-
-        <section className="rs-card flex flex-col gap-1.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-rs-text">Светофор сервисов</h2>
-            {health.length > 0 && (
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${greenCount >= 5 ? "bg-rs-green/15 text-rs-green" : "bg-rs-yellow/15 text-rs-yellow"}`}>
-                {greenCount}/{health.length}
-              </span>
-            )}
-          </div>
-          {health.length === 0 ? (
-            <p className="text-[11px] text-rs-muted">
-              Нажмите «Светофор» для проверки Telegram, Gemini, Antigravity, ChatGPT, Claude, Hugging Face, Perplexity и Discord.
-            </p>
-          ) : (
-            <div className="grid grid-cols-2 gap-1.5">
-              {health.map((item) => {
-                const color =
-                  item.status === "GREEN" ? "text-rs-green border-rs-green/25" : item.status === "YELLOW" ? "text-rs-yellow border-rs-yellow/25" : "text-rs-red border-rs-red/25";
-                const dot = item.status === "GREEN" ? "bg-rs-green" : item.status === "YELLOW" ? "bg-rs-yellow" : "bg-rs-red";
-                return (
-                  <div key={item.service} className={`flex items-center gap-1.5 rounded-xl border bg-rs-elevated/70 px-2 py-1.5 ${color}`}>
-                    <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[10px] font-semibold text-rs-text">{item.service}</p>
-                      <p className="font-mono text-[9px]">{item.latency_ms >= 0 ? `${item.latency_ms} мс` : "недост."}</p>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {claude && (
-            <div className={`mt-1 flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[10px] ${claude.safe ? "bg-rs-green/10 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
-              <span>Claude Safety: {claude.safe ? "узел безопасен" : claude.warning ?? "риск для аккаунта"}</span>
-              {!claude.safe && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={props.onSwitchClaudeRoute}
-                  className="shrink-0 rounded bg-rs-red/25 px-2 py-0.5 text-[9px] font-semibold text-rs-text hover:bg-rs-red/40"
-                >
-                  Сменить маршрут
-                </button>
-              )}
-            </div>
-          )}
         </section>
       </div>
 

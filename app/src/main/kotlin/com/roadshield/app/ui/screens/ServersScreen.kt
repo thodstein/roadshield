@@ -82,25 +82,20 @@ fun ServersScreen(vm: RoadShieldViewModel) {
     var customSubUrl by remember { mutableStateOf("") }
     var dpiResistantOnly by remember { mutableStateOf(true) }
     var selectedFeeds by remember {
-        mutableStateOf(
-            setOf(
-                "subzio-trojan",
-                "flarefeed-trojan",
-                "flarefeed-ru",
-                "flarefeed-fastest",
-                "flarefeed-top500",
-                "aviamasters-verified",
-                "zieng-lite",
-                "subzio-hy2",
-            ),
-        )
+        mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
     }
     var showWorkerRelays by remember { mutableStateOf(false) }
     var showFeedPicker by remember { mutableStateOf(false) }
     var qrNode by remember { mutableStateOf<com.roadshield.core.network.model.CustomServerNode?>(null) }
     var showRelayWizard by remember { mutableStateOf(false) }
     var relayMode by remember { mutableStateOf("deno") }
-    var relayUuid by remember { mutableStateOf(java.util.UUID.randomUUID().toString()) }
+    var relayUuid by remember {
+        mutableStateOf(
+            java.util.UUID
+                .randomUUID()
+                .toString(),
+        )
+    }
     var relayHost by remember { mutableStateOf("") }
     var relayUser by remember { mutableStateOf("root") }
     var relayPass by remember { mutableStateOf("") }
@@ -267,7 +262,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                         if (p > 0) p else Long.MAX_VALUE
                                     }
                                 "score" -> list.sortedByDescending { it.qualityScore }
-                                else -> list.sortedWith(compareByDescending<com.roadshield.core.network.model.CustomServerNode> { it.pinned }.thenByDescending { it.qualityScore })
+                                else ->
+                                    list.sortedWith(
+                                        compareByDescending<com.roadshield.core.network.model.CustomServerNode> {
+                                            it.pinned
+                                        }.thenByDescending { it.qualityScore },
+                                    )
                             }
                         }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -317,11 +317,21 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                         }
                     val isSelected = profile.preferredServerTag == node.outboundTag
                     Surface(
-                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f) else MaterialTheme.colorScheme.surfaceVariant,
+                        color =
+                            if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(
+                                    alpha = 0.42f,
+                                )
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().clickable { vm.selectPreferredServer(node.outboundTag) },
                     ) {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Surface(color = tierColor.copy(alpha = 0.2f), shape = RoundedCornerShape(6.dp)) {
                                     Text(
@@ -348,7 +358,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 }
                                 if (node.region.isNotBlank()) {
                                     Spacer(Modifier.width(4.dp))
-                                    Text("${regionFlag(node.region)} ${node.region}", fontSize = 10.sp, color = RoadShieldMuted, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "${regionFlag(node.region)} ${node.region}",
+                                        fontSize = 10.sp,
+                                        color = RoadShieldMuted,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
                                 Spacer(Modifier.width(6.dp))
                                 Text(
@@ -360,7 +375,16 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                     modifier = Modifier.weight(1f),
                                 )
                                 if (latency >= 0) {
-                                    val lColor = if (latency < 150) RoadShieldGreen else if (latency < 300) RoadShieldYellow else RoadShieldRed
+                                    val lColor =
+                                        if (latency <
+                                            150
+                                        ) {
+                                            RoadShieldGreen
+                                        } else if (latency < 300) {
+                                            RoadShieldYellow
+                                        } else {
+                                            RoadShieldRed
+                                        }
                                     Text(
                                         "${latency}мс",
                                         fontSize = 10.sp,
@@ -423,7 +447,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 }
                                 Switch(checked = node.enabled, onCheckedChange = { vm.toggleCustomServer(node.id, it) })
                                 IconButton(onClick = { vm.removeCustomServer(node.id) }, modifier = Modifier.size(28.dp)) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = RoadShieldRed, modifier = Modifier.size(16.dp))
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Удалить",
+                                        tint = RoadShieldRed,
+                                        modifier = Modifier.size(16.dp),
+                                    )
                                 }
                             }
                         }
@@ -448,7 +477,14 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                     OutlinedButton(
                         onClick = {
                             val cm = context.getSystemService(android.content.ClipboardManager::class.java)
-                            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                            val pasted =
+                                cm
+                                    ?.primaryClip
+                                    ?.getItemAt(0)
+                                    ?.coerceToText(context)
+                                    ?.toString()
+                                    .orEmpty()
+                                    .trim()
                             if (pasted.isNotEmpty()) {
                                 uriInput = pasted
                                 vm.importServerUris(pasted)
@@ -506,7 +542,15 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            TextButton(onClick = { vm.discoverQualityServers(emptyList(), customSubUrl = savedUrl, dpiResistantOnly = dpiResistantOnly) }) {
+                            TextButton(
+                                onClick = {
+                                    vm.discoverQualityServers(
+                                        emptyList(),
+                                        customSubUrl = savedUrl,
+                                        dpiResistantOnly = dpiResistantOnly,
+                                    )
+                                },
+                            ) {
                                 Text("↻", fontSize = 12.sp)
                             }
                             TextButton(onClick = { vm.removeSubscriptionUrl(savedUrl) }) {
@@ -548,7 +592,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
         RsCard(modifier = Modifier.fillMaxWidth(), borderColor = RoadShieldAccent.copy(alpha = 0.35f)) {
             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Мастер личного релея (без Cloudflare)", fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        "Мастер личного релея (без Cloudflare)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f),
+                    )
                     TextButton(onClick = { showRelayWizard = !showRelayWizard }) {
                         Text(if (showRelayWizard) "Скрыть" else "Открыть", fontSize = 11.sp)
                     }
@@ -587,7 +636,12 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                     singleLine = true,
                                     modifier = Modifier.weight(1f),
                                 )
-                                OutlinedButton(onClick = { relayUuid = java.util.UUID.randomUUID().toString() }) {
+                                OutlinedButton(onClick = {
+                                    relayUuid =
+                                        java.util.UUID
+                                            .randomUUID()
+                                            .toString()
+                                }) {
                                     Text("Новый", fontSize = 10.sp)
                                 }
                             }
@@ -622,7 +676,11 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                 fontSize = 11.sp,
                                 color = RoadShieldMuted,
                             )
-                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
                                 Text(vpsCmd, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(10.dp))
                             }
                             Button(onClick = { copyText(vpsCmd, "Команда VPS") }, modifier = Modifier.fillMaxWidth()) {
@@ -663,7 +721,9 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                                     onValueChange = { relayPass = it },
                                     label = { Text("Пароль") },
                                     singleLine = true,
-                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    visualTransformation =
+                                        androidx.compose.ui.text.input
+                                            .PasswordVisualTransformation(),
                                     modifier = Modifier.weight(1f),
                                 )
                             }
@@ -710,7 +770,14 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                         val isSelected = profile.preferredServerTag == relay.outboundTag
                         val ping = pings[relay.outboundTag]
                         Surface(
-                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surfaceVariant,
+                            color =
+                                if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(
+                                        alpha = 0.4f,
+                                    )
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -745,7 +812,8 @@ fun ServersScreen(vm: RoadShieldViewModel) {
             title = { Text(node.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    com.roadshield.app.ui.components.QrCodeCard(payload = shareUri)
+                    com.roadshield.app.ui.components
+                        .QrCodeCard(payload = shareUri)
                     Text("${node.server}:${node.port}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = RoadShieldMuted)
                 }
             },

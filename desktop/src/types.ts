@@ -85,6 +85,7 @@ export type CustomServerNode = {
   port: number;
   enabled: boolean;
   region?: string;
+  country_code?: string;
   uuid_or_password?: string;
   sni?: string;
   flow?: string;
@@ -139,6 +140,78 @@ export type SiteTroubleshootResult = {
   verdict: string;
   suggestion: string;
 };
+
+export type MeshSettings = {
+  enabled: boolean;
+  smart_exit: boolean;
+  multi_hop: boolean;
+  max_country_groups: number;
+  max_paths_per_country: number;
+  max_entries: number;
+  max_global_paths: number;
+  prefer_verified: boolean;
+  auto_refresh: boolean;
+};
+
+export type MeshPath = {
+  outbound_tag: string;
+  kind: "direct" | "chain" | string;
+  exit_tag: string;
+  entry_tag: string | null;
+  country_code: string;
+  score: number;
+  estimated_rtt_ms: number;
+};
+
+export type MeshCountryGroup = {
+  country_code: string;
+  country_name: string;
+  group_tag: string;
+  rule_set_tag: string;
+  path_tags: string[];
+  exit_count: number;
+};
+
+export type MeshPlan = {
+  enabled: boolean;
+  generated_at_ms: number;
+  total_candidates: number;
+  usable_nodes: number;
+  entry_tags: string[];
+  paths: MeshPath[];
+  country_groups: MeshCountryGroup[];
+  global_group_tags: string[];
+  geo_rule_set_tags: string[];
+  warnings: string[];
+};
+
+export type MeshCountryCard = {
+  code: string;
+  name: string;
+  group_tag: string;
+  rule_set_tag?: string;
+  exit_count: number;
+  path_tags: string[];
+};
+
+export type MeshOverview = {
+  settings: MeshSettings;
+  plan: MeshPlan;
+  countries: MeshCountryCard[];
+  node_count: number;
+};
+
+export const defaultMeshSettings = (): MeshSettings => ({
+  enabled: false,
+  smart_exit: true,
+  multi_hop: true,
+  max_country_groups: 14,
+  max_paths_per_country: 3,
+  max_entries: 5,
+  max_global_paths: 8,
+  prefer_verified: true,
+  auto_refresh: true,
+});
 
 export type ProfileForm = {
   clash_secret: string;
@@ -197,6 +270,7 @@ export type ProfileForm = {
   transport_override: "auto" | "wifi" | "mobile";
   wifi_profile: TransportProfileSettings;
   mobile_profile: TransportProfileSettings;
+  mesh: MeshSettings;
 };
 
 export type ClashProxyState = {
@@ -204,6 +278,9 @@ export type ClashProxyState = {
   non_worker_now?: string;
   huggingface_now?: string;
   claude_now?: string;
+  mesh_auto_now?: string;
+  mesh_group_now?: string;
+  mesh_path_now?: string;
 };
 
 export type ToastItem = {
@@ -322,4 +399,5 @@ export const initialProfile: ProfileForm = {
     urltest_interval_sec: 60,
     urltest_tolerance_ms: 120,
   },
+  mesh: defaultMeshSettings(),
 };

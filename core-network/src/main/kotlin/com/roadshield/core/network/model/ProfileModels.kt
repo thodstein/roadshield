@@ -1,5 +1,6 @@
 package com.roadshield.core.network.model
 
+import com.roadshield.core.network.mesh.MeshSettings
 import kotlinx.serialization.Serializable
 
 const val WARP_PEER_PUBLIC_KEY: String = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -357,6 +358,8 @@ data class RoadShieldProfile(
     val wifiProfile: TransportProfileSettings = TransportProfileSettings.defaultWifi(),
     /** Separate transport tuning for Mobile 4G/5G/LTE networks (default MTU 1280). */
     val mobileProfile: TransportProfileSettings = TransportProfileSettings.defaultMobile(),
+    /** MeshVPN SmartRoute settings (country exit groups + entry->exit chained paths). */
+    val mesh: MeshSettings = MeshSettings(),
 ) {
     fun effectiveTransportProfile(isMobileNetwork: Boolean): TransportProfileSettings {
         val useMobile =
@@ -368,11 +371,12 @@ data class RoadShieldProfile(
         val base = if (useMobile) mobileProfile else wifiProfile
         return base.normalized()
     }
+
     fun hasValidWarp(): Boolean = warp.validate().isEmpty()
 
     fun hasValidWorker(): Boolean = worker.validate().isEmpty()
 
-    fun activeCustomServers(): List<CustomServerNode> = customServers.filter { it.enabled && it.validate().isEmpty() }
+    fun activeCustomServers(): List<CustomServerNode> = customServers.filter { it.enabled && it.isSingboxSafe() }
 
     /**
      * Relaxed validation for runtime connection: at least one proxy channel (WARP, Worker, or an

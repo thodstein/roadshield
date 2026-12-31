@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -44,6 +45,8 @@ import com.roadshield.app.BuildConfig
 import com.roadshield.app.runtime.ConnectionState
 import com.roadshield.app.ui.screens.DashboardScreen
 import com.roadshield.app.ui.screens.DnsScreen
+import com.roadshield.app.ui.screens.MeshGlyph
+import com.roadshield.app.ui.screens.MeshScreen
 import com.roadshield.app.ui.screens.RoutingScreen
 import com.roadshield.app.ui.screens.ServersScreen
 import com.roadshield.app.ui.screens.SettingsScreen
@@ -64,7 +67,7 @@ fun RoadShieldApp(
     var moreSubTab by remember { mutableIntStateOf(0) }
     val state by vm.connectionState.collectAsState()
     val tunnelVerified by vm.tunnelVerified.collectAsState()
-    val titles = listOf("RoadShield", "DNS", "Серверы", "Ещё")
+    val titles = listOf("RoadShield", "DNS", "Серверы", "MeshVPN", "Ещё")
     val dotColor =
         when (state) {
             ConnectionState.CONNECTED ->
@@ -146,6 +149,17 @@ fun RoadShieldApp(
                 NavigationBarItem(
                     selected = tab == 3,
                     onClick = { tab = 3 },
+                    icon = {
+                        MeshGlyph(
+                            modifier = Modifier.size(24.dp),
+                            tint = LocalContentColor.current,
+                        )
+                    },
+                    label = { Text("Меш", fontSize = 11.sp) },
+                )
+                NavigationBarItem(
+                    selected = tab == 4,
+                    onClick = { tab = 4 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = "Ещё") },
                     label = { Text("Ещё", fontSize = 11.sp) },
                 )
@@ -162,6 +176,7 @@ fun RoadShieldApp(
                         onOpenWifi = onOpenWifi,
                         onOpenServers = { tab = 2 },
                         onOpenDns = { tab = 1 },
+                        onOpenMesh = { tab = 3 },
                     )
                 }
             1 ->
@@ -171,6 +186,10 @@ fun RoadShieldApp(
             2 ->
                 Box(contentModifier) {
                     ServersScreen(vm = vm)
+                }
+            3 ->
+                Box(contentModifier) {
+                    MeshScreen(vm = vm, onOpenServers = { tab = 2 })
                 }
             else ->
                 Column(contentModifier) {

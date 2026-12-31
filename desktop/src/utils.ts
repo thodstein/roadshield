@@ -1,4 +1,11 @@
-import type { CustomServerNode, ProfileForm } from "./types";
+import {
+  defaultMeshSettings,
+  type CustomServerNode,
+  type MeshPath,
+  type MeshPlan,
+  type MeshSettings,
+  type ProfileForm,
+} from "./types";
 
 export const protocolBadge = (proto: CustomServerNode["protocol"]) => {
   switch (proto) {
@@ -187,6 +194,30 @@ export const parseProfileJson = (raw: string, prev: ProfileForm): ProfileForm =>
     mobile_profile: parsed.mobile_profile && typeof parsed.mobile_profile === "object"
       ? { ...prev.mobile_profile, ...(parsed.mobile_profile as Partial<ProfileForm["mobile_profile"]>) }
       : prev.mobile_profile,
+    mesh: normalizeMesh(parsed.mesh),
+  };
+};
+
+/** Merges a persisted/remote `mesh` object over safe defaults, coercing caps. */
+export const normalizeMesh = (raw: unknown): MeshSettings => {
+  const base = defaultMeshSettings();
+  if (!raw || typeof raw !== "object") return base;
+  const m = raw as Record<string, unknown>;
+  const bool = (v: unknown, fallback: boolean) => (typeof v === "boolean" ? v : fallback);
+  const num = (v: unknown, fallback: number, min: number, max: number) => {
+    const n = typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+  return {
+    enabled: bool(m.enabled, base.enabled),
+    smart_exit: bool(m.smart_exit, base.smart_exit),
+    multi_hop: bool(m.multi_hop, base.multi_hop),
+    max_country_groups: num(m.max_country_groups, base.max_country_groups, 1, 40),
+    max_paths_per_country: num(m.max_paths_per_country, base.max_paths_per_country, 1, 6),
+    max_entries: num(m.max_entries, base.max_entries, 1, 10),
+    max_global_paths: num(m.max_global_paths, base.max_global_paths, 1, 24),
+    prefer_verified: bool(m.prefer_verified, base.prefer_verified),
+    auto_refresh: bool(m.auto_refresh, base.auto_refresh),
   };
 };
 
@@ -198,6 +229,40 @@ export const buildProfilePayload = (p: ProfileForm) => ({
   custom_direct_domains: p.custom_direct_domains.split(/[,\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean),
   trusted_wifi_ssids: p.trusted_wifi_ssids.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
 });
+
+/**
+ * Resolves a Clash path/outbound tag to a human-readable active route for the
+ * MeshVPN vs VPN indicator. Chain paths are mapped through the planner's MeshPlan.
+ */
+export const describeMeshPath = (
+  tag: string | null | undefined,
+  profile: Pick<ProfileForm, "custom_servers">,
+  plan: MeshPlan | null | undefined,
+): { label: string; kind: "chain" | "direct"; path: MeshPath | null; countryCode: string } | null => {
+  if (!tag) return null;
+  const nodeName = (t?: string | null) => {
+    if (!t) return "";
+    const node = profile.custom_servers.find((n) => customTag(n.id) === t);
+    return node?.name || t;
+  };
+  const path: MeshPath | null = plan?.paths.find((p) => p.outbound_tag === tag) ?? null;
+  if (path) {
+    const exitName = nodeName(path.exit_tag);
+    if (path.kind === "chain") {
+      return {
+        label: `${nodeName(path.entry_tag)} → ${exitName}`,
+        kind: "chain",
+        path,
+        countryCode: path.country_code,
+      };
+    }
+    return { label: exitName, kind: "direct", path, countryCode: path.country_code };
+  }
+  if (tag.startsWith("mesh-chain-")) {
+    return { label: `цепочка ${tag.replace("mesh-chain-", "#")}`, kind: "chain", path: null, countryCode: "" };
+  }
+  return { label: nodeName(tag), kind: "direct", path: null, countryCode: "" };
+};
 
 export const SCENARIOS: { id: "train" | "ai_pro" | "hotel" | "home"; icon: string; title: string; hint: string }[] = [
   { id: "train", icon: "🚆", title: "Поезд", hint: "30с, TLS Frag, Data Saver" },
