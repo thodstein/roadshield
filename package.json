@@ -10,6 +10,7 @@
     "test:worker": "npm --prefix worker test",
     "smoke:android": "node scripts/device-smoke.mjs",
     "typecheck": "npm --prefix worker run typecheck && npm --prefix desktop run typecheck && npm --prefix roadshield-worker/worker run typecheck",
-    "verify": "npm run verify:actions && npm run verify:android-apis && npm run verify:gates && npm run test:toolkit && npm run test:worker && npm run typecheck"
+    "verify:secrets": "node scripts/scan-secrets.mjs",
+    "verify": "npm run verify:actions && npm run verify:android-apis && npm run verify:gates && npm run verify:secrets && npm run test:toolkit && npm run test:worker && npm run typecheck"
   }
 }
