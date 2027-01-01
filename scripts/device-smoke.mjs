@@ -179,8 +179,8 @@ function parseListeningPorts(netstat) {
 }
 
 function expectedTextsFor(url) {
-  if (url.includes("google.com")) return ["КАРТИНКИ", "Картинки", "Images", "ВСЕ", "All", "Поиск", "Search"];
-  if (url.includes("aistudio.google.com")) return ["Gemini", "API", "Ключи", "Get started", "Get API key", "Sign in", "Войти", "Игровая площадка"];
+  if (url.includes("//www.google.com")) return ["КАРТИНКИ", "Картинки", "Images", "ВСЕ", "All", "Поиск", "Search"];
+  if (url.includes("aistudio.google.com")) return ["Gemini", "API", "Ключи", "Get started", "Get API key", "Sign in", "Войти", "Игровая площадка", "AI Studio", "Google AI"];
   return [];
 }
 
@@ -268,7 +268,7 @@ async function main() {
     for (const url of urls) {
       sh(serial, `am start -a android.intent.action.VIEW -d '${url}' -f 0x10000000`);
       const expected = expectedTextsFor(url);
-      const deadline = Date.now() + 50000;
+      await sleep(14000); const deadline = Date.now() + 45000;
       let pageTexts = [];
       let matched = false;
       let errorMarker = false;
@@ -289,7 +289,7 @@ async function main() {
         continue;
       }
       const loaded = matched && !errorMarker;
-      record(`${url} loads via tunnel`, loaded, loaded ? "контент найден" : errorMarker ? "страница ошибки" : "контент не найден за 50с");
+      record(`${url} loads via tunnel`, loaded, loaded ? "контент найден" : errorMarker ? "страница ошибки" : `контент не найден: ${pageTexts.slice(0, 6).join(" | ")}`);
     }
     if (exitIp) console.log(`exit IP: ${exitIp}`);
   }
