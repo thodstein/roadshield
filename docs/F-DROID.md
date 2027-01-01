@@ -16,8 +16,8 @@
 
 ## Как добавить в F-Droid
 
-1. Опубликовать репозиторий как FOSS (репозиторий должен быть публичным — сейчас
-   `thodstein/roadshield` приватный; приватность блокирует F-Droid и Obtainium без токена).
+1. Репозиторий `thodstein/roadshield` публичный (visibility=public) и содержит `LICENSE` MIT —
+   этого достаточно для F-Droid и Obtainium.
 2. Сделать форк `https://gitlab.com/fdroid/fdroiddata`, скопировать туда
    `docs/fdroiddata/com.roadshield.app.yml` в `metadata/com.roadshield.app.yml`.
 3. Создать MR «New App: com.roadshield.app». Buildserver должен иметь:
