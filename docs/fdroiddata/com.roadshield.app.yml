@@ -1,0 +1,32 @@
+Categories:
+  - Connectivity
+License: MIT
+AuthorName: RoadShield contributors
+AuthorEmail: roadshield@users.noreply.github.com
+WebSite: https://github.com/thodstein/roadshield
+SourceCode: https://github.com/thodstein/roadshield
+IssueTracker: https://github.com/thodstein/roadshield/issues
+Changelog: https://github.com/thodstein/roadshield/releases
+
+AutoName: RoadShield
+
+RepoType: git
+Repo: https://github.com/thodstein/roadshield.git
+
+Builds:
+  - versionName: 3.1.0
+    versionCode: 35
+    commit: 3c42d34da6c1ebc458b3e1499dc464da6a3f208d
+    output: app/build/outputs/apk/release/app-release-unsigned.apk
+    prebuild:
+      - bash scripts/build-usque-android.sh
+      - bash scripts/build-libbox.sh
+    build:
+      - bash ./gradlew :app:assembleRelease --no-daemon --console=plain
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+VercodeOperation:
+  - "%c"
+CurrentVersion: 3.1.0
+CurrentVersionCode: 35

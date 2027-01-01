@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="utf-8"?>
+<baseline version="1.0">
+    <file name="src/main/kotlin/com/roadshield/core/network/model/CustomServers.kt">
+        <error line="194" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="198" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="201" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="207" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="210" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="214" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="222" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="227" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="233" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="248" column="17" source="standard:when-entry-bracing" />
+        <error line="257" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="258" column="17" source="standard:when-entry-bracing" />
+        <error line="262" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="263" column="17" source="standard:when-entry-bracing" />
+        <error line="266" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="267" column="17" source="standard:when-entry-bracing" />
+        <error line="270" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="270" column="21" source="standard:when-entry-bracing" />
+        <error line="451" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="452" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="707" column="141" source="standard:max-line-length" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/network/model/DnsCatalog.kt">
+        <error line="107" column="141" source="standard:max-line-length" />
+        <error line="115" column="141" source="standard:max-line-length" />
+        <error line="260" column="141" source="standard:max-line-length" />
+        <error line="268" column="141" source="standard:max-line-length" />
+        <error line="344" column="141" source="standard:max-line-length" />
+        <error line="451" column="32" source="standard:when-entry-bracing" />
+        <error line="452" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="452" column="32" source="standard:when-entry-bracing" />
+        <error line="453" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="454" column="17" source="standard:when-entry-bracing" />
+        <error line="459" column="1" source="standard:blank-line-between-when-conditions" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/network/model/ProfileModels.kt">
+        <error line="203" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="204" column="1" source="standard:blank-line-between-when-conditions" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/network/model/ServerUriParser.kt">
+        <error line="598" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="612" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="623" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="631" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="642" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="650" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="655" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="659" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="664" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="664" column="35" source="standard:when-entry-bracing" />
+        <error line="665" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="665" column="41" source="standard:when-entry-bracing" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/network/singbox/SingboxConfigGenerator.kt">
+        <error line="199" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="207" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="516" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="855" column="40" source="standard:when-entry-bracing" />
+        <error line="856" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="856" column="80" source="standard:when-entry-bracing" />
+        <error line="857" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="858" column="25" source="standard:when-entry-bracing" />
+        <error line="859" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="859" column="29" source="standard:when-entry-bracing" />
+        <error line="878" column="44" source="standard:when-entry-bracing" />
+        <error line="879" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="879" column="77" source="standard:when-entry-bracing" />
+        <error line="880" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="880" column="37" source="standard:when-entry-bracing" />
+        <error line="881" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="882" column="25" source="standard:when-entry-bracing" />
+        <error line="883" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="883" column="77" source="standard:when-entry-bracing" />
+        <error line="884" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="884" column="34" source="standard:when-entry-bracing" />
+        <error line="885" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="885" column="50" source="standard:when-entry-bracing" />
+        <error line="886" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="886" column="29" source="standard:when-entry-bracing" />
+        <error line="1234" column="17" source="standard:when-entry-bracing" />
+        <error line="1262" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1263" column="17" source="standard:when-entry-bracing" />
+        <error line="1299" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1300" column="17" source="standard:when-entry-bracing" />
+        <error line="1317" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1334" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1335" column="17" source="standard:when-entry-bracing" />
+        <error line="1366" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1367" column="17" source="standard:when-entry-bracing" />
+        <error line="1390" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1391" column="17" source="standard:when-entry-bracing" />
+        <error line="1399" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1400" column="17" source="standard:when-entry-bracing" />
+        <error line="1427" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1441" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="1460" column="1" source="standard:blank-line-between-when-conditions" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/network/singbox/SingboxConfigMigrator.kt">
+        <error line="118" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="121" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="121" column="25" source="standard:when-entry-bracing" />
+        <error line="135" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="138" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="145" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="149" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="153" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="153" column="25" source="standard:when-entry-bracing" />
+        <error line="207" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="274" column="78" source="standard:when-entry-bracing" />
+        <error line="275" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="280" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="285" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="286" column="31" source="standard:when-entry-bracing" />
+        <error line="287" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="292" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="300" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="305" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="305" column="25" source="standard:when-entry-bracing" />
+        <error line="384" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="406" column="34" source="standard:when-entry-bracing" />
+        <error line="407" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="407" column="43" source="standard:when-entry-bracing" />
+        <error line="408" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="411" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="411" column="25" source="standard:when-entry-bracing" />
+        <error line="432" column="24" source="standard:when-entry-bracing" />
+        <error line="433" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="438" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="443" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="443" column="24" source="standard:when-entry-bracing" />
+        <error line="444" column="1" source="standard:blank-line-between-when-conditions" />
+    </file>
+    <file name="src/test/kotlin/com/roadshield/core/network/singbox/SingboxConfigGeneratorTest.kt">
+        <error line="70" column="30" source="standard:when-entry-bracing" />
+        <error line="71" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="71" column="29" source="standard:when-entry-bracing" />
+        <error line="72" column="1" source="standard:blank-line-between-when-conditions" />
+    </file>
+    <file name="src/test/kotlin/com/roadshield/core/network/singbox/TransportProfileAndAntigravityTest.kt">
+        <error line="62" column="54" source="standard:chain-method-continuation" />
+        <error line="62" column="64" source="standard:chain-method-continuation" />
+        <error line="62" column="71" source="standard:function-literal" />
+        <error line="62" column="72" source="standard:wrapping" />
+        <error line="62" column="140" source="standard:function-literal" />
+        <error line="62" column="140" source="standard:max-line-length" />
+        <error line="62" column="141" source="standard:chain-method-continuation" />
+        <error line="97" column="35" source="standard:chain-method-continuation" />
+        <error line="97" column="57" source="standard:chain-method-continuation" />
+        <error line="104" column="41" source="standard:chain-method-continuation" />
+        <error line="104" column="51" source="standard:chain-method-continuation" />
+        <error line="104" column="58" source="standard:function-literal" />
+        <error line="104" column="130" source="standard:function-literal" />
+        <error line="104" column="131" source="standard:chain-method-continuation" />
+        <error line="104" column="140" source="standard:max-line-length" />
+    </file>
+</baseline>

@@ -12,6 +12,7 @@
     "typecheck": "npm --prefix worker run typecheck && npm --prefix desktop run typecheck && npm --prefix roadshield-worker/worker run typecheck",
     "verify:secrets": "node scripts/scan-secrets.mjs",
     "i18n:check": "node scripts/gen-ui-translations.mjs --check",
+    "verify:kotlin": "node scripts/verify-kotlin.mjs",
     "verify": "npm run verify:actions && npm run verify:android-apis && npm run verify:gates && npm run i18n:check && npm run verify:secrets && npm run test:toolkit && npm run test:worker && npm run typecheck"
   }
 }

@@ -32,6 +32,10 @@ jobs:
         run: node scripts/vpn-gates.mjs
       - name: vpn-toolkit self-test (sing-box + PAC validators)
         run: node scripts/test-vpn-toolkit.mjs
+      - name: RU/EN localization dictionary coverage
+        run: npm run i18n:check
+      - name: Secret scan (Gitleaks)
+        run: node scripts/scan-secrets.mjs
 
   worker:
     name: Cloudflare Worker typecheck
@@ -92,7 +96,9 @@ jobs:
           ROADSHIELD_KEYSTORE_PASSWORD: ${{ secrets.ROADSHIELD_KEYSTORE_PASSWORD }}
           ROADSHIELD_KEY_ALIAS: ${{ secrets.ROADSHIELD_KEY_ALIAS }}
           ROADSHIELD_KEY_PASSWORD: ${{ secrets.ROADSHIELD_KEY_PASSWORD }}
-        run: ./gradlew testDebugUnitTest :core-network:test assembleDebug assembleRelease --no-daemon --console=plain
+        run: ./gradlew testDebugUnitTest :core-network:test verifyRoborazziDebug assembleDebug assembleRelease --no-daemon --console=plain
+      - name: Static analysis (Detekt + ktlint)
+        run: ./gradlew detekt ktlintAll --no-daemon --console=plain
       - name: Upload debug APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

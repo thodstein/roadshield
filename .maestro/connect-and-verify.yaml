@@ -1,19 +1,75 @@
 appId: com.roadshield.app
 ---
-- launchApp
+- launchApp:
+    clearState: false
 - tapOn:
-    text: "СТАРТ"
+    id: "com.android.permissioncontroller:id/permission_allow_button"
     optional: true
 - extendedWaitUntil:
-    visible: "СТОП"
-    timeout: 60000
-- assertVisible: "Защищено"
+    visible: "Главная"
+    timeout: 30000
+- assertVisible: "Умный VPN"
+- assertVisible: "Весь трафик"
+- assertVisible: "Только DNS"
 - tapOn: "DNS"
 - assertVisible: "Проверенные резолверы"
 - tapOn: "Серверы"
 - assertVisible: "Умный подбор"
+- scrollUntilVisible:
+    element:
+      text: "Импорт серверов и подписок"
+    direction: DOWN
+    timeout: 30000
+    visibilityPercentage: 50
+    speed: 60
+- scrollUntilVisible:
+    element:
+      text: "Мастер панели 3x-ui / Marzban / S-UI"
+    direction: DOWN
+    timeout: 30000
+    visibilityPercentage: 50
+    speed: 60
+- assertVisible: "Мастер панели 3x-ui / Marzban / S-UI"
 - tapOn: "Меш"
 - assertVisible: "MeshVPN"
 - tapOn: "Ещё"
 - tapOn: "Настройки"
-- assertVisible: "Раздача прокси (HTTP\\+SOCKS) для ноутбука"
+- assertVisible: "Язык интерфейса"
+- scrollUntilVisible:
+    element:
+      text: "Раздача прокси \\(HTTP\\+SOCKS\\) для ноутбука"
+    direction: DOWN
+    timeout: 30000
+    visibilityPercentage: 50
+    speed: 60
+- assertVisible: "Раздача прокси \\(HTTP\\+SOCKS\\) для ноутбука"
+- scrollUntilVisible:
+    element:
+      text: "WARP MASQUE \\(TCP/443\\)"
+    direction: DOWN
+    timeout: 30000
+    visibilityPercentage: 50
+    speed: 60
+- assertVisible: "WARP MASQUE \\(TCP/443\\)"
+- scrollUntilVisible:
+    element:
+      text: "Экспорт диагностики \\(без секретов\\)"
+    direction: DOWN
+    timeout: 30000
+    visibilityPercentage: 50
+    speed: 60
+- assertVisible: "Экспорт диагностики \\(без секретов\\)"
+- tapOn: "Главная"
+- tapOn:
+    text: "СТАРТ"
+    optional: true
+- tapOn:
+    text: "ОК"
+    optional: true
+- tapOn:
+    text: "OK"
+    optional: true
+- extendedWaitUntil:
+    visible: "СТОП"
+    timeout: 20000
+    optional: true

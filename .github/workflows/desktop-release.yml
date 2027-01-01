@@ -57,6 +57,7 @@ jobs:
             Copy-Item "desktop/src-tauri/binaries/sing-box.exe" $portable -Force
           }
           Copy-Item "desktop/src-tauri/binaries/wintun.dll" $portable -Force
+          Copy-Item "desktop/src-tauri/binaries/usque.exe" $portable -Force
           if (Test-Path "desktop/src-tauri/binaries/rules") {
             Copy-Item "desktop/src-tauri/binaries/rules" $portable -Recurse -Force
           }

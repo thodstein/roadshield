@@ -80,13 +80,15 @@ jobs:
         run: |
           tools/rs-guard/target/release/rs-guard check-actions-pinned
           node scripts/vpn-gates.mjs
+          npm run i18n:check
+          node scripts/scan-secrets.mjs
           node scripts/test-vpn-toolkit.mjs
       - name: Make gradlew executable
         run: chmod +x ./gradlew
       - name: Build debug APK (and tests)
         run: |
           if [ "${{ inputs.run_tests }}" = "true" ]; then
-            ./gradlew testDebugUnitTest :core-network:test assembleDebug --no-daemon --console=plain
+            ./gradlew testDebugUnitTest :core-network:test verifyRoborazziDebug detekt ktlintAll assembleDebug --no-daemon --console=plain
           else
             ./gradlew assembleDebug --no-daemon --console=plain
           fi

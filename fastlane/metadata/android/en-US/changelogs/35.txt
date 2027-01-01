@@ -1,0 +1,7 @@
+RoadShield 3.1.0 (versionCode 35)
+- Cloudflare WARP MASQUE (usque sidecar, TCP/443) on Android and Windows Desktop
+- 3x-ui / Marzban / S-UI panel subscription wizard
+- Full RU/EN interface localization
+- AnyTLS protocol support
+- Diagnostics export and Android Always-on VPN support
+- Detekt, ktlint and Roborazzi screenshot tests in CI

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<baseline version="1.0">
+    <file name="src/main/kotlin/com/roadshield/core/health/IpDnsAudit.kt">
+        <error line="59" column="21" source="standard:when-entry-bracing" />
+        <error line="60" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="61" column="21" source="standard:when-entry-bracing" />
+        <error line="62" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="63" column="21" source="standard:when-entry-bracing" />
+        <error line="64" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="65" column="21" source="standard:when-entry-bracing" />
+        <error line="66" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="67" column="21" source="standard:when-entry-bracing" />
+        <error line="68" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="69" column="21" source="standard:when-entry-bracing" />
+        <error line="70" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="71" column="21" source="standard:when-entry-bracing" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/health/LiveDomainSniffer.kt">
+        <error line="126" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="127" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="128" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="137" column="1" source="standard:blank-line-between-when-conditions" />
+    </file>
+    <file name="src/main/kotlin/com/roadshield/core/health/ServiceHealthChecker.kt">
+        <error line="258" column="17" source="standard:when-entry-bracing" />
+        <error line="265" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="270" column="25" source="standard:when-entry-bracing" />
+        <error line="277" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="278" column="25" source="standard:when-entry-bracing" />
+        <error line="285" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="286" column="25" source="standard:when-entry-bracing" />
+        <error line="293" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="294" column="25" source="standard:when-entry-bracing" />
+        <error line="301" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="302" column="25" source="standard:when-entry-bracing" />
+        <error line="350" column="25" source="standard:when-entry-bracing" />
+        <error line="351" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="352" column="25" source="standard:when-entry-bracing" />
+        <error line="353" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="354" column="25" source="standard:when-entry-bracing" />
+        <error line="355" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="356" column="25" source="standard:when-entry-bracing" />
+        <error line="357" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="358" column="25" source="standard:when-entry-bracing" />
+        <error line="358" column="28" source="standard:string-template" />
+        <error line="359" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="360" column="25" source="standard:when-entry-bracing" />
+        <error line="360" column="62" source="standard:string-template" />
+        <error line="361" column="1" source="standard:blank-line-between-when-conditions" />
+        <error line="362" column="25" source="standard:when-entry-bracing" />
+        <error line="362" column="61" source="standard:string-template" />
+        <error line="362" column="76" source="standard:binary-expression-wrapping" />
+        <error line="362" column="141" source="standard:max-line-length" />
+    </file>
+</baseline>
