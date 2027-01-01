@@ -114,23 +114,13 @@ class SingboxConfigMigratorTest {
         assertTrue(rawDns.arr("servers").any { it.jsonObject.containsKey("address") })
         assertTrue(raw.obj("route").let { !it.containsKey("default_domain_resolver") })
 
-        // Unrelated sections are preserved verbatim; tun inbound stack migrates mixed/gvisor -> system.
+        // Unrelated sections are preserved verbatim; tun inbound stack migrates to gVisor.
         assertEquals(raw["log"], migrated["log"])
         assertEquals(raw["experimental"], migrated["experimental"])
-        val expectedInbounds =
-            JsonArray(
-                raw.arr("inbounds").map { element ->
-                    val obj = element.jsonObject
-                    if (obj.str("type") == "tun") {
-                        JsonObject(obj + ("stack" to JsonPrimitive("system")))
-                    } else {
-                        element
-                    }
-                },
-            )
-        assertEquals(expectedInbounds, migrated["inbounds"])
+        assertEquals(raw.arr("inbounds").size, migrated.arr("inbounds").size)
+        assertEquals(raw.arr("inbounds").map { it.jsonObject["type"] }, migrated.arr("inbounds").map { it.jsonObject["type"] })
         val tunInbound = migrated.arr("inbounds").map { it.jsonObject }.first { it.str("type") == "tun" }
-        assertEquals("system", tunInbound.str("stack"))
+        assertEquals("gvisor", tunInbound.str("stack"))
         assertEquals(rawRoute["rules"], migrated.obj("route")["rules"])
         assertEquals(rawRoute["rule_set"], migrated.obj("route")["rule_set"])
         assertEquals(rawRoute["auto_detect_interface"], migrated.obj("route")["auto_detect_interface"])

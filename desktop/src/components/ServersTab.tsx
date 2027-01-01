@@ -1,7 +1,40 @@
 import { useMemo, useState } from "react";
 import { renderQrSvg } from "../qr";
-import type { ClashProxyState, CleanCatalog, CustomServerNode, ProfileForm, RelayPreset, ScanResult, ServerPing } from "../types";
-import { buildShareUri, customTag, protocolBadge, regionFlag, tierForScore, tierStyle } from "../utils";
+import type {
+  ClashProxyState,
+  CleanCatalog,
+  CustomServerNode,
+  ProfileForm,
+  RelayPreset,
+  ScanResult,
+  ServerPing,
+} from "../types";
+import { buildShareUri, customTag, protocolBadge, regionFlag, tierForScore } from "../utils";
+import { Icon } from "./icons";
+import { Badge, Button, Card, EmptyState, IconButton, Modal, Segmented, Switch, cx } from "./ui";
+
+type ProtoFilter = "all" | "reality" | "hy2" | "ws" | "trojan" | "other";
+type SortBy = "pinned" | "score" | "ping";
+
+const PROTO_FILTERS: { key: ProtoFilter; label: string }[] = [
+  { key: "all", label: "Все" },
+  { key: "reality", label: "REALITY" },
+  { key: "hy2", label: "HY2/TUIC" },
+  { key: "ws", label: "WS+TLS" },
+  { key: "trojan", label: "TROJAN" },
+  { key: "other", label: "Другие" },
+];
+
+function tierTone(tier: string): "ok" | "accent" | "warn" | "neutral" {
+  if (tier === "S") return "ok";
+  if (tier === "A") return "accent";
+  if (tier === "B") return "warn";
+  return "neutral";
+}
+
+function protocolLabel(node: CustomServerNode): string {
+  return node.grpc_service_name ? "REALITY gRPC" : node.http_upgrade ? "HTTPUPGRADE" : protocolBadge(node.protocol);
+}
 
 export function ServersTab(props: {
   profile: ProfileForm;
@@ -38,8 +71,8 @@ export function ServersTab(props: {
 }) {
   const { profile, catalog, busy, pings, edgePings, scan, clashProxies } = props;
   const [search, setSearch] = useState("");
-  const [protoFilter, setProtoFilter] = useState<"all" | "reality" | "hy2" | "ws" | "trojan" | "other">("all");
-  const [sortBy, setSortBy] = useState<"pinned" | "score" | "ping">("pinned");
+  const [protoFilter, setProtoFilter] = useState<ProtoFilter>("all");
+  const [sortBy, setSortBy] = useState<SortBy>("pinned");
   const [showWorkerDrawer, setShowWorkerDrawer] = useState(false);
   const [qrNode, setQrNode] = useState<CustomServerNode | null>(null);
 
@@ -54,12 +87,21 @@ export function ServersTab(props: {
       if (protoFilter === "hy2") return node.protocol === "hysteria2" || node.protocol === "tuic";
       if (protoFilter === "ws") return node.protocol === "vless_ws";
       if (protoFilter === "trojan") return node.protocol === "trojan";
-      if (protoFilter === "other") return !["vless_reality", "hysteria2", "tuic", "vless_ws", "trojan"].includes(node.protocol);
+      if (protoFilter === "other")
+        return !["vless_reality", "hysteria2", "tuic", "vless_ws", "trojan"].includes(node.protocol);
       return true;
     });
     return [...list].sort((a: CustomServerNode, b: CustomServerNode) => {
-      const la = pings[customTag(a.id)]?.reachable ? pings[customTag(a.id)].latency_ms : (a.last_latency_ms && a.last_latency_ms > 0 ? a.last_latency_ms : 99999);
-      const lb = pings[customTag(b.id)]?.reachable ? pings[customTag(b.id)].latency_ms : (b.last_latency_ms && b.last_latency_ms > 0 ? b.last_latency_ms : 99999);
+      const la = pings[customTag(a.id)]?.reachable
+        ? pings[customTag(a.id)].latency_ms
+        : a.last_latency_ms && a.last_latency_ms > 0
+          ? a.last_latency_ms
+          : 99999;
+      const lb = pings[customTag(b.id)]?.reachable
+        ? pings[customTag(b.id)].latency_ms
+        : b.last_latency_ms && b.last_latency_ms > 0
+          ? b.last_latency_ms
+          : 99999;
       if (sortBy === "ping") return la - lb;
       if (sortBy === "score") return (b.quality_score ?? 0) - (a.quality_score ?? 0);
       return Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || (b.quality_score ?? 0) - (a.quality_score ?? 0);
@@ -67,239 +109,273 @@ export function ServersTab(props: {
   }, [profile.custom_servers, search, protoFilter, sortBy, pings]);
 
   return (
-    <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
-      <section className="rs-card space-y-2 border-rs-accent/40">
-        <div className="flex items-center justify-between">
-          <h2 className="text-xs font-bold text-rs-text">Умный подбор качественных серверов</h2>
-          <label className="flex items-center gap-1 text-[10px] text-rs-text">
-            <input type="checkbox" checked={props.dpiOnly} onChange={(e) => props.setDpiOnly(e.target.checked)} className="accent-sky-400" />
-            DPI-стойкие
-          </label>
-        </div>
-        <div className="flex flex-wrap gap-1">
+    <div className="stack">
+      {/* ------------------------------ Discovery ------------------------------ */}
+      <Card
+        icon="sparkles"
+        title="Умный подбор серверов"
+        subtitle="Публичные анти-DPI фиды с глубокой проверкой через sing-box"
+        action={
+          <div className="flex items-center gap-2 text-[11.5px] font-semibold text-[rgb(var(--rs-text))]">
+            <Switch checked={props.dpiOnly} onChange={props.setDpiOnly} label="Только DPI-стойкие" />
+            <span className="hidden sm:inline">DPI-стойкие</span>
+          </div>
+        }
+      >
+        <div className="flex flex-wrap gap-1.5">
           {catalog.subscriptions.map((sub) => {
             const active = props.selectedFeeds.includes(sub.id);
             return (
               <button
                 key={sub.id}
                 type="button"
+                aria-pressed={active}
+                title={sub.description}
                 onClick={() =>
                   props.setSelectedFeeds((prev) =>
                     prev.includes(sub.id) ? prev.filter((id) => id !== sub.id) : [...prev, sub.id],
                   )
                 }
-                className={`rounded-md border px-2 py-0.5 text-[9px] font-medium transition ${
-                  active ? "border-rs-accent/60 bg-rs-accent/20 text-rs-text" : "border-rs-border bg-rs-elevated text-rs-muted"
-                }`}
+                className={cx("chip", active && "is-active")}
               >
                 {sub.name}
               </button>
             );
           })}
         </div>
-        <div className="flex gap-1">
-          <input
-            value={props.customSubUrl}
-            onChange={(e) => props.setCustomSubUrl(e.target.value)}
-            placeholder="Своя HTTPS-подписка (опционально)"
-            className="rs-input flex-1 text-[10px]"
-          />
-          <button
-            type="button"
+
+        <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+          <div className="relative flex-1">
+            <Icon name="link" size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[rgb(var(--rs-muted))]" />
+            <input
+              value={props.customSubUrl}
+              onChange={(e) => props.setCustomSubUrl(e.target.value)}
+              placeholder="Своя HTTPS-подписка (опционально)"
+              aria-label="URL своей подписки"
+              className="input !pl-8"
+            />
+          </div>
+          <Button
+            size="md"
+            icon="plus"
             disabled={busy || !props.customSubUrl.trim().startsWith("https://")}
             onClick={() => props.onSaveSubUrl(props.customSubUrl.trim())}
-            className="rs-btn shrink-0 text-[9px]"
           >
-            + Сохранить
-          </button>
+            Сохранить
+          </Button>
         </div>
+
         {profile.subscription_urls.length > 0 && (
-          <div className="space-y-1">
+          <div className="mt-2 flex flex-col gap-1.5">
             {profile.subscription_urls.map((url) => (
-              <div key={url} className="flex items-center gap-1 rounded-lg border border-rs-border/60 bg-rs-elevated/50 px-2 py-0.5 text-[9px]">
-                <span className="min-w-0 flex-1 truncate font-mono text-rs-muted">{url}</span>
-                <button type="button" disabled={busy} onClick={() => props.onRefreshCustomSub(url)} className="text-rs-accent">↻</button>
-                <button type="button" disabled={busy} onClick={() => props.onRemoveSubUrl(url)} className="text-rs-red">✕</button>
+              <div key={url} className="list-row !py-1.5">
+                <Icon name="link" size={13} className="flex-none text-[rgb(var(--rs-muted))]" />
+                <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[rgb(var(--rs-muted))]">{url}</span>
+                <IconButton size="sm" icon="refresh" label="Обновить подписку" disabled={busy} onClick={() => props.onRefreshCustomSub(url)} />
+                <IconButton size="sm" variant="danger" icon="close" label="Удалить подписку" disabled={busy} onClick={() => props.onRemoveSubUrl(url)} />
               </div>
             ))}
           </div>
         )}
-        <div className="flex gap-1.5">
-          <button type="button" onClick={props.onDiscover} disabled={busy} className="rs-btn-primary flex-1">
-            Найти и проверить
-          </button>
-          <button type="button" onClick={props.onDeepVet} disabled={busy} className="rs-btn">
-            Тест HF/AI
-          </button>
-          <button type="button" onClick={props.onCleanDead} disabled={busy} className="rs-btn text-rs-red">
-            Очистить мёртвые
-          </button>
-          <button type="button" onClick={props.onPingAll} disabled={busy} className="rs-btn">
-            Пинг
-          </button>
-        </div>
-      </section>
 
-      <section className="rs-card space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold text-rs-text">
-            Пул серверов ({filteredServers.length}/{profile.custom_servers.length})
-          </h2>
-          <div className="flex gap-1">
-            {([
-              ["pinned", "★"],
-              ["score", "Рейтинг"],
-              ["ping", "Пинг"],
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSortBy(key)}
-                className={`rounded px-1.5 py-0.5 text-[9px] font-medium transition ${
-                  sortBy === key ? "bg-rs-accent text-slate-950" : "bg-rs-elevated text-rs-muted"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+        <div className="mt-3 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+          <Button variant="primary" icon="search" loading={busy} onClick={props.onDiscover} className="col-span-2 sm:col-span-1 sm:flex-1">
+            Найти и проверить
+          </Button>
+          <Button icon="activity" disabled={busy} onClick={props.onDeepVet} className="flex-1">
+            Тест HF/AI
+          </Button>
+          <Button icon="trash" variant="danger" disabled={busy} onClick={props.onCleanDead} className="flex-1">
+            Очистить мёртвые
+          </Button>
+          <Button icon="gauge" disabled={busy} onClick={props.onPingAll} className="flex-1">
+            Пинг всех
+          </Button>
         </div>
-        <input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Поиск по имени, IP или стране (DE, NL, FI)…"
-          className="rs-input text-[10px]"
-        />
-        <div className="flex flex-wrap gap-1">
-          {([
-            ["all", "Все"],
-            ["reality", "REALITY"],
-            ["hy2", "HY2/TUIC"],
-            ["ws", "WS+TLS"],
-            ["trojan", "TROJAN"],
-            ["other", "Другие"],
-          ] as const).map(([key, label]) => (
+      </Card>
+
+      {/* -------------------------------- Pool --------------------------------- */}
+      <Card
+        icon="server"
+        title={`Пул серверов (${filteredServers.length}/${profile.custom_servers.length})`}
+        action={
+          <Segmented<SortBy>
+            ariaLabel="Сортировка"
+            value={sortBy}
+            onChange={setSortBy}
+            options={[
+              { value: "pinned", label: "★" },
+              { value: "score", label: "Рейтинг" },
+              { value: "ping", label: "Пинг" },
+            ]}
+            className="!p-[2px] [&_button]:!px-2.5 [&_button]:!py-1 [&_button]:!text-[10.5px]"
+          />
+        }
+      >
+        <div className="relative">
+          <Icon name="search" size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[rgb(var(--rs-muted))]" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Поиск по имени, IP или стране (DE, NL, FI)…"
+            aria-label="Поиск серверов"
+            className="input !pl-9"
+          />
+        </div>
+
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {PROTO_FILTERS.map((f) => (
             <button
-              key={key}
+              key={f.key}
               type="button"
-              onClick={() => setProtoFilter(key)}
-              className={`rounded-md border px-2 py-0.5 text-[9px] font-medium transition ${
-                protoFilter === key
-                  ? "border-rs-accent bg-rs-accent/20 text-rs-accent"
-                  : "border-rs-border bg-rs-elevated text-rs-muted"
-              }`}
+              aria-pressed={protoFilter === f.key}
+              onClick={() => setProtoFilter(f.key)}
+              className={cx("chip", protoFilter === f.key && "is-active")}
             >
-              {label}
+              {f.label}
             </button>
           ))}
         </div>
 
-        {filteredServers.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-rs-border p-3 text-center text-[10px] text-rs-muted">
-            {profile.custom_servers.length === 0
-              ? "Нет серверов. Нажмите «Найти и проверить» выше или импортируйте URI ниже."
-              : "Ничего не найдено по текущему фильтру."}
-          </div>
-        ) : (
-          <div className="rs-grid-wide">
-            {filteredServers.map((node) => {
-              const tag = customTag(node.id);
-              const selected = profile.preferred_server_tag === tag;
-              const ping = pings[tag];
-              const lat = ping?.reachable ? ping.latency_ms : (node.last_latency_ms ?? -1);
-              const score = node.quality_score ?? 0;
-              const tier = tierForScore(score);
-              return (
-                <div
-                  key={node.id}
-                  className={`space-y-1 rounded-xl border px-2 py-1.5 ${
-                    selected ? "border-rs-accent bg-rs-accent/10" : "border-rs-border/60 bg-rs-elevated/60"
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${tierStyle(tier)}`}>{tier}</span>
-                    <span className="rounded bg-blue-500/20 px-1.5 py-0.5 text-[8px] font-bold text-blue-300">
-                      {node.grpc_service_name ? "REALITY gRPC" : node.http_upgrade ? "HTTPUPGRADE" : protocolBadge(node.protocol)}
-                    </span>
-                    <span className="text-[11px]">{regionFlag(node.region)}</span>
-                    <p className="min-w-0 flex-1 truncate text-[11px] font-semibold text-rs-text">{node.name}</p>
-                    {lat >= 0 && (
-                      <span className={`font-mono text-[10px] ${lat < 180 ? "text-rs-green" : lat < 400 ? "text-rs-yellow" : "text-rs-red"}`}>
-                        {lat}мс
+        <div className="mt-3">
+          {filteredServers.length === 0 ? (
+            profile.custom_servers.length === 0 ? (
+              <EmptyState
+                icon="server"
+                title="Пул серверов пуст"
+                body="Нажмите «Найти и проверить» выше или импортируйте свой URI в карточке ниже. Публичные узлы проверяются на доступность HF, Claude, Telegram и YouTube."
+                action={
+                  <Button variant="primary" size="sm" icon="search" loading={busy} onClick={props.onDiscover}>
+                    Подобрать серверы
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyState
+                icon="filter"
+                title="Ничего не найдено"
+                body="По текущему поиску и фильтру серверов нет. Сбросьте фильтры, чтобы увидеть весь пул."
+                action={
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon="refresh"
+                    onClick={() => {
+                      setSearch("");
+                      setProtoFilter("all");
+                    }}
+                  >
+                    Сбросить фильтры
+                  </Button>
+                }
+              />
+            )
+          ) : (
+            <div className="grid grid-cols-1 gap-2.5 min-[680px]:grid-cols-2">
+              {filteredServers.map((node) => {
+                const tag = customTag(node.id);
+                const selected = profile.preferred_server_tag === tag;
+                const ping = pings[tag];
+                const lat = ping?.reachable ? ping.latency_ms : (node.last_latency_ms ?? -1);
+                const score = node.quality_score ?? 0;
+                const tier = tierForScore(score);
+                const activeNow = selected || clashProxies.primary_now === tag;
+                return (
+                  <article key={node.id} className={cx("node-card", activeNow && "is-selected")}>
+                    <div className="flex items-center gap-1.5">
+                      <Badge tone={tierTone(tier)}>{tier}</Badge>
+                      <Badge tone="accent">{protocolLabel(node)}</Badge>
+                      <span className="text-[15px] leading-none" aria-hidden="true">
+                        {regionFlag(node.region)}
                       </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <p className="min-w-0 flex-1 truncate font-mono text-[9px] text-rs-muted">{node.server}:{node.port}</p>
-                    {node.verified_hf && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">HF</span>}
-                    {node.verified_claude && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">AI</span>}
-                    {node.verified_telegram && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">TG</span>}
-                    {node.verified_youtube && <span className="rounded bg-rs-green/15 px-1 text-[8px] font-bold text-rs-green">YT</span>}
-                    <button
-                      type="button"
-                      onClick={() => props.onTogglePin(node.id)}
-                      disabled={busy}
-                      className={`rounded px-1 py-0.5 text-[10px] transition ${
-                        node.pinned ? "bg-rs-yellow/25 text-rs-yellow" : "bg-rs-surface/70 text-rs-muted hover:text-rs-yellow"
-                      }`}
-                      title={node.pinned ? "Открепить" : "Закрепить"}
-                    >
-                      {node.pinned ? "★" : "☆"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(buildShareUri(node));
-                        props.onNotify(`URI скопирован: ${node.name}`);
-                      }}
-                      className="rounded bg-rs-surface/70 px-1 py-0.5 text-[8px] text-rs-text hover:opacity-80"
-                    >
-                      URI
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQrNode(node)}
-                      className="rounded bg-rs-surface/70 px-1 py-0.5 text-[8px] text-rs-text hover:opacity-80"
-                      title="QR-код для переноса на телефон"
-                    >
-                      QR
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => props.onSelectPreferred(tag)}
-                      disabled={busy}
-                      className={`rounded px-2 py-0.5 text-[9px] font-semibold transition ${
-                        selected || clashProxies.primary_now === tag
-                          ? "bg-rs-green text-slate-950"
-                          : "bg-rs-accent/20 text-rs-accent hover:bg-rs-accent/35"
-                      }`}
-                    >
-                      {selected || clashProxies.primary_now === tag ? "Активен" : "Выбрать"}
-                    </button>
-                    <button type="button" onClick={() => props.onRemoveServer(node.id)} className="text-[11px] text-rs-red" title="Удалить">
-                      ✕
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                      <h3 className="min-w-0 flex-1 truncate text-[12.5px] font-bold" title={node.name}>
+                        {node.name}
+                      </h3>
+                      {lat >= 0 && (
+                        <span
+                          className={cx(
+                            "tnum flex-none font-mono text-[11px] font-bold",
+                            lat < 180 ? "t-ok" : lat < 400 ? "t-warn" : "t-danger",
+                          )}
+                        >
+                          {lat} мс
+                        </span>
+                      )}
+                    </div>
 
+                    <div className="flex items-center gap-1.5">
+                      <p className="tnum min-w-0 flex-1 truncate font-mono text-[10px] text-[rgb(var(--rs-muted))]">
+                        {node.server}:{node.port}
+                      </p>
+                      <span className="flex flex-none items-center gap-1">
+                        {node.verified_hf && <Badge tone="ok">HF</Badge>}
+                        {node.verified_claude && <Badge tone="ok">AI</Badge>}
+                        {node.verified_telegram && <Badge tone="ok">TG</Badge>}
+                        {node.verified_youtube && <Badge tone="ok">YT</Badge>}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 border-t border-[rgb(var(--rs-border)/0.6)] pt-2">
+                      <IconButton
+                        size="sm"
+                        icon={node.pinned ? "pin" : "star-outline"}
+                        label={node.pinned ? "Открепить" : "Закрепить"}
+                        aria-pressed={node.pinned}
+                        disabled={busy}
+                        onClick={() => props.onTogglePin(node.id)}
+                        className={node.pinned ? "!border-[rgb(var(--warn)/0.4)] !text-[rgb(var(--warn))]" : ""}
+                      />
+                      <IconButton
+                        size="sm"
+                        icon="copy"
+                        label="Копировать URI"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(buildShareUri(node));
+                          props.onNotify(`URI скопирован: ${node.name}`);
+                        }}
+                      />
+                      <IconButton size="sm" icon="qr" label="QR-код для телефона" onClick={() => setQrNode(node)} />
+                      <Button
+                        size="xs"
+                        variant={activeNow ? "success" : "primary"}
+                        disabled={busy}
+                        onClick={() => props.onSelectPreferred(tag)}
+                        className="ml-auto"
+                      >
+                        {activeNow ? (
+                          <>
+                            <Icon name="check" size={12} /> Активен
+                          </>
+                        ) : (
+                          "Выбрать"
+                        )}
+                      </Button>
+                      <IconButton size="sm" variant="danger" icon="trash" label="Удалить сервер" disabled={busy} onClick={() => props.onRemoveServer(node.id)} />
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* --------------------------- Import + Worker ---------------------------- */}
       <div className="rs-grid-wide">
-        <section className="rs-card space-y-2">
-          <h2 className="text-xs font-semibold text-rs-text">Добавить личный узел / импорт URI</h2>
+        <Card icon="download" title="Добавить узел / импорт URI">
           <textarea
             value={props.uriInput}
             onChange={(e) => props.setUriInput(e.target.value)}
-            rows={2}
+            rows={3}
             placeholder="vless://, hy2://, tuic://, trojan://, ss://, wg://, socks5://, ssh://"
-            className="rs-input font-mono text-[10px]"
+            aria-label="URI сервера или подписки"
+            className="input input-mono"
           />
-          <div className="flex gap-1.5">
-            <button
-              type="button"
+          <div className="mt-2.5 flex gap-2">
+            <Button
+              block
+              icon="clipboard"
+              disabled={busy}
               onClick={() => {
                 void navigator.clipboard
                   ?.readText()
@@ -314,96 +390,128 @@ export function ServersTab(props: {
                   })
                   .catch(() => props.onNotify("Нет доступа к буферу обмена"));
               }}
-              disabled={busy}
-              className="rs-btn flex-1"
             >
               Из буфера
-            </button>
-            <button type="button" onClick={() => props.onImportUris()} disabled={busy || !props.uriInput.trim()} className="rs-btn-primary flex-1">
+            </Button>
+            <Button block variant="primary" icon="plus" disabled={busy || !props.uriInput.trim()} onClick={() => props.onImportUris()}>
               Импортировать
-            </button>
+            </Button>
           </div>
-          <button type="button" onClick={props.onOpenRelayWizard} className="rs-btn w-full text-[10px]">
+          <Button block variant="ghost" size="sm" icon="wand" className="mt-2" onClick={props.onOpenRelayWizard}>
             Мастер личного релея (Deno / VPS / SSH)
-          </button>
-        </section>
+          </Button>
+        </Card>
 
-        <section className="rs-card space-y-1.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-rs-text">WARP и Cloudflare Worker релеи</h2>
-            <button type="button" onClick={() => setShowWorkerDrawer((v) => !v)} className="text-[10px] text-rs-accent">
+        <Card
+          icon="globe"
+          title="WARP и Cloudflare-релеи"
+          action={
+            <button type="button" className="card-action" aria-expanded={showWorkerDrawer} onClick={() => setShowWorkerDrawer((v) => !v)}>
               {showWorkerDrawer ? "Скрыть" : "Показать"}
             </button>
-          </div>
-          {showWorkerDrawer && (
-            <div className="space-y-2 pt-1">
-              <div className="flex gap-1.5">
-                <button type="button" onClick={props.onEdgeScan} disabled={busy} className="rs-btn flex-1">Edge IP</button>
-                <button type="button" onClick={props.onWarpScan} disabled={busy} className="rs-btn flex-1">WARP UDP</button>
+          }
+        >
+          {!showWorkerDrawer ? (
+            <p className="text-[11.5px] text-[rgb(var(--rs-muted))]">
+              Сканирование WARP UDP и региональные ProxyIP-релеи. Раздел развёрнут по умолчанию скрыт, чтобы не
+              занимать место.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-2 gap-2">
+                <Button size="sm" icon="globe" disabled={busy} onClick={props.onEdgeScan}>
+                  Edge IP
+                </Button>
+                <Button size="sm" icon="network" disabled={busy} onClick={props.onWarpScan}>
+                  WARP UDP
+                </Button>
               </div>
+
               {edgePings.length > 0 && (
-                <div className="flex flex-wrap gap-1 text-[10px]">
-                  {edgePings.slice(0, 4).map((e) => (
-                    <span key={e.tag} className={`rounded px-1.5 py-0.5 font-mono ${e.reachable ? "bg-rs-green/15 text-rs-green" : "bg-rs-red/15 text-rs-red"}`}>
-                      {e.tag}: {e.reachable ? `${e.latency_ms}мс` : "×"}
+                <div className="flex flex-wrap gap-1.5">
+                  {edgePings.slice(0, 6).map((e) => (
+                    <span
+                      key={e.tag}
+                      className={cx(
+                        "badge",
+                        e.reachable ? "badge-ok" : "badge-danger",
+                      )}
+                    >
+                      {e.tag}: {e.reachable ? `${e.latency_ms} мс` : "×"}
                     </span>
                   ))}
                 </div>
               )}
+
               {scan && (
-                <div className="text-[10px] text-rs-muted">
-                  WARP scan: {scan.probed} проверено, {scan.endpoints.length} найдено ({scan.duration_ms} мс)
-                </div>
+                <p className="rounded-lg bg-[rgb(var(--rs-elevated)/0.6)] px-2.5 py-1.5 text-[10.5px] text-[rgb(var(--rs-muted))]">
+                  WARP: проверено <span className="tnum font-bold text-[rgb(var(--rs-text))]">{scan.probed}</span>, найдено{" "}
+                  <span className="tnum font-bold t-ok">{scan.endpoints.length}</span> за{" "}
+                  <span className="tnum">{scan.duration_ms} мс</span>
+                  {scan.skipped_quarantined > 0 ? `, в карантине: ${scan.skipped_quarantined}` : ""}
+                </p>
               )}
-              <div className="space-y-1">
+
+              <div className="flex flex-col gap-1.5">
                 {catalog.relays.map((relay) => {
                   const enabled = profile.extra_worker_relays.includes(relay.id);
                   return (
-                    <div key={relay.id} className="flex items-center gap-2 rounded-xl border border-rs-border/60 bg-rs-elevated/60 px-2 py-1">
-                      <span className="rounded bg-rs-accent/15 px-1.5 py-0.5 text-[9px] font-bold text-rs-accent">{relay.region}</span>
-                      <p className="min-w-0 flex-1 truncate text-[10px] font-medium text-rs-text">{relay.name}</p>
-                      <input type="checkbox" checked={enabled} onChange={() => props.onToggleRelay(relay)} className="accent-sky-400" />
+                    <div key={relay.id} className="list-row !py-2">
+                      <Badge tone="accent" className="flex-none">
+                        {relay.region}
+                      </Badge>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[11.5px] font-semibold">{relay.name}</p>
+                        <p className="truncate text-[10px] text-[rgb(var(--rs-muted))]">{relay.description}</p>
+                      </div>
+                      <Switch checked={enabled} onChange={() => props.onToggleRelay(relay)} label={`Релей ${relay.name}`} />
                     </div>
                   );
                 })}
               </div>
             </div>
           )}
-        </section>
+        </Card>
       </div>
 
+      {/* -------------------------------- QR modal ------------------------------- */}
       {qrNode && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div className="rs-card w-full max-w-xs space-y-2.5 border-rs-accent/50 p-4 text-center">
-            <div className="flex items-center justify-between">
-              <h3 className="truncate text-xs font-bold text-rs-text">{qrNode.name}</h3>
-              <button type="button" onClick={() => setQrNode(null)} className="text-xs text-rs-muted hover:text-rs-text">✕</button>
-            </div>
-            <div className="flex justify-center rounded-xl bg-white p-2.5">
-              <img
-                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderQrSvg(buildShareUri(qrNode), 4, 2))}`}
-                alt={qrNode.name}
-                className="h-44 w-44"
-              />
-            </div>
-            <p className="font-mono text-[9px] text-rs-muted">{qrNode.server}:{qrNode.port}</p>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
+        <Modal
+          title={qrNode.name}
+          icon="qr"
+          width={340}
+          onClose={() => setQrNode(null)}
+          footer={
+            <>
+              <Button
+                icon="copy"
                 onClick={() => {
                   void navigator.clipboard?.writeText(buildShareUri(qrNode));
                   props.onNotify(`URI скопирован: ${qrNode.name}`);
                 }}
-                className="rs-btn-primary flex-1 text-[10px]"
               >
                 Копировать URI
-              </button>
-              <button type="button" onClick={() => setQrNode(null)} className="rs-btn flex-1 text-[10px]">
+              </Button>
+              <Button variant="primary" onClick={() => setQrNode(null)}>
                 Закрыть
-              </button>
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col items-center gap-3 text-center">
+            <div className="rounded-2xl bg-white p-3 shadow-inner">
+              <img
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderQrSvg(buildShareUri(qrNode), 4, 2))}`}
+                alt={`QR-код сервера ${qrNode.name}`}
+                className="h-48 w-48"
+              />
             </div>
+            <p className="tnum font-mono text-[10.5px] text-[rgb(var(--rs-muted))]">
+              {qrNode.server}:{qrNode.port}
+            </p>
+            <p className="text-[11px] text-[rgb(var(--rs-muted))]">Отсканируйте камерой телефона для импорта узла.</p>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

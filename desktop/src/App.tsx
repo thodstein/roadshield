@@ -8,6 +8,9 @@ import { RoutesTab } from "./components/RoutesTab";
 import { ServersTab } from "./components/ServersTab";
 import { SettingsTab } from "./components/SettingsTab";
 import { ToastStack } from "./components/ToastStack";
+import { BottomNav, PAGE_META, SidebarNav } from "./components/Nav";
+import { Icon } from "./components/icons";
+import { StatusDot, cx } from "./components/ui";
 import {
   initialProfile,
   initialStatus,
@@ -39,7 +42,7 @@ import {
   type UiTheme,
   type WatchdogStatus,
 } from "./types";
-import { buildProfilePayload, customTag, parseProfileJson } from "./utils";
+import { buildProfilePayload, customTag, formatTimer, parseProfileJson } from "./utils";
 
 const ONBOARDING_KEY = "roadshield_onboarding_v160_done";
 const THEME_KEY = "roadshield_theme";
@@ -503,109 +506,126 @@ export default function App() {
     setShowOnboarding(false);
   };
 
+  const shellStatus: { tone: "neutral" | "ok" | "warn" | "danger"; label: string } = !status.running
+    ? { tone: "neutral", label: "Отключено" }
+    : quickProbe && !quickProbe.ok
+      ? { tone: "danger", label: "Нет выхода" }
+      : quickProbe?.ok
+        ? { tone: "ok", label: "Защищено" }
+        : { tone: "warn", label: "Подключение…" };
+
+  const sidebarFooter = (
+    <>
+      <div className="rs-side-status">
+        <StatusDot tone={shellStatus.tone} pulse={status.running && shellStatus.tone === "warn"} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[11.5px] font-bold text-rs-text">{shellStatus.label}</span>
+          <span className="tnum block truncate text-[10px] text-rs-muted">
+            {serviceOnline ? "CoreService" : "Portable"} · v2.6.0
+            {status.running ? ` · ${formatTimer(status.uptime_seconds)}` : ""}
+            {status.mixed_port && status.mixed_port !== 10808 ? ` · :${status.mixed_port}` : ""}
+          </span>
+        </span>
+      </div>
+      {netInfo?.ssid && (
+        <div className="rs-side-status">
+          <Icon name="wifi" size={14} className="flex-none text-rs-accent" />
+          <span className="min-w-0 flex-1 truncate" title={netInfo.ssid}>
+            {netInfo.ssid}
+          </span>
+        </div>
+      )}
+    </>
+  );
+
   return (
-    <div className="flex h-full w-full flex-col gap-2 bg-rs-bg p-3 text-rs-text">
-      <header className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-rs-accent/15 ring-1 ring-rs-accent/40">
-            <svg viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-rs-accent" strokeWidth={2}>
-              <path d="M12 2L4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z" />
-              <path d="M9 12l2 2 4-4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+    <div className="rs-shell">
+      <SidebarNav tab={tab} onNavigate={setTab} footer={sidebarFooter} />
+
+      <div className="rs-maincol">
+        <header className="rs-topbar">
+          <div className="rs-topbar-titles">
+            <h1 className="rs-topbar-title">{PAGE_META[tab].title}</h1>
+            <p className="rs-topbar-sub">{PAGE_META[tab].subtitle}</p>
           </div>
-          <div>
-            <div className="flex items-center gap-1.5">
-              <h1 className="text-sm font-bold tracking-tight text-rs-text">RoadShield</h1>
-              <span className={`h-2 w-2 rounded-full ${status.running ? "bg-rs-green" : "bg-rs-muted"}`} />
-            </div>
-            <p className="text-[10px] text-rs-muted">
-              v2.6.0 • {serviceOnline ? "CoreService OK" : "Portable"}
-              {netInfo?.ssid ? ` • ${netInfo.ssid}` : ""}
-              {status.running && status.mixed_port && status.mixed_port !== 10808 ? ` • :${status.mixed_port}` : ""}
-            </p>
-          </div>
-        </div>
-        <nav className="flex rounded-xl border border-rs-border bg-rs-surface p-0.5">
-          {([
-            ["home", "Главная"],
-            ["servers", "Серверы"],
-            ["routes", "Маршруты"],
-            ["mesh", "Меш"],
-            ["settings", "Опции"],
-          ] as const).map(([key, label]) => (
+          <div className="rs-topbar-actions">
+            <span className={cx("pill hidden sm:inline-flex", shellStatus.tone === "ok" && "pill-ok", shellStatus.tone === "warn" && "pill-warn", shellStatus.tone === "danger" && "pill-danger")}>
+              <StatusDot tone={shellStatus.tone} pulse={shellStatus.tone === "warn"} />
+              {shellStatus.label}
+              {status.running && <span className="tnum opacity-80">· {formatTimer(status.uptime_seconds)}</span>}
+            </span>
             <button
-              key={key}
               type="button"
-              onClick={() => setTab(key)}
-              aria-current={tab === key ? "page" : undefined}
-              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rs-accent ${
-                tab === key ? "bg-rs-accent text-slate-950" : "text-rs-muted hover:text-rs-text"
-              }`}
+              className="btn btn-icon btn-sm"
+              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              aria-label={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}
+              title={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
             >
-              {key === "mesh" && (
-                <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} aria-hidden="true">
-                  <circle cx="5" cy="6" r="2.2" />
-                  <circle cx="19" cy="6" r="2.2" />
-                  <circle cx="12" cy="18" r="2.2" />
-                  <path d="M7 7.2 10.6 16M17 7.2 13.4 16M7.2 6h9.6" strokeLinecap="round" />
-                </svg>
-              )}
-              {label}
+              <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
             </button>
-          ))}
-        </nav>
-      </header>
+          </div>
+        </header>
 
-      {netInfo?.competing_vpn && (
-        <div className="rounded-xl border border-rs-yellow/40 bg-rs-yellow/10 px-2.5 py-1.5 text-[10px] text-rs-yellow">
-          Обнаружен другой VPN-адаптер (<span className="font-mono">{netInfo.competing_vpn}</span>). Отключите его перед запуском TUN.
+        <div className="rs-banner-stack">
+          {netInfo?.competing_vpn && (
+            <div className="banner banner-warn" role="status">
+              <Icon name="alert" size={16} className="flex-none" />
+              <span className="banner-body">
+                Обнаружен другой VPN-адаптер (<span className="mono">{netInfo.competing_vpn}</span>). Отключите его перед запуском TUN.
+              </span>
+            </div>
+          )}
+
+          {svcDiag && (!svcDiag.reachable || !svcDiag.version_matches) && (
+            <div className="banner banner-warn" role="status">
+              <Icon name="shield" size={16} className="flex-none" />
+              <span className="banner-body">
+                {!svcDiag.reachable
+                  ? "Служба RoadShieldCoreService не запущена (портативный режим)."
+                  : "Установлена старая версия RoadShieldCoreService."}
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void run("Установка службы", async () => {
+                    pushToast(await invoke<string>("install_or_update_core_service"), "success");
+                    setSvcDiag(await invoke("get_service_diagnostics"));
+                  })
+                }
+                className="btn btn-xs flex-none"
+              >
+                <Icon name="download" size={12} />
+                Обновить (UAC)
+              </button>
+            </div>
+          )}
+
+          {desktopUpdate?.available && desktopUpdate.manifest && (
+            <div className="banner banner-ok" role="status">
+              <Icon name="sparkles" size={16} className="flex-none" />
+              <span className="banner-body">
+                Доступна версия <strong>v{desktopUpdate.manifest.version}</strong> (проверка SHA-256).
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void run("Установка обновления", async () => {
+                    if (!desktopUpdate.manifest) return;
+                    pushToast(await invoke<string>("install_desktop_update", { manifest: desktopUpdate.manifest }), "success");
+                  })
+                }
+                className="btn-primary btn-xs flex-none"
+              >
+                Установить
+              </button>
+            </div>
+          )}
         </div>
-      )}
 
-      {svcDiag && (!svcDiag.reachable || !svcDiag.version_matches) && (
-        <div className="flex items-center gap-2 rounded-xl border border-rs-yellow/40 bg-rs-yellow/10 px-2.5 py-1.5 text-[10px] text-rs-yellow">
-          <span className="flex-1">
-            {!svcDiag.reachable
-              ? "Служба RoadShieldCoreService не запущена (портативный режим)."
-              : "Установлена старая версия RoadShieldCoreService."}
-          </span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void run("Установка службы", async () => {
-                pushToast(await invoke<string>("install_or_update_core_service"), "success");
-                setSvcDiag(await invoke("get_service_diagnostics"));
-              })
-            }
-            className="rs-btn shrink-0 py-0.5 text-[9px]"
-          >
-            Обновить (UAC)
-          </button>
-        </div>
-      )}
-
-      {desktopUpdate?.available && desktopUpdate.manifest && (
-        <div className="flex items-center gap-2 rounded-xl border border-rs-green/40 bg-rs-green/10 px-2.5 py-1.5 text-[10px] text-rs-green">
-          <span className="flex-1">
-            Доступна версия <strong>v{desktopUpdate.manifest.version}</strong> (проверка SHA-256).
-          </span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void run("Установка обновления", async () => {
-                if (!desktopUpdate.manifest) return;
-                pushToast(await invoke<string>("install_desktop_update", { manifest: desktopUpdate.manifest }), "success");
-              })
-            }
-            className="rs-btn-primary shrink-0 py-0.5 text-[9px]"
-          >
-            Установить
-          </button>
-        </div>
-      )}
-
+        <main className="rs-content">
+          <div className="rs-content-inner">
       {tab === "home" && (
         <HomeTab
           status={status}
@@ -1075,6 +1095,11 @@ export default function App() {
           }
         />
       )}
+          </div>
+        </main>
+      </div>
+
+      <BottomNav tab={tab} onNavigate={setTab} />
 
       {showRelayWizard && (
         <PrivateRelayWizardModal

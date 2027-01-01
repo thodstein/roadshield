@@ -46,6 +46,16 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             val profile by viewModel.profile.collectAsState()
+            androidx.compose.runtime.SideEffect {
+                val dark = profile.darkTheme
+                val barColor = android.graphics.Color.parseColor(if (dark) "#070B10" else "#F4F7FB")
+                window.statusBarColor = barColor
+                window.navigationBarColor = barColor
+                androidx.core.view.WindowInsetsControllerCompat(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
             RoadShieldTheme(darkTheme = profile.darkTheme, accentColor = profile.accentColor) {
                 RoadShieldApp(
                     vm = viewModel,

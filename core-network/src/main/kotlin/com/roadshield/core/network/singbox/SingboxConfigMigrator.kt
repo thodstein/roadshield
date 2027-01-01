@@ -337,11 +337,12 @@ object SingboxConfigMigrator {
                 val inbound = element as? JsonObject ?: return@map element
                 if (inbound.stringOrNull("type") != "tun") return@map element
                 val stack = inbound.stringOrNull("stack")?.lowercase()
-                // Bundled libbox.aar is built without `-tags with_gvisor`, so `mixed`/`gvisor`
-                // fail at `start inbound/tun[tun-in]`. Use `system` stack at runtime.
-                if (stack == null || stack == "mixed" || stack == "gvisor") {
+                // Bundled libbox.aar is built with `-tags with_gvisor`; the pure gVisor stack is
+                // the supported data plane on Android VpnService (it does not depend on kernel
+                // routing of a local TCP listener, so the app can stay excluded from its own VPN).
+                if (stack != "gvisor") {
                     val updated = LinkedHashMap<String, JsonElement>(inbound)
-                    updated["stack"] = JsonPrimitive("system")
+                    updated["stack"] = JsonPrimitive("gvisor")
                     JsonObject(updated)
                 } else {
                     element

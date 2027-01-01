@@ -22,7 +22,6 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.system.OsConstants
 import androidx.core.app.NotificationCompat
-import java.net.InetAddress
 import com.roadshield.app.BuildConfig
 import com.roadshield.app.MainActivity
 import com.roadshield.app.R
@@ -44,7 +43,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
-import java.util.concurrent.atomic.AtomicBoolean
 import libbox.AutoRedirectHandler
 import libbox.AutoRedirectSession
 import libbox.BridgeOptions
@@ -62,15 +60,14 @@ import libbox.OverrideOptions
 import libbox.PlatformInterface
 import libbox.PlatformUser
 import libbox.RoutePrefixIterator
-import libbox.SetupOptions
 import libbox.ShellSession
 import libbox.StringIterator
 import libbox.SystemProxyStatus
 import libbox.TunOptions
 import libbox.WIFIState
 import org.koin.android.ext.android.inject
-import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.NetworkInterface as JavaNetworkInterface
 import libbox.NetworkInterface as LibboxNetworkInterface
 
@@ -86,6 +83,10 @@ class RoadShieldVpnService :
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var statsJob: Job? = null
     private var watchdogJob: Job? = null
+
+    /** Set by disconnect/stop/fail; a connect coroutine that acquires the lock afterwards aborts. */
+    @Volatile
+    private var serviceStopping: Boolean = false
 
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
@@ -169,10 +170,17 @@ class RoadShieldVpnService :
             return
         }
         excludedPackages = profile.excludedPackages
+        serviceStopping = false
         VpnRuntime.setState(ConnectionState.CONNECTING)
-        VpnRuntime.appendLog("vpn: starting libbox (${configJson.length} bytes, excluded=${profile.excludedPackages.size}, channel=$requestedChannel)")
+        VpnRuntime.appendLog(
+            "vpn: starting libbox (${configJson.length} bytes, excluded=${profile.excludedPackages.size}, channel=$requestedChannel)",
+        )
         scope.launch(Dispatchers.IO) {
             connectMutex.withLock {
+                if (serviceStopping) {
+                    VpnRuntime.appendLog("vpn: connect aborted, service is stopping")
+                    return@withLock
+                }
                 val previousServer = commandServer
                 if (previousServer != null) {
                     commandServer = null
@@ -191,31 +199,30 @@ class RoadShieldVpnService :
                 VpnRuntime.setActiveChannel(requestedChannel, requestedLatency)
                 VpnRuntime.setActiveProxyPort(if (profile.routingMode == RoutingMode.DNS_ONLY) null else profile.hotspot.proxyPort)
                 VpnRuntime.setState(ConnectionState.CONNECTED)
-                VpnRuntime.appendLog("vpn: libbox started ($requestedChannel, proxyPort=${if (profile.routingMode == RoutingMode.DNS_ONLY) "none" else profile.hotspot.proxyPort})")
-                val statusLabel = if (requestedLatency != null) "$requestedChannel • ${requestedLatency} мс" else requestedChannel
+                VpnRuntime.appendLog(
+                    "vpn: libbox started ($requestedChannel, proxyPort=${if (profile.routingMode == RoutingMode.DNS_ONLY) "none" else profile.hotspot.proxyPort})",
+                )
+                val statusLabel = if (requestedLatency != null) "$requestedChannel • $requestedLatency мс" else requestedChannel
                 updateNotification("Подключено", "Активный канал: $statusLabel")
                 RoadShieldWidgetProvider.updateAll(this@RoadShieldVpnService)
                 startPacServerIfNeeded(profile)
                 startStatsLoop(statusLabel)
                 startWatchdogLoop(profile)
-                if (profile.routingMode != RoutingMode.DNS_ONLY && profile.clashApiSecret.isNotBlank()) {
+                if (profile.routingMode != RoutingMode.DNS_ONLY) {
                     scope.launch(Dispatchers.IO) {
                         delay(700L)
+                        val secret =
+                            repository.profile.value.clashApiSecret
+                                .ifBlank { profile.clashApiSecret }
+                        if (secret.isBlank()) return@launch
                         runCatching {
-                            val encoded = java.net.URLEncoder.encode("primary-auto-out", "UTF-8")
-                            val url = java.net.URL("http://127.0.0.1:9090/proxies/$encoded/delay?timeout=4000&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
-                            val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
-                                requestMethod = "GET"
-                                connectTimeout = 3000
-                                readTimeout = 5000
-                                setRequestProperty("Authorization", "Bearer ${profile.clashApiSecret}")
-                            }
-                            try {
-                                val code = conn.responseCode
-                                VpnRuntime.appendLog("vpn: initial urltest retest HTTP $code")
-                            } finally {
-                                conn.disconnect()
-                            }
+                            val clash =
+                                com.roadshield.app.data
+                                    .ClashApiClient(CLASH_API_PORT, secret)
+                            clash.testGroup("primary-auto-out")
+                            clash.testGroup("non-worker-auto-out")
+                            if (repository.profile.value.mesh.enabled) clash.testGroup("mesh-auto-out")
+                            VpnRuntime.appendLog("vpn: initial urltest retest done")
                         }
                     }
                 }
@@ -224,26 +231,8 @@ class RoadShieldVpnService :
     }
 
     private fun startLibbox(configJson: String) {
-        if (libboxInitialized.compareAndSet(false, true)) {
-            val setup =
-                SetupOptions().apply {
-                    basePath = filesDir.absolutePath
-                    workingPath = filesDir.absolutePath
-                    tempPath = cacheDir.absolutePath
-                    fixAndroidStack = true
-                    logMaxLines = 500
-                    debug = false
-                    appVersion = BuildConfig.VERSION_NAME
-                    appMarketingVersion = BuildConfig.VERSION_NAME
-                    crashReportSource = "roadshield"
-                }
-            try {
-                Libbox.setup(setup)
-                VpnRuntime.appendLog("vpn: libbox setup ok")
-            } catch (err: Throwable) {
-                libboxInitialized.set(false)
-                throw err
-            }
+        if (LibboxRuntime.ensureSetup(this, BuildConfig.VERSION_NAME)) {
+            VpnRuntime.appendLog("vpn: libbox setup ok")
         }
         val handler =
             object : CommandServerHandler {
@@ -331,64 +320,140 @@ class RoadShieldVpnService :
             }
     }
 
-    private fun startWatchdogLoop(profile: RoadShieldProfile) {
+    /**
+     * Proactive stability loop. The secret and settings are read from the live repository
+     * profile (the Intent profile is sanitized and has an empty Clash secret). Escalation
+     * ladder: lightweight delay probe -> urltest group re-measure -> live selector repair ->
+     * heal use case -> full pool refresh + clean reconnect. DNS-only mode has no proxy groups
+     * and is skipped here (its health is checked by the repository's DNS probe).
+     */
+    private fun startWatchdogLoop(initialProfile: RoadShieldProfile) {
         watchdogJob?.cancel()
-        if (!profile.watchdogEnabled) return
-        val intervalMs = if (profile.dataSaverEnabled) 60_000L else 25_000L
-        val secret = profile.clashApiSecret
-        if (secret.isBlank()) return
+        if (!initialProfile.watchdogEnabled) return
         watchdogJob =
             scope.launch(Dispatchers.IO) {
-                val client =
-                    okhttp3.OkHttpClient
-                        .Builder()
-                        .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
-                        .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
-                        .build()
                 var failures = 0
                 var lastFullFixMs = 0L
                 while (true) {
-                    delay(intervalMs)
+                    val liveProfile = repository.profile.value
+                    delay(
+                        com.roadshield.app.data.ConnectionStabilityPolicy
+                            .intervalMs(liveProfile.dataSaverEnabled),
+                    )
                     if (VpnRuntime.state.value != ConnectionState.CONNECTED) continue
-                    val probeReq =
-                        okhttp3.Request
-                            .Builder()
-                            .url("http://127.0.0.1:9090/proxies/primary-auto-out/delay?timeout=4000&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
-                            .header("Authorization", "Bearer $secret")
-                            .build()
-                    val ok = runCatching { client.newCall(probeReq).execute().use { it.isSuccessful } }.getOrDefault(false)
-                    if (ok) {
+                    if (liveProfile.routingMode == RoutingMode.DNS_ONLY) continue
+                    val secret = liveProfile.clashApiSecret
+                    if (secret.isBlank()) continue
+                    val clash =
+                        com.roadshield.app.data
+                            .ClashApiClient(CLASH_API_PORT, secret)
+                    val primaryDelay = clash.probeDelay(GROUP_PRIMARY)
+                    if (com.roadshield.app.data.ConnectionStabilityPolicy
+                            .classifyDelay(primaryDelay) !=
+                        com.roadshield.app.data.ConnectionStabilityPolicy.Probe.DEAD
+                    ) {
+                        if (failures > 0) {
+                            VpnRuntime.appendLog("watchdog: route healthy again (${primaryDelay}ms)")
+                        }
                         failures = 0
                         continue
                     }
                     failures++
-                    if (failures >= 2) {
-                        VpnRuntime.appendLog("watchdog: degraded route, retesting urltest groups")
-                        listOf("primary-auto-out", "non-worker-auto-out").forEach { grp ->
-                            val req =
-                                okhttp3.Request
-                                    .Builder()
-                                    .url("http://127.0.0.1:9090/group/$grp/delay?timeout=4500&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
-                                    .header("Authorization", "Bearer $secret")
-                                    .build()
-                            runCatching { client.newCall(req).execute().use { } }
+                    if (!com.roadshield.app.data.ConnectionStabilityPolicy
+                            .shouldRetestGroups(failures)
+                    ) {
+                        continue
+                    }
+                    VpnRuntime.appendLog("watchdog: degraded route (fail=$failures), re-measuring groups")
+                    val groups =
+                        buildList {
+                            add(GROUP_PRIMARY)
+                            add(GROUP_NON_WORKER)
+                            if (liveProfile.mesh.enabled) add(GROUP_MESH_AUTO)
                         }
-                        delay(4_000)
-                        val recovered = runCatching { client.newCall(probeReq).execute().use { it.isSuccessful } }.getOrDefault(false)
-                        if (recovered) {
-                            failures = 0
-                            VpnRuntime.appendLog("watchdog: recovered via seamless node switch")
-                        } else {
-                            val now = System.currentTimeMillis()
-                            if (now - lastFullFixMs >= 120_000L) {
-                                lastFullFixMs = now
-                                VpnRuntime.appendLog("watchdog: triggering heal connection")
-                                runCatching { repository.fixConnection() }
-                            }
-                        }
+                    groups.forEach { group -> runCatching { clash.testGroup(group) } }
+                    delay(com.roadshield.app.data.ConnectionStabilityPolicy.GROUP_SETTLE_MS)
+                    val recheck = clash.probeDelay(GROUP_PRIMARY)
+                    if (com.roadshield.app.data.ConnectionStabilityPolicy
+                            .classifyDelay(recheck) !=
+                        com.roadshield.app.data.ConnectionStabilityPolicy.Probe.DEAD
+                    ) {
+                        failures = 0
+                        VpnRuntime.appendLog("watchdog: recovered via seamless urltest switch")
+                        continue
+                    }
+                    // Live repair of service selectors pinned to a dead custom node.
+                    runCatching { repairDeadSelectors(clash) }
+                    val afterRepair = clash.probeDelay(GROUP_PRIMARY)
+                    if (com.roadshield.app.data.ConnectionStabilityPolicy
+                            .classifyDelay(afterRepair) !=
+                        com.roadshield.app.data.ConnectionStabilityPolicy.Probe.DEAD
+                    ) {
+                        failures = 0
+                        VpnRuntime.appendLog("watchdog: recovered via live selector switch")
+                        continue
+                    }
+                    if (!com.roadshield.app.data.ConnectionStabilityPolicy
+                            .shouldEscalate(failures)
+                    ) {
+                        continue
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastFullFixMs < com.roadshield.app.data.ConnectionStabilityPolicy.FULL_HEAL_COOLDOWN_MS) continue
+                    lastFullFixMs = now
+                    VpnRuntime.appendLog("watchdog: triggering heal connection")
+                    val healed = runCatching { repository.fixConnection() }.getOrNull()
+                    val greenCount =
+                        healed?.health?.count {
+                            it.status == com.roadshield.core.health.HealthStatus.GREEN
+                        } ?: 0
+                    val yellowCount =
+                        healed?.health?.count {
+                            it.status == com.roadshield.core.health.HealthStatus.YELLOW
+                        } ?: 0
+                    val totalCount = healed?.health?.size ?: 0
+                    if (healed == null ||
+                        com.roadshield.app.data.ConnectionStabilityPolicy
+                            .shouldRecoverFromHealth(greenCount, yellowCount, totalCount)
+                    ) {
+                        VpnRuntime.appendLog("watchdog: heal did not restore traffic, refreshing pool")
+                        runCatching { repository.recoverTunnelIfUnhealthy("watchdog: нет рабочего канала") }
                     }
                 }
             }
+    }
+
+    /**
+     * Moves service selectors whose explicit custom-node selection is dead back to their
+     * auto group. Selectors already on an auto group are left to urltest. The YouTube/media
+     * selectors never accept the Worker/primary group, so their fallback is the non-Worker
+     * auto group.
+     */
+    private fun repairDeadSelectors(clash: com.roadshield.app.data.ClashApiClient) {
+        val serviceGroups =
+            listOf(
+                "telegram-out" to GROUP_PRIMARY,
+                "claude-out" to GROUP_PRIMARY,
+                "ai-general-out" to GROUP_PRIMARY,
+                "huggingface-out" to GROUP_NON_WORKER,
+                "youtube-out" to GROUP_NON_WORKER,
+                "dev-cloud-out" to GROUP_NON_WORKER,
+                "media-travel-out" to GROUP_NON_WORKER,
+            )
+        serviceGroups.forEach { (group, autoGroup) ->
+            val current = clash.currentNode(group) ?: return@forEach
+            if (!current.startsWith("custom-")) return@forEach
+            val delay = clash.probeDelay(current, timeoutMs = 2_500)
+            if (delay != null && delay > 0) return@forEach
+            val members = clash.groupMembers(group)
+            val target =
+                autoGroup.takeIf { it in members }
+                    ?: members.firstOrNull { it.endsWith("-auto-out") }
+                    ?: return@forEach
+            if (clash.selectNode(group, target)) {
+                VpnRuntime.appendLog("watchdog: $group moved $current -> $target")
+            }
+        }
     }
 
     private fun handleFix() {
@@ -400,23 +465,17 @@ class RoadShieldVpnService :
 
     private fun handleRetestNode() {
         scope.launch(Dispatchers.IO) {
-            val secret = repository.profile.value.clashApiSecret
+            val profile = repository.profile.value
+            val secret = profile.clashApiSecret
             if (secret.isBlank()) return@launch
-            val client =
-                okhttp3.OkHttpClient
-                    .Builder()
-                    .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
-                    .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
-                    .build()
-            listOf("primary-auto-out", "non-worker-auto-out").forEach { grp ->
-                val req =
-                    okhttp3.Request
-                        .Builder()
-                        .url("http://127.0.0.1:9090/group/$grp/delay?timeout=4500&url=https%3A%2F%2Fdetectportal.firefox.com%2Fcanonical.html")
-                        .header("Authorization", "Bearer $secret")
-                        .build()
-                runCatching { client.newCall(req).execute().use { } }
-            }
+            val clash =
+                com.roadshield.app.data
+                    .ClashApiClient(CLASH_API_PORT, secret)
+            buildList {
+                add(GROUP_PRIMARY)
+                add(GROUP_NON_WORKER)
+                if (profile.mesh.enabled) add(GROUP_MESH_AUTO)
+            }.forEach { grp -> runCatching { clash.testGroup(grp) } }
             VpnRuntime.appendLog("vpn: node retest triggered from notification")
             if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
                 val label = VpnRuntime.activeChannel.value.ifBlank { "Активный туннель" }
@@ -426,6 +485,7 @@ class RoadShieldVpnService :
     }
 
     private fun handleDisconnect() {
+        serviceStopping = true
         repository.flushTrafficStats()
         statsJob?.cancel()
         statsJob = null
@@ -451,6 +511,7 @@ class RoadShieldVpnService :
     }
 
     private fun failAndStop(message: String) {
+        serviceStopping = true
         lastConfigJson = null
         VpnRuntime.appendLog("vpn: $message")
         VpnRuntime.setError(message)
@@ -574,7 +635,9 @@ class RoadShieldVpnService :
         } else {
             val disallowed = LinkedHashSet<String>(excludedPackages)
             forEachString(options.excludePackage) { disallowed += it }
-            // Keep our own app outside TUN so direct IP audits and sockets never loop.
+            // Keep our own app outside TUN so direct IP audits, feed discovery and node probes never
+            // loop through the proxy. The runtime TUN stack is pure gVisor (userspace), so it does
+            // not rely on kernel routing of a local listener from this package.
             disallowed += packageName
             disallowed.forEach { pkg -> runCatching { builder.addDisallowedApplication(pkg) } }
         }
@@ -586,7 +649,9 @@ class RoadShieldVpnService :
         if (underlying != null) {
             runCatching { setUnderlyingNetworks(arrayOf(underlying)) }
         }
-        VpnRuntime.appendLog("vpn: tun established fd=${pfd.fd} mtu=$mtu v4=$hasV4 v6=$hasV6 r4=$hasV4Route r6=$hasV6Route dns=$dnsCount underlying=${underlying != null}")
+        VpnRuntime.appendLog(
+            "vpn: tun established fd=${pfd.fd} mtu=$mtu v4=$hasV4 v6=$hasV6 r4=$hasV4Route r6=$hasV6Route dns=$dnsCount underlying=${underlying != null}",
+        )
         return pfd.fd
     }
 
@@ -730,7 +795,11 @@ class RoadShieldVpnService :
                 )
                 val dnsServers = lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
                 entry.setDNSServer(StringListIterator(dnsServers))
-                val searchDomains = lp.domains?.split(Regex("""[,\s]+"""))?.filter { it.isNotEmpty() }.orEmpty()
+                val searchDomains =
+                    lp.domains
+                        ?.split(Regex("""[,\s]+"""))
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
                 entry.setDNSSearchDomain(StringListIterator(searchDomains))
                 val gateways =
                     lp.routes
@@ -750,7 +819,9 @@ class RoadShieldVpnService :
 
     override fun includeAllNetworks(): Boolean = false
 
-    private val dnsExecutor = java.util.concurrent.Executors.newCachedThreadPool()
+    private val dnsExecutor =
+        java.util.concurrent.Executors
+            .newCachedThreadPool()
 
     override fun localDNSTransport(): LocalDNSTransport =
         object : LocalDNSTransport {
@@ -1133,8 +1204,13 @@ class RoadShieldVpnService :
         const val CHANNEL_ID = "roadshield_vpn"
         const val NOTIFICATION_ID = 1201
 
+        /** Loopback Clash API port of the runtime sing-box config ([CLASH_API_CONTROLLER]). */
+        const val CLASH_API_PORT = 9090
+        const val GROUP_PRIMARY = "primary-auto-out"
+        const val GROUP_NON_WORKER = "non-worker-auto-out"
+        const val GROUP_MESH_AUTO = "mesh-auto-out"
+
         private val connectMutex = Mutex()
-        private val libboxInitialized = AtomicBoolean(false)
         private val json = Json { ignoreUnknownKeys = true }
 
         fun connectIntent(

@@ -10,6 +10,8 @@ import type {
   TunnelStatus,
 } from "../types";
 import { customTag, describeMeshPath, regionFlag } from "../utils";
+import { Icon } from "./icons";
+import { Badge, Button, Card, EmptyState, Metric, StatusDot, ToggleRow, cx, healthTone, formatLatency } from "./ui";
 
 /**
  * MeshVPN (SmartRoute) tab — presentational only. All Tauri I/O lives in App;
@@ -43,50 +45,7 @@ function warningText(code: string): string {
   return WARNING_TEXT[code] ?? `Предупреждение планировщика: ${code}`;
 }
 
-function Switch(props: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  label?: string;
-  description?: string;
-  disabled?: boolean;
-  labelledBy?: string;
-}) {
-  const { checked, onChange, label, description, disabled, labelledBy } = props;
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={labelledBy ? undefined : label}
-      aria-labelledby={labelledBy}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rs-accent focus-visible:ring-offset-1 focus-visible:ring-offset-rs-surface disabled:opacity-50 ${
-        checked ? "border-rs-accent bg-rs-accent/80" : "border-rs-border bg-rs-elevated"
-      }`}
-    >
-      <span
-        aria-hidden="true"
-        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[3px]"
-        }`}
-      />
-      {description ? <span className="sr-only">{description}</span> : null}
-    </button>
-  );
-}
-
-function StatTile(props: { value: string | number; label: string; sub?: string; accent?: boolean }) {
-  return (
-    <div className="rounded-xl border border-rs-border/70 bg-rs-elevated/60 px-2.5 py-2">
-      <div className={`text-base font-bold leading-tight ${props.accent ? "text-rs-accent" : "text-rs-text"}`}>
-        {props.value}
-      </div>
-      <div className="text-[9px] font-medium uppercase tracking-wide text-rs-muted">{props.label}</div>
-      {props.sub ? <div className="mt-0.5 truncate text-[9px] text-rs-muted/80">{props.sub}</div> : null}
-    </div>
-  );
-}
+type Tone = "neutral" | "ok" | "warn" | "accent";
 
 function NodeChip(props: {
   flag: string;
@@ -99,24 +58,23 @@ function NodeChip(props: {
     typeof props.latency === "number" && props.latency > 0 ? `${Math.round(props.latency)} мс` : "RTT —";
   return (
     <div
-      className={`flex min-w-0 flex-1 items-center gap-2 rounded-xl border px-2.5 py-2 ${
-        props.tone === "entry"
-          ? "border-sky-400/30 bg-sky-400/10"
-          : props.tone === "exit"
-            ? "border-emerald-400/30 bg-emerald-400/10"
-            : "border-rs-border/70 bg-rs-elevated/60"
-      }`}
+      className={cx(
+        "flex min-w-0 flex-1 items-center gap-2.5 rounded-xl border px-3 py-2.5",
+        props.tone === "entry" && "border-[rgb(var(--rs-accent)/0.32)] bg-[rgb(var(--rs-accent)/0.08)]",
+        props.tone === "exit" && "border-[rgb(var(--ok)/0.32)] bg-[rgb(var(--ok)/0.08)]",
+        !props.tone && "border-[rgb(var(--rs-border)/0.8)] bg-[rgb(var(--rs-elevated)/0.5)]",
+      )}
     >
-      <span className="text-lg leading-none" aria-hidden="true">
+      <span className="text-[20px] leading-none" aria-hidden="true">
         {props.flag}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[11px] font-semibold text-rs-text" title={props.title}>
+        <div className="truncate text-[12px] font-bold" title={props.title}>
           {props.title}
         </div>
-        <div className="truncate text-[9px] text-rs-muted">
+        <div className="truncate text-[10px] text-[rgb(var(--rs-muted))]">
           {props.subtitle ? `${props.subtitle} · ` : ""}
-          {latency}
+          <span className="tnum">{latency}</span>
         </div>
       </div>
     </div>
@@ -216,28 +174,19 @@ export function MeshTab(props: {
           : settings.enabled
             ? "Туннель запущен без mesh-групп — нажмите СТОП и СТАРТ"
             : `VPN-режим (Mesh выключен) · ${clashProxies.primary_now || status.active_channel}`;
-  const phaseTone = busy
-    ? "bg-rs-yellow/15 text-rs-yellow"
+
+  const phaseTone: Tone = busy
+    ? "warn"
     : !running
-      ? "bg-rs-elevated text-rs-muted"
+      ? "neutral"
       : meshActive
-        ? "bg-rs-green/15 text-rs-green"
+        ? "ok"
         : meshLoading
-          ? "bg-rs-elevated text-rs-muted"
+          ? "neutral"
           : settings.enabled
-            ? "bg-rs-yellow/15 text-rs-yellow"
-            : "bg-rs-accent/15 text-rs-accent";
-  const phaseDot = busy
-    ? "bg-rs-yellow"
-    : !running
-      ? "bg-rs-muted"
-      : meshActive
-        ? "bg-rs-green"
-        : meshLoading
-          ? "bg-rs-muted"
-          : settings.enabled
-            ? "bg-rs-yellow"
-            : "bg-rs-accent";
+            ? "warn"
+            : "accent";
+
   const topologyHint = !running
     ? "Туннель не запущен — показан план маршрута. Нажмите «Подключить туннель»."
     : meshActive
@@ -248,170 +197,152 @@ export function MeshTab(props: {
 
   const updateDraft = (patch: Partial<MeshSettings>) => setDraft((prev) => ({ ...prev, ...patch }));
 
+  const pillToneClass =
+    phaseTone === "ok"
+      ? "pill-ok"
+      : phaseTone === "warn"
+        ? "pill-warn"
+        : phaseTone === "accent"
+          ? "pill-accent"
+          : "";
+
   return (
-    <div className="flex flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5 text-[11px]">
-      {/* Header */}
-      <section className="rs-card space-y-2.5">
+    <div className="stack">
+      {/* --------------------------------- Header --------------------------------- */}
+      <Card>
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold tracking-tight text-rs-text">MeshVPN</h2>
-              <span className="rounded-full border border-rs-accent/40 bg-rs-accent/10 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-rs-accent">
-                SmartRoute
-              </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[17px] font-extrabold tracking-tight">MeshVPN</h2>
+              <Badge tone="accent">SmartRoute</Badge>
             </div>
-            <p className="mt-0.5 text-[10px] leading-snug text-rs-muted">
-              Вход рядом с вами · выход рядом с сайтом. Автоматические цепочки вход→выход и страновые группы.
+            <p className="mt-1 max-w-[560px] text-[11.5px] leading-relaxed text-[rgb(var(--rs-muted))]">
+              Вход рядом с вами · выход рядом с сайтом. Автоматические цепочки вход→выход и страновые группы на базе
+              geoip.
             </p>
           </div>
-          <Switch
-            checked={settings.enabled}
-            onChange={props.onToggleEnabled}
-            label="Включить MeshVPN"
-            description="Главный переключатель MeshVPN"
-          />
+          <div className="flex flex-none flex-col items-center gap-1.5">
+            <StatusDot tone={settings.enabled ? "accent" : "neutral"} pulse={busy} />
+            <ToggleRow
+              title={<span className="sr-only">Включить MeshVPN</span>}
+              checked={settings.enabled}
+              onChange={props.onToggleEnabled}
+            />
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span role="status" aria-live="polite" className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-medium ${phaseTone}`}>
-            <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${phaseDot}`} />
-            {phase}
+
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <span role="status" aria-live="polite" className={cx("pill", pillToneClass)}>
+            <StatusDot tone={phaseTone} pulse={busy || meshLoading} />
+            <span className="truncate">{phase}</span>
           </span>
-          <div className="ml-auto flex items-center gap-1.5">
-            <button
-              type="button"
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              size="sm"
+              variant={running ? "danger" : "success"}
+              icon={running ? "stop" : "play"}
               onClick={props.onToggleTunnel}
               disabled={busy}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50 ${
-                running
-                  ? "border-rs-red/50 bg-rs-red/15 text-rs-red hover:bg-rs-red/25"
-                  : "border-rs-green/50 bg-rs-green/15 text-rs-green hover:bg-rs-green/25"
-              }`}
             >
               {running ? "Остановить" : "Подключить"}
-            </button>
-            <button
-              type="button"
-              onClick={props.onRefresh}
-              disabled={busy}
-              className="rs-btn-primary inline-flex items-center gap-1.5 py-1 text-[10px]"
-            >
-              {busy ? (
-                <svg className="h-3 w-3 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" className="opacity-25" />
-                  <path d="M22 12a10 10 0 0 0-10-10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-                </svg>
-              ) : (
-                <svg className="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} aria-hidden="true">
-                  <path d="M21 12a9 9 0 1 1-2.64-6.36" strokeLinecap="round" />
-                  <path d="M21 3v6h-6" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              )}
+            </Button>
+            <Button size="sm" variant="primary" icon="refresh" loading={busy} onClick={props.onRefresh}>
               Обновить и построить меш
-            </button>
+            </Button>
           </div>
         </div>
+
         {plan?.warnings.length ? (
-          <div role="alert" className="space-y-1 rounded-xl border border-rs-yellow/40 bg-rs-yellow/10 p-2">
-            {plan.warnings.map((w) => (
-              <p key={w} className="flex gap-1.5 text-[10px] leading-snug text-rs-yellow">
-                <span aria-hidden="true">⚠</span>
-                <span>{warningText(w)}</span>
-              </p>
-            ))}
+          <div role="alert" className="banner banner-warn mt-3 !items-start">
+            <Icon name="alert" size={16} className="mt-px flex-none" />
+            <div className="flex flex-col gap-1">
+              {plan.warnings.map((w) => (
+                <p key={w} className="text-[11px] leading-snug">
+                  {warningText(w)}
+                </p>
+              ))}
+            </div>
           </div>
         ) : null}
-      </section>
+      </Card>
 
-      {/* Светофор сервисов: всегда под рукой на вкладке Меш */}
-      <section className="rs-card space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold text-rs-text">Светофор сервисов</h3>
-          <div className="flex items-center gap-1.5">
-            {health.length > 0 && (
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${greenCount >= 5 ? "bg-rs-green/15 text-rs-green" : "bg-rs-yellow/15 text-rs-yellow"}`}>
-                {greenCount}/{health.length}
-              </span>
-            )}
-            <button type="button" onClick={props.onRunHealth} disabled={busy || probing} className="rs-btn py-0.5 text-[9px]">
-              {probing ? "Проверка…" : "Проверить"}
-            </button>
+      {/* ------------------------------- Health ---------------------------------- */}
+      <Card
+        icon="activity"
+        title="Светофор сервисов"
+        action={
+          <div className="flex items-center gap-2">
+            {health.length > 0 && <Badge tone={greenCount >= 5 ? "ok" : "warn"}>{greenCount}/{health.length}</Badge>}
+            <Button size="xs" icon="activity" loading={probing} disabled={busy || probing} onClick={props.onRunHealth}>
+              Проверить
+            </Button>
           </div>
-        </div>
+        }
+      >
         {quickProbe && (
-          <p className={`font-mono text-[10px] ${quickProbe.ok ? "text-rs-green" : "text-rs-red"}`}>
+          <p className={cx("tnum mb-2 font-mono text-[11px]", quickProbe.ok ? "t-ok" : "t-danger")}>
             {quickProbe.ok ? `Выход: ${quickProbe.exit_ip ?? "OK"} · ${quickProbe.latency_ms} мс` : quickProbe.detail}
           </p>
         )}
         {health.length === 0 ? (
-          <p className="text-[10px] leading-snug text-rs-muted">
+          <p className="text-[11.5px] leading-relaxed text-[rgb(var(--rs-muted))]">
             Нажмите «Проверить»: Telegram, Gemini, Antigravity, ChatGPT, Claude, Hugging Face, Perplexity и Discord.
             После подключения проверка запускается автоматически.
           </p>
         ) : (
-          <div className="grid grid-cols-2 gap-1.5 min-[520px]:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 min-[560px]:grid-cols-4">
             {health.map((item) => {
-              const color =
-                item.status === "GREEN"
-                  ? "text-rs-green border-rs-green/25"
-                  : item.status === "YELLOW"
-                    ? "text-rs-yellow border-rs-yellow/25"
-                    : "text-rs-red border-rs-red/25";
-              const dot = item.status === "GREEN" ? "bg-rs-green" : item.status === "YELLOW" ? "bg-rs-yellow" : "bg-rs-red";
+              const tone = healthTone(item.status);
               return (
-                <div key={item.service} className={`flex items-center gap-1.5 rounded-xl border bg-rs-elevated/70 px-2 py-1.5 ${color}`}>
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
+                <div
+                  key={item.service}
+                  className={cx(
+                    "flex items-center gap-2 rounded-xl border px-2.5 py-2",
+                    tone === "ok" && "border-[rgb(var(--ok)/0.25)] bg-[rgb(var(--ok)/0.07)]",
+                    tone === "warn" && "border-[rgb(var(--warn)/0.28)] bg-[rgb(var(--warn)/0.07)]",
+                    tone === "danger" && "border-[rgb(var(--danger)/0.28)] bg-[rgb(var(--danger)/0.07)]",
+                    tone === "neutral" && "border-[rgb(var(--rs-border))] bg-[rgb(var(--rs-elevated)/0.5)]",
+                  )}
+                >
+                  <StatusDot tone={tone} />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[10px] font-semibold text-rs-text">{item.service}</p>
-                    <p className="font-mono text-[9px]">{item.latency_ms >= 0 ? `${item.latency_ms} мс` : "недост."}</p>
+                    <p className="truncate text-[10.5px] font-bold">{item.service}</p>
+                    <p className="tnum font-mono text-[9px] text-[rgb(var(--rs-muted))]">{formatLatency(item.latency_ms)}</p>
                   </div>
                 </div>
               );
             })}
           </div>
         )}
-      </section>
+      </Card>
 
-      {/* Empty state */}
+      {/* ------------------------------- Empty ------------------------------------ */}
       {!hasNodes && (
-        <section className="rs-card flex flex-col items-center gap-2 py-5 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-rs-accent/15 text-rs-accent">
-            <svg className="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} aria-hidden="true">
-              <circle cx="12" cy="12" r="9" />
-              <path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18" />
-            </svg>
-          </div>
-          <h3 className="text-xs font-semibold text-rs-text">Пул серверов пуст</h3>
-          <p className="max-w-[300px] text-[10px] leading-snug text-rs-muted">
-            MeshVPN строится из проверенных узлов. Запустите подборку живых серверов — после глубокой проверки меш
-            соберётся автоматически.
-          </p>
-          <button type="button" onClick={props.onRefresh} disabled={busy} className="rs-btn-primary mt-1 text-[10px]">
-            {busy ? "Подбор и проверка…" : "Обновить и построить меш"}
-          </button>
-        </section>
+        <EmptyState
+          icon="mesh"
+          title="Пул серверов пуст"
+          body="MeshVPN строится из проверенных узлов. Запустите подборку живых серверов — после глубокой проверки меш соберётся автоматически."
+          action={
+            <Button variant="primary" size="sm" icon="refresh" loading={busy} onClick={props.onRefresh}>
+              {busy ? "Подбор и проверка…" : "Обновить и построить меш"}
+            </Button>
+          }
+        />
       )}
 
-      {/* Topology */}
+      {/* ------------------------------ Topology ---------------------------------- */}
       {hasNodes && (
-        <section className="rs-card space-y-2">
-          <div className="flex items-center justify-between">
-            <h3 className="text-xs font-semibold text-rs-text">
-              {meshActive ? "Активный маршрут MeshVPN" : "План маршрута (не активен)"}
-            </h3>
-            <span
-              className={`rounded-md px-1.5 py-0.5 text-[9px] font-semibold ${
-                meshActive ? "bg-rs-green/15 text-rs-green" : "bg-rs-elevated text-rs-accent"
-              }`}
-            >
-              {shownPath?.kind === "chain" ? "2 hops · вход→выход" : "1 hop · прямой"}
-            </span>
-          </div>
+        <Card
+          icon="network"
+          title={meshActive ? "Активный маршрут MeshVPN" : "План маршрута (не активен)"}
+          action={<Badge tone={shownPath?.kind === "chain" ? "accent" : "neutral"}>{shownPath?.kind === "chain" ? "2 hops · вход→выход" : "1 hop · прямой"}</Badge>}
+        >
           {topologyHint && (
-            <p className="rounded-lg border border-rs-border/70 bg-rs-elevated/60 px-2 py-1 text-[10px] leading-snug text-rs-muted">
+            <p className="mb-3 rounded-xl border border-[rgb(var(--rs-border)/0.8)] bg-[rgb(var(--rs-elevated)/0.55)] px-3 py-2 text-[11px] leading-relaxed text-[rgb(var(--rs-muted))]">
               {topologyHint}
             </p>
           )}
-          <div className="flex flex-wrap items-stretch gap-1.5">
+          <div className="flex flex-wrap items-stretch gap-2">
             <NodeChip
               tone="entry"
               flag={regionFlag(entryCode)}
@@ -419,19 +350,15 @@ export function MeshTab(props: {
               subtitle={entryNode ? `Вход · ${entryCode || "—"}` : "Вход"}
               latency={entryNode?.last_latency_ms ?? shownPath?.estimated_rtt_ms}
             />
-            <div className="flex items-center justify-center px-0.5 text-rs-accent" aria-hidden="true">
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2}>
-                <path d="M5 12h14M13 6l6 6-6 6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
+            <div className="flex items-center justify-center px-0.5 text-[rgb(var(--rs-accent))]" aria-hidden="true">
+              <Icon name="arrow-right" size={18} />
             </div>
-            <div className="flex min-w-[84px] flex-col items-center justify-center gap-0.5 rounded-xl border border-rs-accent/40 bg-rs-accent/15 px-2.5 py-2">
-              <span className="text-[11px] font-bold tracking-widest text-rs-accent">MESH</span>
-              <span className="text-[8px] uppercase tracking-wide text-rs-muted">SmartRoute</span>
+            <div className="flex min-w-[86px] flex-col items-center justify-center gap-0.5 rounded-xl border border-[rgb(var(--rs-accent)/0.4)] bg-[rgb(var(--rs-accent)/0.12)] px-3 py-2">
+              <span className="text-[11px] font-extrabold tracking-[0.2em] t-accent">MESH</span>
+              <span className="text-[8.5px] uppercase tracking-wide text-[rgb(var(--rs-muted))]">SmartRoute</span>
             </div>
-            <div className="flex items-center justify-center px-0.5 text-rs-accent" aria-hidden="true">
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2}>
-                <path d="M5 12h14M13 6l6 6-6 6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
+            <div className="flex items-center justify-center px-0.5 text-[rgb(var(--rs-accent))]" aria-hidden="true">
+              <Icon name="arrow-right" size={18} />
             </div>
             <NodeChip
               tone="exit"
@@ -440,160 +367,119 @@ export function MeshTab(props: {
               subtitle={`Выход · ${exitGroup?.country_name ?? (exitCode || "—")}`}
               latency={exitNode?.last_latency_ms ?? shownPath?.estimated_rtt_ms}
             />
-            <div className="flex items-center justify-center px-0.5 text-rs-muted" aria-hidden="true">
-              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                <circle cx="12" cy="12" r="9" />
-                <path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18" />
-              </svg>
+            <div className="flex items-center justify-center px-0.5 text-[rgb(var(--rs-muted))]" aria-hidden="true">
+              <Icon name="globe" size={18} />
             </div>
             <NodeChip flag="🌐" title="Сайт" subtitle="Назначение" latency={null} />
           </div>
           {shownPath?.kind === "chain" && shownPath.estimated_rtt_ms > 0 && (
-            <p className="text-[9px] text-rs-muted">
+            <p className="tnum mt-2.5 text-[10.5px] text-[rgb(var(--rs-muted))]">
               Оценка RTT цепочки: {shownPath.estimated_rtt_ms} мс (сумма замеров входа и выхода).
             </p>
           )}
-        </section>
+        </Card>
       )}
 
-      {/* Stats */}
-      <section className="grid grid-cols-2 gap-1.5 min-[520px]:grid-cols-4">
-        <StatTile value={usable} label="Туннелей" sub={`${totalCandidates} в пуле`} accent={usable > 0} />
-        <StatTile value={countryCount} label="Стран" sub="выходные группы" />
-        <StatTile value={chainCount} label="Цепочек" sub="вход→выход" />
-        <StatTile value={pathCount} label="Путей" sub="всего в меше" />
-      </section>
+      {/* -------------------------------- Stats ----------------------------------- */}
+      <div className="grid grid-cols-2 gap-2.5 min-[560px]:grid-cols-4">
+        <Metric label="Туннелей" value={usable} sub={`${totalCandidates} в пуле`} accent={usable > 0} />
+        <Metric label="Стран" value={countryCount} sub="выходные группы" />
+        <Metric label="Цепочек" value={chainCount} sub="вход→выход" />
+        <Metric label="Путей" value={pathCount} sub="всего в меше" />
+      </div>
 
-      {/* Country grid */}
+      {/* ----------------------------- Country grid ------------------------------- */}
       {plan && plan.country_groups.length > 0 && (
-        <section className="rs-card space-y-2">
-          <h3 className="text-xs font-semibold text-rs-text">Страновые выходы</h3>
-          <div className="grid grid-cols-1 gap-1.5 min-[520px]:grid-cols-2">
+        <Card icon="globe" title="Страновые выходы">
+          <div className="grid grid-cols-1 gap-2.5 min-[560px]:grid-cols-2">
             {plan.country_groups.map((group) => {
               const chains = group.path_tags.filter((t) => pathByTag.get(t)?.kind === "chain").length;
               const directs = group.path_tags.length - chains;
               return (
                 <article
                   key={group.group_tag}
-                  className="rounded-xl border border-rs-border/70 bg-rs-elevated/50 p-2 transition hover:border-rs-accent/50"
+                  className="rounded-xl border border-[rgb(var(--rs-border)/0.75)] bg-[rgb(var(--rs-elevated)/0.42)] p-3 transition hover:border-[rgb(var(--rs-accent)/0.45)]"
                 >
-                  <div className="flex items-center gap-2">
-                    <span className="text-xl leading-none" aria-hidden="true">
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-[22px] leading-none" aria-hidden="true">
                       {regionFlag(group.country_code)}
                     </span>
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-[11px] font-semibold text-rs-text">{group.country_name}</div>
-                      <div className="font-mono text-[9px] text-rs-muted">{group.group_tag}</div>
+                      <div className="truncate text-[12.5px] font-bold">{group.country_name}</div>
+                      <div className="tnum truncate font-mono text-[9px] text-[rgb(var(--rs-muted))]">{group.group_tag}</div>
                     </div>
-                    <span className="rounded-md bg-rs-surface px-1.5 py-0.5 text-[9px] font-semibold text-rs-muted">
-                      ×{group.exit_count}
-                    </span>
+                    <Badge tone="neutral">×{group.exit_count}</Badge>
                   </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                    <span className="rounded bg-rs-accent/15 px-1.5 py-px text-[9px] font-semibold text-rs-accent">
-                      {group.path_tags.length} пут.
-                    </span>
-                    {chains > 0 && (
-                      <span className="rounded bg-violet-400/15 px-1.5 py-px text-[9px] font-semibold text-violet-300">
-                        CHAIN ×{chains}
-                      </span>
-                    )}
-                    {directs > 0 && (
-                      <span className="rounded bg-rs-green/15 px-1.5 py-px text-[9px] font-semibold text-rs-green">
-                        DIRECT ×{directs}
-                      </span>
-                    )}
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <Badge tone="accent">{group.path_tags.length} пут.</Badge>
+                    {chains > 0 && <Badge tone="violet">CHAIN ×{chains}</Badge>}
+                    {directs > 0 && <Badge tone="ok">DIRECT ×{directs}</Badge>}
                   </div>
                 </article>
               );
             })}
           </div>
-        </section>
+        </Card>
       )}
 
-      {/* Entries */}
+      {/* -------------------------------- Entries --------------------------------- */}
       {plan && plan.entry_tags.length > 0 && (
-        <section className="rs-card space-y-1.5">
-          <h3 className="text-xs font-semibold text-rs-text">Быстрые входы</h3>
-          <ul className="space-y-1">
+        <Card icon="server" title="Быстрые входы">
+          <ul className="flex flex-col gap-1.5">
             {plan.entry_tags.map((tag, index) => {
               const node = resolveNode(tag);
               const code = node?.country_code ?? node?.region ?? "";
               const latency = node?.last_latency_ms ?? 0;
               return (
-                <li
-                  key={tag}
-                  className="flex items-center gap-2 rounded-lg border border-rs-border/60 bg-rs-elevated/40 px-2 py-1"
-                >
-                  <span className="w-4 text-center text-[9px] font-bold text-rs-muted">{index + 1}</span>
-                  <span aria-hidden="true">{regionFlag(code)}</span>
-                  <span className="min-w-0 flex-1 truncate text-[10px] text-rs-text">{node?.name ?? tag}</span>
-                  <span className="font-mono text-[9px] text-rs-muted">
+                <li key={tag} className="list-row !py-2">
+                  <span className="tnum w-5 flex-none text-center text-[10px] font-bold text-[rgb(var(--rs-muted))]">{index + 1}</span>
+                  <span aria-hidden="true" className="text-[15px]">
+                    {regionFlag(code)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[11.5px]">{node?.name ?? tag}</span>
+                  <span className="tnum flex-none font-mono text-[10px] text-[rgb(var(--rs-muted))]">
                     {latency > 0 ? `${latency} мс` : "—"}
                   </span>
                 </li>
               );
             })}
           </ul>
-        </section>
+        </Card>
       )}
 
-      {/* Settings */}
-      <section className="rs-card space-y-2.5">
-        <h3 className="text-xs font-semibold text-rs-text">Параметры SmartRoute</h3>
-
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-3">
-            <div id="mesh-smart-exit-label" className="text-[10px] text-rs-text">
-              Умный выход по стране сайта
-              <span className="block text-[9px] font-normal text-rs-muted">
-                GeoIP базы направляют трафик в страну назначения
-              </span>
-            </div>
-            <Switch
-              checked={draft.smart_exit}
-              onChange={(v) => updateDraft({ smart_exit: v })}
-              labelledBy="mesh-smart-exit-label"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div id="mesh-multi-hop-label" className="text-[10px] text-rs-text">
-              Двуххопные цепочки вход→выход
-              <span className="block text-[9px] font-normal text-rs-muted">
-                Выход через быстрый вход рядом с вами
-              </span>
-            </div>
-            <Switch
-              checked={draft.multi_hop}
-              onChange={(v) => updateDraft({ multi_hop: v })}
-              labelledBy="mesh-multi-hop-label"
-            />
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div id="mesh-auto-refresh-label" className="text-[10px] text-rs-text">
-              Автообновление пула
-              <span className="block text-[9px] font-normal text-rs-muted">
-                Пересобирать меш после обновления подписок и проверки
-              </span>
-            </div>
-            <Switch
-              checked={draft.auto_refresh}
-              onChange={(v) => updateDraft({ auto_refresh: v })}
-              labelledBy="mesh-auto-refresh-label"
-            />
-          </div>
+      {/* ------------------------------- Settings --------------------------------- */}
+      <Card icon="settings" title="Параметры SmartRoute">
+        <div className="flex flex-col">
+          <ToggleRow
+            title="Умный выход по стране сайта"
+            subtitle="GeoIP базы направляют трафик в страну назначения"
+            checked={draft.smart_exit}
+            onChange={(v) => updateDraft({ smart_exit: v })}
+          />
+          <ToggleRow
+            title="Двуххопные цепочки вход→выход"
+            subtitle="Выход через быстрый вход рядом с вами"
+            checked={draft.multi_hop}
+            onChange={(v) => updateDraft({ multi_hop: v })}
+          />
+          <ToggleRow
+            title="Автообновление пула"
+            subtitle="Пересобирать меш после обновления подписок и проверки"
+            checked={draft.auto_refresh}
+            onChange={(v) => updateDraft({ auto_refresh: v })}
+          />
         </div>
 
-        <div className="grid grid-cols-1 gap-2 min-[520px]:grid-cols-2">
+        <div className="mt-3 grid grid-cols-1 gap-2.5 min-[560px]:grid-cols-2">
           {CAP_FIELDS.map((field) => (
-            <div key={field.key} className="space-y-1 rounded-xl border border-rs-border/60 bg-rs-elevated/40 p-2">
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor={`mesh-cap-${field.key}`} className="text-[10px] font-medium text-rs-text">
+            <div key={field.key} className="card-inset !p-3">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label htmlFor={`mesh-cap-${field.key}`} className="text-[11.5px] font-bold">
                   {field.label}
                 </label>
                 <output
                   htmlFor={`mesh-cap-${field.key}`}
-                  className="min-w-[26px] rounded-md bg-rs-accent/15 px-1.5 py-px text-center font-mono text-[10px] font-bold text-rs-accent"
+                  className="tnum min-w-[30px] rounded-md bg-[rgb(var(--rs-accent)/0.15)] px-1.5 py-0.5 text-center font-mono text-[11px] font-bold t-accent"
                 >
                   {draft[field.key]}
                 </output>
@@ -605,32 +491,25 @@ export function MeshTab(props: {
                 max={field.max}
                 step={1}
                 value={draft[field.key]}
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))
-                }
-                className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-rs-border accent-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rs-accent"
+                onChange={(e) => setDraft((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))}
+                className="h-1.5 w-full cursor-pointer"
                 aria-valuetext={`${draft[field.key]} из ${field.max}`}
               />
-              <p className="text-[9px] leading-tight text-rs-muted">{field.hint}</p>
+              <p className="mt-1 text-[10px] leading-tight text-[rgb(var(--rs-muted))]">{field.hint}</p>
             </div>
           ))}
         </div>
 
-        <div className="flex items-center justify-between gap-2 pt-0.5">
-          <p className="text-[9px] text-rs-muted">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[rgb(var(--rs-border)/0.7)] pt-3">
+          <p className="text-[10.5px] text-[rgb(var(--rs-muted))]">
             {dirty ? "Есть неприменённые изменения." : "Настройки сохранены."}
             {settings.enabled ? " Смена параметров перезапускает активный туннель." : ""}
           </p>
-          <button
-            type="button"
-            className="rs-btn shrink-0 text-[10px]"
-            disabled={busy || !dirty}
-            onClick={() => props.onApplySettings(draft)}
-          >
+          <Button size="sm" variant="primary" disabled={busy || !dirty} onClick={() => props.onApplySettings(draft)}>
             Применить
-          </button>
+          </Button>
         </div>
-      </section>
+      </Card>
     </div>
   );
 }

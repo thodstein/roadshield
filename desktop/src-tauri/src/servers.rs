@@ -602,6 +602,41 @@ pub const CLEAN_SMART_DNS_PRESETS: &[SmartDnsPreset] = &[
         title: "SWITCH DoT (TLS:853)",
         description: "Швейцарский академический DNS-over-TLS",
     },
+    SmartDnsPreset {
+        host: "doh.opendns.com",
+        title: "OpenDNS (Cisco) DoH",
+        description: "Cisco OpenDNS: стабильный DoH с анти-фишингом и фильтром; не заявляет no-logs для потребителя · DoH · фильтрация",
+    },
+    SmartDnsPreset {
+        host: "77.88.8.8",
+        title: "Яндекс DNS (UDP:53)",
+        description: "Российский резолвер только по UDP/53; DoH по голому IP не работает · UDP · региональный",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.google:853",
+        title: "Google DoT (TLS:853)",
+        description: "Шифрованный DNS-over-TLS Google · DoT · региональный",
+    },
+    SmartDnsPreset {
+        host: "quic://dns.google:853",
+        title: "Google DoQ (QUIC:853)",
+        description: "DNS-over-QUIC Google (порт 853) · DoQ · региональный",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.adguard-dns.com:853",
+        title: "AdGuard AdBlock DoT (853)",
+        description: "DoT с блокировкой рекламы и трекеров · DoT · фильтрация",
+    },
+    SmartDnsPreset {
+        host: "tls://unfiltered.adguard-dns.com:853",
+        title: "AdGuard Без фильтрации DoT (853)",
+        description: "DoT без фильтрации · DoT · без цензуры",
+    },
+    SmartDnsPreset {
+        host: "tls://dns.nextdns.io:853",
+        title: "NextDNS DoT (853)",
+        description: "DoT NextDNS; фильтры и логи настраиваются в профиле · DoT · фильтрация",
+    },
 ];
 
 pub const SUBSCRIPTION_SOURCES: &[SubscriptionSourcePreset] = &[
@@ -2909,7 +2944,11 @@ pub fn singbox_batch_delay_scan(
             "set_system_proxy": false
         }],
         "outbounds": outbounds,
-        "route": { "default_domain_resolver": "dns-boot", "final": "direct-out" }
+        "route": {
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-boot",
+            "final": "direct-out"
+        }
     });
     let tmp_cfg =
         std::env::temp_dir().join(format!("rs-bscan-{}-{stamp}.json", std::process::id()));
@@ -3107,6 +3146,7 @@ pub fn deep_vet_with_singbox(
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
+            "auto_detect_interface": true,
             "default_domain_resolver": "dns-direct",
             "rules": rules,
             "final": "direct-out"

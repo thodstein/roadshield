@@ -1,4 +1,17 @@
 import type { ToastItem } from "../types";
+import { Icon, type IconName } from "./icons";
+
+const TOAST_ICON: Record<ToastItem["kind"], IconName> = {
+  success: "check-circle",
+  error: "x-circle",
+  info: "info",
+};
+
+const TOAST_COLOR: Record<ToastItem["kind"], string> = {
+  success: "text-[rgb(var(--ok))]",
+  error: "text-[rgb(var(--danger))]",
+  info: "text-[rgb(var(--rs-accent))]",
+};
 
 export function ToastStack({
   items,
@@ -9,30 +22,23 @@ export function ToastStack({
 }) {
   if (items.length === 0) return null;
   return (
-    <div className="pointer-events-none fixed bottom-3 left-3 right-3 z-50 flex flex-col gap-1.5">
-      {items.map((toast) => {
-        const tone =
-          toast.kind === "error"
-            ? "border-rs-red/50 bg-rose-950/90 text-rose-100"
-            : toast.kind === "success"
-              ? "border-rs-green/50 bg-emerald-950/90 text-emerald-100"
-              : "border-rs-accent/40 bg-rs-surface/95 text-rs-text";
-        return (
-          <div
-            key={toast.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px] shadow-lg backdrop-blur ${tone}`}
+    <div className="toast-stack" role="region" aria-label="Уведомления" aria-live="polite">
+      {items.map((toast) => (
+        <div key={toast.id} className="toast" role={toast.kind === "error" ? "alert" : "status"}>
+          <span className={`toast-icon ${TOAST_COLOR[toast.kind]}`}>
+            <Icon name={TOAST_ICON[toast.kind]} size={17} />
+          </span>
+          <p className="toast-msg">{toast.text}</p>
+          <button
+            type="button"
+            onClick={() => onDismiss(toast.id)}
+            className="toast-close"
+            aria-label="Закрыть уведомление"
           >
-            <span className="flex-1 break-words">{toast.text}</span>
-            <button
-              type="button"
-              onClick={() => onDismiss(toast.id)}
-              className="text-[10px] opacity-70 hover:opacity-100"
-            >
-              ✕
-            </button>
-          </div>
-        );
-      })}
+            <Icon name="close" size={13} />
+          </button>
+        </div>
+      ))}
     </div>
   );
 }

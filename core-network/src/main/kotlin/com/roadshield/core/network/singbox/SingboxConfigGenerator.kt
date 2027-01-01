@@ -87,6 +87,87 @@ class SingboxConfigGenerator(
     }
 
     /**
+     * Builds an ephemeral non-TUN sing-box configuration used to validate candidate nodes with
+     * real protocol handshakes through the local Clash API (`/proxies/<tag>/delay`).
+     *
+     * The config exposes only loopback listeners (mixed inbound + Clash API), so it can run
+     * headless in libbox without `VpnService` and without touching the system network.
+     * Unsafe nodes and WireGuard endpoints (which require a top-level endpoint object) are skipped.
+     */
+    fun buildProbeConfig(
+        nodes: List<CustomServerNode>,
+        clashPort: Int,
+        mixedPort: Int,
+        apiSecret: String,
+    ): String {
+        require(clashPort in 1..65535 && mixedPort in 1..65535 && clashPort != mixedPort) {
+            "Probe ports must be valid and distinct"
+        }
+        require(apiSecret.isNotBlank()) { "Probe API secret must not be blank" }
+        val unique = LinkedHashMap<String, CustomServerNode>()
+        for (node in nodes) {
+            if (node.protocol == ServerProtocol.WIREGUARD) continue
+            if (!node.isSingboxSafe()) continue
+            unique.putIfAbsent(node.outboundTag, node)
+        }
+        require(unique.isNotEmpty()) { "No probe-safe nodes" }
+        val root =
+            buildJsonObject {
+                putJsonObject("log") { put("level", "error") }
+                putJsonObject("experimental") {
+                    putJsonObject("clash_api") {
+                        put("external_controller", "127.0.0.1:$clashPort")
+                        put("secret", apiSecret)
+                    }
+                    // libbox always enables cache-file because PlatformLogWriter is set; a dedicated
+                    // file avoids the BoltDB lock timeout when probing while the VPN box is active.
+                    putJsonObject("cache_file") {
+                        put("enabled", true)
+                        put("path", "probe-cache.db")
+                    }
+                }
+                putJsonObject("dns") {
+                    putJsonArray("servers") {
+                        add(
+                            buildJsonObject {
+                                put("type", "udp")
+                                put("tag", "dns-boot")
+                                put("server", "77.88.8.8")
+                            },
+                        )
+                    }
+                    put("final", "dns-boot")
+                    put("strategy", "prefer_ipv4")
+                }
+                putJsonArray("inbounds") {
+                    add(
+                        buildJsonObject {
+                            put("type", "mixed")
+                            put("tag", "mixed-probe-in")
+                            put("listen", "127.0.0.1")
+                            put("listen_port", mixedPort)
+                            put("set_system_proxy", false)
+                        },
+                    )
+                }
+                putJsonArray("outbounds") {
+                    unique.values.forEach { add(buildCustomOutbound(it)) }
+                    add(
+                        buildJsonObject {
+                            put("type", "direct")
+                            put("tag", "direct-out")
+                        },
+                    )
+                }
+                putJsonObject("route") {
+                    put("default_domain_resolver", "dns-boot")
+                    put("final", "direct-out")
+                }
+            }
+        return prettyJson.encodeToString(JsonObject.serializer(), root)
+    }
+
+    /**
      * Builds a lightweight sing-box 1.15 configuration that hijacks DNS only (`172.19.0.2/32`)
      * over the user's selected DoH/DoT/DoQ resolver while leaving all traffic direct.
      */
@@ -205,7 +286,7 @@ class SingboxConfigGenerator(
                         put("mtu", tp.tunMtu)
                         put("auto_route", true)
                         put("strict_route", false)
-                        put("stack", "system")
+                        put("stack", "gvisor")
                     },
                 )
             }
@@ -1455,7 +1536,7 @@ class SingboxConfigGenerator(
                     put("mtu", tp.tunMtu)
                     put("auto_route", true)
                     put("strict_route", tp.strictRoute)
-                    put("stack", "system")
+                    put("stack", "gvisor")
                 },
             )
             add(

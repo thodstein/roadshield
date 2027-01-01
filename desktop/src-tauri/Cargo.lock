@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "roadshield-core-service"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "roadshield-desktop"
-version = "2.6.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

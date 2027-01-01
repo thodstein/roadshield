@@ -6,7 +6,7 @@
     Требования: Go 1.26+, Android SDK + NDK (ANDROID_NDK_HOME или последний из $ANDROID_HOME\ndk).
     Использует upstream SagerNet/sing-box v1.15.0-alpha.13, AmneziaWG-патчи из
     hb5588973/sing-box-ext-build (0001-amneziawg, 0002-masque-outbound, 0003-xhttp-client) и
-    вилку wireguard-go-awg. Сборка: gomobile bind с тегами with_wireguard,with_utls,with_clash_api,with_awg
+    вилку wireguard-go-awg. Сборка: gomobile bind с тегами with_wireguard,with_utls,with_clash_api,with_awg,with_gvisor,with_quic
     и -ldflags "-s -w -checklinkname=0". Результат кладётся в app/libs/libbox.aar.
 
 .EXAMPLE
@@ -67,7 +67,7 @@ if (-not (Test-Path (Join-Path $env:GOBIN "gomobile.exe"))) {
 Set-Location $src
 go get -tool golang.org/x/mobile/cmd/gobind@latest | Out-Null
 
-$tags = "with_wireguard,with_utls,with_clash_api,with_awg"
+$tags = "with_wireguard,with_utls,with_clash_api,with_awg,with_gvisor,with_quic"
 $out = Join-Path $WorkDir "libbox.aar"
 & (Join-Path $env:GOBIN "gomobile.exe") bind -target=android/arm64 -androidapi 29 -trimpath -tags $tags -ldflags "-s -w -checklinkname=0" -o $out github.com/sagernet/sing-box/experimental/libbox
 if ($LASTEXITCODE -ne 0) { throw "gomobile bind failed with exit code $LASTEXITCODE" }

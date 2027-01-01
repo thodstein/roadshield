@@ -160,6 +160,7 @@ class RoadShieldRepository(
             encodeDefaults = true
         }
     private val generator = SingboxConfigGenerator()
+    private val vetter = HeadlessServerVetter(context)
     private val sniffer = LiveDomainSniffer()
     private val quarantine = SmartQuarantine()
     private val networkProfiles = NetworkAwareProfiles()
@@ -170,6 +171,9 @@ class RoadShieldRepository(
     private val updateInProgress =
         java.util.concurrent.atomic
             .AtomicBoolean(false)
+    private val discoveryMutex = kotlinx.coroutines.sync.Mutex()
+    private val poolRecoveryMutex = kotlinx.coroutines.sync.Mutex()
+    private var lastPoolRecoveryMs = 0L
 
     private val _profile = MutableStateFlow(buildDefaultProfile())
     val profile: StateFlow<RoadShieldProfile> = _profile
@@ -301,26 +305,35 @@ class RoadShieldRepository(
                 } catch (err: Throwable) {
                     log("startup health check failed (${err.javaClass.simpleName})")
                 }
-                val refreshHours = _profile.value.autoRefreshHours
-                if (refreshHours > 0 && (_profile.value.customServers.isNotEmpty() || _profile.value.subscriptionUrls.isNotEmpty())) {
-                    val lastMs =
-                        runCatching {
-                            if (subRefreshFile.isFile) {
-                                subRefreshFile.readText().trim().toLongOrNull() ?: 0L
-                            } else {
-                                0L
-                            }
-                        }.getOrDefault(0L)
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastMs >= refreshHours * 3_600_000L) {
-                        runCatching {
-                            val feedIds =
-                                listOf("slxkware-white", "zieng-vless", "flarefeed-ru", "subzio-hy2", "aviamasters-ru", "igareck-mobile")
-                            val found = discoverQualityServersSync(feedIds, "", true, 16)
-                            if (found.isNotEmpty()) {
-                                subRefreshFile.writeText(nowMs.toString())
-                            }
+            }
+            // Pool auto-refresh must run regardless of Data Saver: dead public nodes are the
+            // main reason a previously working tunnel stops passing traffic after a few hours.
+            val refreshHours = _profile.value.autoRefreshHours
+            if (refreshHours > 0 &&
+                VpnRuntime.state.value != ConnectionState.CONNECTED &&
+                (_profile.value.customServers.isNotEmpty() || _profile.value.subscriptionUrls.isNotEmpty())
+            ) {
+                val lastMs =
+                    runCatching {
+                        if (subRefreshFile.isFile) {
+                            subRefreshFile.readText().trim().toLongOrNull() ?: 0L
+                        } else {
+                            0L
                         }
+                    }.getOrDefault(0L)
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastMs >= refreshHours * 3_600_000L) {
+                    try {
+                        val found = discoverQualityServersSync(emptyList(), "", true, 12)
+                        if (found.isNotEmpty()) {
+                            subRefreshFile.writeText(nowMs.toString())
+                        } else {
+                            log("auto-refresh: no live servers found")
+                        }
+                    } catch (err: CancellationException) {
+                        throw err
+                    } catch (err: Throwable) {
+                        log("auto-refresh failed (${err.javaClass.simpleName})")
                     }
                 }
             }
@@ -335,6 +348,14 @@ class RoadShieldRepository(
                         runCatching { quickProbeTunnelInternal() }
                         if (_profile.value.routingMode != RoutingMode.DNS_ONLY) {
                             runCatching { refreshHealthInternal() }
+                            val healthNow = _health.value
+                            val greenNow = healthNow.count { it.status == HealthStatus.GREEN }
+                            val yellowNow = healthNow.count { it.status == HealthStatus.YELLOW }
+                            if (ConnectionStabilityPolicy.shouldRecoverFromHealth(greenNow, yellowNow, healthNow.size)) {
+                                scope.launch {
+                                    recoverTunnelIfUnhealthy("post-connect: $greenNow зелёных, $yellowNow жёлтых из ${healthNow.size}")
+                                }
+                            }
                         }
                         if (_profile.value.mesh.enabled) {
                             runCatching {
@@ -387,8 +408,23 @@ class RoadShieldRepository(
                     !snapshot.captivePortal &&
                     VpnRuntime.state.value == ConnectionState.CONNECTED
                 ) {
-                    log("network changed ($previousKey -> ${snapshot.networkKey}) — rechecking tunnel")
-                    connect()
+                    // Debounce capability bursts: wait for the network to settle, then prefer a
+                    // seamless Clash re-measure + probe. A full clean reconnect happens only when
+                    // the tunnel is actually dead, avoiding visible drops on SSID/cell changes.
+                    val changedFrom = previousKey
+                    kotlinx.coroutines.delay(2_500L)
+                    if (VpnRuntime.state.value != ConnectionState.CONNECTED) return@collectLatest
+                    if (networkMonitor.snapshot.value.networkKey != snapshot.networkKey) return@collectLatest
+                    log("network changed ($changedFrom -> ${snapshot.networkKey}) — rechecking tunnel")
+                    runCatching { quickProbeTunnelInternal() }
+                    val alive = VpnRuntime.tunnelVerified.value == true
+                    if (alive) {
+                        runCatching { retestClashGroupsLive() }
+                        log("network change: tunnel alive, urltest groups re-measured")
+                    } else {
+                        log("network change: tunnel dead after switch, clean reconnect")
+                        reconnectTunnelCleanly()
+                    }
                 }
             }
         }
@@ -1082,11 +1118,108 @@ class RoadShieldRepository(
             val result = HealConnectionUseCase(healer, checker).run()
             _health.value = result.health
             _claudeSafety.value = checker.checkClaudeSafety()
-            _message.value = result.message
-            log("heal: ${result.message}")
-            result
+            val green = result.health.count { it.status == HealthStatus.GREEN }
+            val yellow = result.health.count { it.status == HealthStatus.YELLOW }
+            if (ConnectionStabilityPolicy.shouldRecoverFromHealth(green, yellow, result.health.size) &&
+                _profile.value.routingMode != RoutingMode.DNS_ONLY
+            ) {
+                val recovered = recoverTunnelIfUnhealthy("fix: $green зелёных/$yellow жёлтых из ${result.health.size}")
+                val message =
+                    if (recovered) {
+                        "${result.message}; подбираем новые рабочие узлы"
+                    } else {
+                        result.message
+                    }
+                _message.value = message
+                log("heal: $message")
+                result.copy(message = message)
+            } else {
+                _message.value = result.message
+                log("heal: ${result.message}")
+                result
+            }
         } finally {
             _busy.value = false
+        }
+    }
+
+    /**
+     * Stops the current VpnService instance (releasing the old TUN and platform monitor),
+     * waits for the disconnected state, then starts a fresh connection with the new config.
+     * In-place TUN replacement on some OEMs (Huawei) breaks the data plane after reload.
+     */
+    private suspend fun reconnectTunnelCleanly() {
+        if (VpnRuntime.state.value != ConnectionState.DISCONNECTED) {
+            runCatching { disconnect() }
+            var waited = 0
+            while (VpnRuntime.state.value != ConnectionState.DISCONNECTED && waited < 50) {
+                kotlinx.coroutines.delay(100L)
+                waited++
+            }
+            kotlinx.coroutines.delay(350L)
+        }
+        connect()
+    }
+
+    /**
+     * Forces urltest re-measurement of the live auto groups through the loopback Clash API.
+     * This is the seamless recovery path after network changes: sing-box re-selects the
+     * fastest member without tearing down the TUN or the CommandServer.
+     */
+    suspend fun retestClashGroupsLive() =
+        withContext(Dispatchers.IO) {
+            val profile = _profile.value
+            if (profile.routingMode == RoutingMode.DNS_ONLY) return@withContext
+            val secret = profile.clashApiSecret
+            if (secret.isBlank()) return@withContext
+            val clashPort =
+                com.roadshield.core.network.model.CLASH_API_CONTROLLER
+                    .substringAfterLast(':')
+                    .toInt()
+            val clash = ClashApiClient(clashPort, secret)
+            listOf("primary-auto-out", "non-worker-auto-out").forEach { group ->
+                runCatching { clash.testGroup(group) }
+            }
+            if (profile.mesh.enabled) {
+                runCatching { clash.testGroup("mesh-auto-out") }
+            }
+        }
+
+    /**
+     * Rebuilds the server pool with real-protocol verification and reconnects the tunnel
+     * after the active node(s) stop passing traffic. Cooldown and a mutex prevent loops.
+     */
+    suspend fun recoverTunnelIfUnhealthy(reason: String): Boolean {
+        if (_profile.value.routingMode == RoutingMode.DNS_ONLY) return false
+        if (!PoolPolicy.canAttemptRecovery(System.currentTimeMillis(), lastPoolRecoveryMs)) return false
+        if (!poolRecoveryMutex.tryLock()) return false
+        return try {
+            if (!PoolPolicy.canAttemptRecovery(System.currentTimeMillis(), lastPoolRecoveryMs)) {
+                false
+            } else {
+                lastPoolRecoveryMs = System.currentTimeMillis()
+                log("auto-recover: $reason; refreshing server pool")
+                _message.value = "Подбираем новый рабочий узел…"
+                val found =
+                    runCatching {
+                        discoverQualityServersSync(emptyList(), "", true, 12)
+                    }.getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        log("auto-recover: discovery failed (${err.javaClass.simpleName}: ${err.message ?: ""})")
+                        emptyList()
+                    }
+                if (found.isEmpty()) {
+                    log("auto-recover: no live servers found")
+                    _message.value = "Рабочие узлы не найдены — проверьте сеть"
+                    false
+                } else {
+                    log("auto-recover: ${found.size} live servers selected, reconnecting")
+                    reconnectTunnelCleanly()
+                    true
+                }
+            }
+        } finally {
+            poolRecoveryMutex.unlock()
         }
     }
 
@@ -1955,11 +2088,8 @@ class RoadShieldRepository(
                         phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_PROBING,
                         message = "Проверка задержек и доступности сервисов…",
                     )
-                if (VpnRuntime.state.value == ConnectionState.CONNECTED &&
-                    _profile.value.routingMode != RoutingMode.DNS_ONLY
-                ) {
-                    runCatching { vetServersViaClashApi(removeDead = false) }
-                }
+                // Node liveness is already verified by the real-protocol headless scan inside
+                // discovery; querying Clash API here would test new tags against the previous config.
                 publishMeshStatus(
                     phase = com.roadshield.core.network.mesh.MeshStatus.PHASE_BUILDING,
                     message = "Построение mesh-маршрутов и цепочек…",
@@ -2690,7 +2820,13 @@ class RoadShieldRepository(
         scope.launch {
             _busy.value = true
             try {
-                discoverQualityServersSync(feedIds, customSubUrl, dpiResistantOnly, maxKeep)
+                discoverQualityServersSync(
+                    feedIds,
+                    customSubUrl,
+                    dpiResistantOnly,
+                    maxKeep,
+                    reconnectIfConnected = true,
+                )
             } finally {
                 _busy.value = false
             }
@@ -2702,6 +2838,28 @@ class RoadShieldRepository(
         customSubUrl: String,
         dpiResistantOnly: Boolean,
         maxKeep: Int,
+        reconnectIfConnected: Boolean = false,
+    ): List<CustomServerNode> {
+        discoveryMutex.lock()
+        try {
+            return discoverQualityServersSyncLocked(
+                feedIds,
+                customSubUrl,
+                dpiResistantOnly,
+                maxKeep,
+                reconnectIfConnected,
+            )
+        } finally {
+            discoveryMutex.unlock()
+        }
+    }
+
+    private suspend fun discoverQualityServersSyncLocked(
+        feedIds: List<String>,
+        customSubUrl: String,
+        dpiResistantOnly: Boolean,
+        maxKeep: Int,
+        reconnectIfConnected: Boolean,
     ): List<CustomServerNode> {
         val sources =
             buildList {
@@ -2725,6 +2883,7 @@ class RoadShieldRepository(
                 .map { it.address.substringBefore(':').lowercase() }
                 .toSet()
 
+        var realScanUsed = false
         val outcome =
             withContext(Dispatchers.IO) {
                 val client =
@@ -2805,7 +2964,7 @@ class RoadShieldRepository(
                 if (candidates.isEmpty()) return@withContext emptyList<Pair<CustomServerNode, ServerProbeStatus>>()
                 val sem = kotlinx.coroutines.sync.Semaphore(40)
                 coroutineScope {
-                    val alive =
+                    val cheapAlive =
                         candidates
                             .map { node ->
                                 async {
@@ -2828,11 +2987,90 @@ class RoadShieldRepository(
                                 }
                             }.awaitAll()
                             .filterNotNull()
-                            .sortedWith(
-                                compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> {
-                                    it.first.qualityScore
-                                }.thenBy { it.second.latencyMs },
+                    if (cheapAlive.isEmpty()) {
+                        return@coroutineScope emptyList<Pair<CustomServerNode, ServerProbeStatus>>()
+                    }
+                    val cheapSorted =
+                        cheapAlive.sortedWith(
+                            compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> {
+                                it.first.qualityScore
+                            }.thenBy { it.second.latencyMs },
+                        )
+                    // Real-protocol validation: on hostile mobile networks TCP connect can succeed
+                    // through DPI blackholes while Reality/TLS never completes. Run an ephemeral
+                    // headless libbox instance and test candidates with Clash API /delay.
+                    val scanPool =
+                        buildList {
+                            val queues =
+                                cheapAlive
+                                    .groupBy { it.first.sourceFeed }
+                                    .values
+                                    .map { list -> list.sortedBy { it.second.latencyMs }.toMutableList() }
+                            var progressed = true
+                            while (progressed && size < 420) {
+                                progressed = false
+                                for (queue in queues) {
+                                    val next = queue.removeFirstOrNull() ?: continue
+                                    add(next.first)
+                                    progressed = true
+                                    if (size >= 420) break
+                                }
+                            }
+                        }
+                    val vetted =
+                        runCatching {
+                            vetter.vet(
+                                nodes = scanPool,
+                                timeoutMs = 2600L,
+                                targetAlive = maxKeep.coerceAtLeast(8),
+                                maxNodes = 420,
                             )
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            val reason = err.message ?: err.javaClass.simpleName
+                            log("vet: real-protocol scan unavailable ($reason); using cheap prefilter")
+                            null
+                        }
+                    if (vetted != null) realScanUsed = true
+                    val alive =
+                        when {
+                            vetted == null -> cheapSorted
+                            vetted.isEmpty() -> emptyList()
+                            else -> {
+                                val byTag = cheapAlive.associateBy { it.first.outboundTag }
+                                vetted.values
+                                    .mapNotNull { outcome ->
+                                        val node = byTag[outcome.tag] ?: return@mapNotNull null
+                                        val hfOk = outcome.hfDelayMs > 0L
+                                        val effectiveDelay = if (hfOk) outcome.hfDelayMs else outcome.delayMs
+                                        val updated =
+                                            node.first.copy(
+                                                lastLatencyMs = outcome.delayMs,
+                                                verifiedHf = hfOk,
+                                                qualityScore =
+                                                    ServerQualityScorer.score(
+                                                        node.first.copy(verifiedHf = hfOk),
+                                                        effectiveDelay,
+                                                    ),
+                                            )
+                                        updated to
+                                            ServerProbeStatus(
+                                                tag = outcome.tag,
+                                                reachable = true,
+                                                latencyMs = outcome.delayMs,
+                                                detail = if (hfOk) "HF ${outcome.hfDelayMs} мс" else "${outcome.delayMs} мс",
+                                            )
+                                    }.sortedWith(
+                                        compareByDescending<Pair<CustomServerNode, ServerProbeStatus>> {
+                                            it.first.verifiedHf
+                                        }.thenByDescending { it.first.qualityScore }
+                                            .thenBy { it.second.latencyMs },
+                                    )
+                            }
+                        }
+                    if (alive.isEmpty()) {
+                        return@coroutineScope emptyList<Pair<CustomServerNode, ServerProbeStatus>>()
+                    }
                     val limit = maxKeep.coerceIn(1, 20)
                     val selected = mutableListOf<Pair<CustomServerNode, ServerProbeStatus>>()
                     val bucketCounts = mutableMapOf<String, Int>()
@@ -2872,6 +3110,7 @@ class RoadShieldRepository(
         val newPings = outcome.associate { it.first.outboundTag to it.second }
         _serverPings.value = _serverPings.value + newPings
         val best = outcome.first()
+        val verifiedNewTags = newNodes.map { it.outboundTag }.toSet()
         updateProfile(
             "Отобрано серверов: ${newNodes.size} (авто urltest, лучший: ${best.first.name}, ${best.second.latencyMs} мс)",
         ) { prev ->
@@ -2881,22 +3120,31 @@ class RoadShieldRepository(
             newNodes.forEach { n ->
                 if (merged.none { it.server.equals(n.server, true) && it.port == n.port }) merged += n
             }
-            // Keep previously verified nodes only; avoid resurrecting unverified dead nodes after a fresh scan.
+            // After a real-protocol scan only verified/pinned old nodes are worth keeping; a fallback
+            // prefilter (no real handshake) still keeps a wider pool to avoid losing usable nodes.
+            // Real scan already validated every candidate; stale old nodes are what made
+            // the tunnel silently die hours later. Keep only explicitly pinned nodes.
             val keepOld =
-                if (newNodes.size >= 4) {
-                    prev.customServers.filter { !it.pinned && (it.verifiedHf || it.verifiedClaude || it.verifiedTelegram) }
-                } else {
-                    prev.customServers.filterNot { it.pinned }
-                }
+                PoolPolicy.keepOldNonPinned(
+                    previous = prev.customServers,
+                    realScanUsed = realScanUsed,
+                    newCount = newNodes.size,
+                )
             keepOld.forEach { old ->
                 if (merged.size < 32 && merged.none { it.server.equals(old.server, true) && it.port == old.port }) {
                     merged += old
                 }
             }
-            prev.copy(
-                customServers = merged,
-                preferredServerTag = if (prev.preferredServerTag.isBlank()) "auto" else prev.preferredServerTag,
-            )
+            val nextPref =
+                PoolPolicy.nextPreferredTag(prev.preferredServerTag, verifiedNewTags)
+            prev.copy(customServers = merged, preferredServerTag = nextPref)
+        }
+        if (newNodes.isNotEmpty()) {
+            runCatching { subRefreshFile.writeText(System.currentTimeMillis().toString()) }
+        }
+        if (reconnectIfConnected && newNodes.isNotEmpty() && VpnRuntime.state.value != ConnectionState.DISCONNECTED) {
+            log("discovery: reconnecting tunnel with ${newNodes.size} refreshed servers")
+            reconnectTunnelCleanly()
         }
         return newNodes
     }

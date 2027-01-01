@@ -20,6 +20,34 @@ enum class ServerProtocol(
 }
 
 /**
+ * Trust/anti-publicity tier of a server node.
+ *
+ * The product requirement is to prefer private/relay and user-pinned nodes over mass-scraped
+ * public feeds (which are more likely to be overloaded, blocked or to trigger AI-service bans).
+ * The tier is derived deterministically from [CustomServerNode.sourceFeed] and
+ * [CustomServerNode.pinned] via [ServerQualityScorer.trustTierFor]; the persisted
+ * [CustomServerNode.trustTier] field allows import flows to store an explicit classification
+ * while old profiles without the field deserialize to [UNKNOWN] and are derived on demand.
+ */
+@Serializable
+enum class NodeTrustTier {
+    /** User-pinned node: always preferred, regardless of its original feed. */
+    PINNED,
+
+    /** Manually imported, self-hosted relay or private subscription (custom/manual/relay/empty). */
+    PRIVATE_RELAY,
+
+    /** Node coming from a curated, compact anti-DPI feed. */
+    CURATED_FEED,
+
+    /** Node coming from a huge mass-scraped public feed (higher ban/overload risk). */
+    PUBLIC_MASS_FEED,
+
+    /** No explicit classification; scoring derives the tier from feed metadata. */
+    UNKNOWN,
+}
+
+/**
  * Normalizes uTLS client fingerprints to the safe subset accepted by sing-box 1.15.
  * Prevents `nil ecdheKey` errors triggered by exotic feed values such as `qq` or `firefox`.
  */
@@ -120,6 +148,12 @@ data class CustomServerNode(
     val sourceFeed: String = "",
     val pinned: Boolean = false,
     val lastVerifiedMs: Long = 0L,
+    /**
+     * Optional persisted trust/anti-publicity classification. Defaults to [NodeTrustTier.UNKNOWN]
+     * so profiles serialized before this field existed decode successfully; scoring derives the
+     * effective tier from [sourceFeed]/[pinned] via [ServerQualityScorer.trustTierFor].
+     */
+    val trustTier: NodeTrustTier = NodeTrustTier.UNKNOWN,
 ) {
     val outboundTag: String
         get() = "custom-${sanitizeId(id)}"
@@ -268,6 +302,83 @@ data class SubscriptionSourcePreset(
 )
 
 /**
+ * Canonical trust/anti-publicity policy for server nodes.
+ *
+ * The product requirement is to prefer user-pinned and private/relay nodes over huge
+ * mass-scraped public feeds, which are more likely to be overloaded, blocked or to trigger
+ * AI-service bans. The classification is deterministic from [CustomServerNode.sourceFeed] and
+ * [CustomServerNode.pinned]; an explicitly persisted [CustomServerNode.trustTier] is honored by
+ * scoring/UI on top of this policy while the pin invariant always wins.
+ *
+ * Feed id facts (see `RoadShieldRepository.discoverQualityServersSyncLocked`):
+ * - built-in catalog feeds use their [CleanServerCatalog.SUBSCRIPTION_SOURCES] ids;
+ * - a single user-supplied subscription URL is stored under feed id `custom`;
+ * - the user's saved subscription list entries are stored as `sub-<index>`;
+ * - no built-in feed id starts with `sub-`/`sub:` (`subzio-*` starts with `subz`).
+ */
+object ServerTrustPolicy {
+    /**
+     * Feed ids of huge mass-scraped public pools. Matching is exact or prefix-based so
+     * versioned ids such as `kort0881-vless` still map to the `kort0881` mass pool.
+     */
+    val MASS_FEED_IDS: Set<String> =
+        setOf(
+            "aneek0-goida",
+            "igareck-black",
+            "igareck-black-mobile",
+            "whoahaow-bypass",
+            "kort0881",
+            "igareck-multi-all",
+        )
+
+    /** Prefixes that identify manually imported / self-hosted / user-subscription feeds. */
+    private val PRIVATE_FEED_PREFIXES: List<String> =
+        listOf("custom", "manual", "relay", "sub:", "sub-")
+
+    /**
+     * Resolves the effective trust tier for feed metadata.
+     *
+     * Resolution order:
+     * 1. a user-pinned node is always [NodeTrustTier.PINNED] (even from a mass feed);
+     * 2. known mass-scraped pools are [NodeTrustTier.PUBLIC_MASS_FEED];
+     * 3. exact built-in catalog feeds are [NodeTrustTier.CURATED_FEED] (guards against future
+     *    catalog ids that might look like private prefixes);
+     * 4. blank/null, `custom*`, `manual*`, `relay*`, `sub*` user subscriptions are
+     *    [NodeTrustTier.PRIVATE_RELAY];
+     * 5. every other feed is [NodeTrustTier.CURATED_FEED].
+     */
+    fun tierFor(
+        sourceFeed: String?,
+        pinned: Boolean,
+    ): NodeTrustTier {
+        if (pinned) return NodeTrustTier.PINNED
+        val feed = sourceFeed?.trim().orEmpty()
+        if (feed.isEmpty()) return NodeTrustTier.PRIVATE_RELAY
+        if (isMassFeed(feed)) return NodeTrustTier.PUBLIC_MASS_FEED
+        if (CleanServerCatalog.SUBSCRIPTION_SOURCES.any { it.id == feed }) {
+            return NodeTrustTier.CURATED_FEED
+        }
+        if (isPrivateFeed(feed)) return NodeTrustTier.PRIVATE_RELAY
+        return NodeTrustTier.CURATED_FEED
+    }
+
+    /** Exact or versioned-prefix match against [MASS_FEED_IDS] (`id`, `id-*`, `id_*`). */
+    fun isMassFeed(feedId: String): Boolean {
+        val feed = feedId.trim()
+        return MASS_FEED_IDS.any { id ->
+            feed == id || feed.startsWith("$id-") || feed.startsWith("${id}_")
+        }
+    }
+
+    /** True for blank feeds and user-owned imports/subscriptions (`custom*`, `sub-0`, ...). */
+    fun isPrivateFeed(feedId: String?): Boolean {
+        val feed = feedId?.trim().orEmpty().lowercase()
+        if (feed.isEmpty() || feed == "sub") return true
+        return PRIVATE_FEED_PREFIXES.any { prefix -> feed.startsWith(prefix) }
+    }
+}
+
+/**
  * Scores VPN nodes by anti-DPI resilience, transport features, and measured latency.
  */
 object ServerQualityScorer {
@@ -322,10 +433,49 @@ object ServerQualityScorer {
         if (node.verifiedClaude) points += 6
         if (node.verifiedTelegram) points += 3
         if (node.verifiedYoutube) points += 2
+        val derivedTier = trustTierFor(node.sourceFeed, node.pinned)
+        val scoreTier =
+            when {
+                // An explicit user pin always wins, even over a persisted feed classification.
+                node.pinned -> NodeTrustTier.PINNED
+                node.trustTier != NodeTrustTier.UNKNOWN -> node.trustTier
+                else -> derivedTier
+            }
+        when (scoreTier) {
+            NodeTrustTier.PINNED -> points += PINNED_BONUS
+            NodeTrustTier.PRIVATE_RELAY -> points += PRIVATE_RELAY_BONUS
+            NodeTrustTier.PUBLIC_MASS_FEED -> points += PUBLIC_MASS_PENALTY
+            NodeTrustTier.CURATED_FEED, NodeTrustTier.UNKNOWN -> Unit
+        }
         if (node.sourceFeed in COMPACT_FEED_IDS) points += 5
         if (node.port in WEAK_NON_TLS_PORTS) points -= 8
         return points.coerceIn(0, 100)
     }
+
+    /**
+     * Backward-compatible scoring/UI entry point. The canonical deterministic policy
+     * (including the public [ServerTrustPolicy.MASS_FEED_IDS] set) lives in
+     * [ServerTrustPolicy.tierFor].
+     */
+    fun trustTierFor(
+        sourceFeed: String?,
+        pinned: Boolean,
+    ): NodeTrustTier = ServerTrustPolicy.tierFor(sourceFeed, pinned)
+
+    /**
+     * Effective tier for UI badges/persistence: an explicit user pin wins, then a persisted
+     * [CustomServerNode.trustTier], then the tier derived from feed/pin metadata.
+     */
+    fun effectiveTrustTier(node: CustomServerNode): NodeTrustTier =
+        when {
+            node.pinned -> NodeTrustTier.PINNED
+            node.trustTier != NodeTrustTier.UNKNOWN -> node.trustTier
+            else -> trustTierFor(node.sourceFeed, node.pinned)
+        }
+
+    private const val PINNED_BONUS = 12
+    private const val PRIVATE_RELAY_BONUS = 8
+    private const val PUBLIC_MASS_PENALTY = -6
 
     private val COMPACT_FEED_IDS =
         setOf(

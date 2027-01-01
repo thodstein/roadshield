@@ -1,4 +1,14 @@
 import { useState } from "react";
+import { Button, Modal } from "./ui";
+import { Icon } from "./icons";
+
+type RelayMode = "deno" | "vps" | "ssh";
+
+const MODES: { id: RelayMode; label: string }[] = [
+  { id: "deno", label: "Deno Deploy" },
+  { id: "vps", label: "VPS Reality" },
+  { id: "ssh", label: "SSH-туннель" },
+];
 
 export function PrivateRelayWizardModal({
   onImportUri,
@@ -9,7 +19,7 @@ export function PrivateRelayWizardModal({
   onNotify: (msg: string) => void;
   onClose: () => void;
 }) {
-  const [mode, setMode] = useState<"deno" | "vps" | "ssh">("deno");
+  const [mode, setMode] = useState<RelayMode>("deno");
   const [uuid, setUuid] = useState(() => crypto.randomUUID());
   const [host, setHost] = useState("");
   const [user, setUser] = useState("root");
@@ -29,111 +39,136 @@ export function PrivateRelayWizardModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-      <div className="rs-card w-full max-w-md space-y-3 border-rs-accent/50 p-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold text-rs-text">Мастер личного релея (без Cloudflare)</h2>
-          <button type="button" onClick={onClose} className="text-xs text-rs-muted hover:text-rs-text">✕</button>
-        </div>
+    <Modal title="Мастер личного релея" icon="wand" onClose={onClose} width={520}>
+      <p className="-mt-1 text-[11.5px] text-[rgb(var(--rs-muted))]">
+        Собственный канал без зависимости от публичных подборок и Cloudflare.
+      </p>
 
-        <div className="flex gap-1">
-          {([
-            ["deno", "Deno Deploy"],
-            ["vps", "VPS Reality"],
-            ["ssh", "SSH-туннель"],
-          ] as const).map(([id, lbl]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setMode(id)}
-              className={`flex-1 rounded-lg px-2 py-1 text-[10px] font-medium transition ${
-                mode === id ? "bg-rs-accent text-slate-950" : "border border-rs-border bg-rs-elevated text-rs-muted"
-              }`}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
+      <div className="segmented" role="tablist" aria-label="Тип релея">
+        {MODES.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            role="tab"
+            aria-selected={mode === m.id}
+            aria-pressed={mode === m.id}
+            onClick={() => setMode(m.id)}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
 
-        {mode === "deno" && (
-          <div className="space-y-2 text-[10px]">
-            <p className="text-rs-muted">
-              1. Создайте проект на <span className="font-mono text-rs-text">dash.deno.com</span> и вставьте{" "}
-              <span className="font-mono text-rs-text">scripts/deploy-independent-relay/deno-vless.ts</span>.
-            </p>
-            <div className="flex gap-1">
-              <input value={uuid} readOnly className="rs-input flex-1 font-mono text-[9px]" />
-              <button type="button" onClick={() => setUuid(crypto.randomUUID())} className="rs-btn">Новый</button>
-              <button type="button" onClick={() => copy(uuid, "UUID")} className="rs-btn">Коп.</button>
+      {mode === "deno" && (
+        <div className="flex flex-col gap-2.5">
+          <p className="t-sm t-muted">
+            1. Создайте проект на <span className="mono text-[rgb(var(--rs-text))]">dash.deno.com</span> и
+            вставьте{" "}
+            <span className="mono text-[rgb(var(--rs-text))]">scripts/deploy-independent-relay/deno-vless.ts</span>.
+          </p>
+          <div className="field">
+            <label className="field-label" htmlFor="relay-uuid">UUID релея</label>
+            <div className="flex gap-1.5">
+              <input id="relay-uuid" value={uuid} readOnly className="input input-mono" />
+              <Button size="sm" onClick={() => setUuid(crypto.randomUUID())} icon="refresh">
+                Новый
+              </Button>
+              <Button size="sm" onClick={() => copy(uuid, "UUID")} icon="copy" aria-label="Копировать UUID" />
             </div>
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="relay-host">Домен проекта</label>
             <input
+              id="relay-host"
               value={host}
               onChange={(e) => setHost(e.target.value)}
-              placeholder="Домен проекта (например my-relay.deno.dev)"
-              className="rs-input text-[10px]"
+              placeholder="my-relay.deno.dev"
+              className="input"
             />
-            <pre className="overflow-x-auto rounded-lg bg-slate-950/70 p-2 font-mono text-[9px] text-slate-200">{denoUri}</pre>
-            <div className="flex gap-1.5">
-              <button type="button" onClick={() => copy(denoUri, "VLESS URI")} className="rs-btn flex-1">Копировать URI</button>
-              <button
-                type="button"
-                disabled={!host.trim()}
-                onClick={() => {
-                  onImportUri(denoUri);
-                  onClose();
-                }}
-                className="rs-btn-primary flex-1"
-              >
-                Импортировать
-              </button>
-            </div>
           </div>
-        )}
+          <pre className="code-block">{denoUri}</pre>
+          <div className="flex gap-2">
+            <Button block icon="copy" onClick={() => copy(denoUri, "VLESS URI")}>
+              Копировать URI
+            </Button>
+            <Button
+              variant="primary"
+              block
+              iconRight="arrow-right"
+              disabled={!host.trim()}
+              onClick={() => {
+                onImportUri(denoUri);
+                onClose();
+              }}
+            >
+              Импортировать
+            </Button>
+          </div>
+        </div>
+      )}
 
-        {mode === "vps" && (
-          <div className="space-y-2 text-[10px]">
-            <p className="text-rs-muted">
-              Самый устойчивый к ТСПУ вариант на любом зарубежном Ubuntu/Debian VPS. Скопируйте{" "}
-              <span className="font-mono text-rs-text">scripts/deploy-independent-relay/vps-reality-setup.sh</span> и выполните:
-            </p>
-            <pre className="overflow-x-auto rounded-lg bg-slate-950/70 p-2 font-mono text-[9px] text-slate-200">{vpsCmd}</pre>
-            <button type="button" onClick={() => copy(vpsCmd, "Команда VPS")} className="rs-btn-primary w-full">
-              Копировать команду
-            </button>
-            <p className="text-[9px] text-rs-muted">
-              Скрипт выведет готовый <span className="font-mono">vless://...</span> — вставьте его на вкладке «Серверы» кнопкой «Из буфера».
-            </p>
-          </div>
-        )}
+      {mode === "vps" && (
+        <div className="flex flex-col gap-2.5">
+          <p className="t-sm t-muted">
+            Самый устойчивый к ТСПУ вариант на любом зарубежном Ubuntu/Debian VPS. Скопируйте{" "}
+            <span className="mono text-[rgb(var(--rs-text))]">
+              scripts/deploy-independent-relay/vps-reality-setup.sh
+            </span>{" "}
+            и выполните:
+          </p>
+          <pre className="code-block">{vpsCmd}</pre>
+          <Button variant="primary" block icon="copy" onClick={() => copy(vpsCmd, "Команда VPS")}>
+            Копировать команду
+          </Button>
+          <p className="text-[10.5px] leading-relaxed text-[rgb(var(--rs-muted))]">
+            Скрипт выведет готовый <span className="mono">vless://...</span> — вставьте его на вкладке
+            «Серверы» кнопкой «Из буфера».
+          </p>
+        </div>
+      )}
 
-        {mode === "ssh" && (
-          <div className="space-y-2 text-[10px]">
-            <p className="text-rs-muted">Работает с любым SSH-сервером без установки VPN-ПО.</p>
-            <div className="flex gap-1">
-              <input value={host} onChange={(e) => setHost(e.target.value)} placeholder="IP / хост сервера" className="rs-input flex-1" />
-              <input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} placeholder="22" className="rs-input w-16" />
+      {mode === "ssh" && (
+        <div className="flex flex-col gap-2.5">
+          <p className="t-sm t-muted">Работает с любым SSH-сервером без установки VPN-ПО.</p>
+          <div className="grid grid-cols-[1fr_84px] gap-2">
+            <div className="field">
+              <label className="field-label" htmlFor="ssh-host">IP / хост</label>
+              <input id="ssh-host" value={host} onChange={(e) => setHost(e.target.value)} placeholder="server.example.com" className="input" />
             </div>
-            <div className="flex gap-1">
-              <input value={user} onChange={(e) => setUser(e.target.value)} placeholder="Пользователь" className="rs-input flex-1" />
-              <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder="Пароль" className="rs-input flex-1" />
-            </div>
-            <div className="flex gap-1.5">
-              <button type="button" onClick={() => copy(sshUri, "SSH URI")} className="rs-btn flex-1">Копировать URI</button>
-              <button
-                type="button"
-                disabled={!host.trim() || !user.trim() || !pass}
-                onClick={() => {
-                  onImportUri(sshUri);
-                  onClose();
-                }}
-                className="rs-btn-primary flex-1"
-              >
-                Импортировать
-              </button>
+            <div className="field">
+              <label className="field-label" htmlFor="ssh-port">Порт</label>
+              <input id="ssh-port" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} inputMode="numeric" className="input input-mono" />
             </div>
           </div>
-        )}
-      </div>
-    </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div className="field">
+              <label className="field-label" htmlFor="ssh-user">Пользователь</label>
+              <input id="ssh-user" value={user} onChange={(e) => setUser(e.target.value)} className="input" />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="ssh-pass">Пароль</label>
+              <input id="ssh-pass" type="password" value={pass} onChange={(e) => setPass(e.target.value)} className="input" />
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <Button block icon="copy" onClick={() => copy(sshUri, "SSH URI")}>
+              Копировать URI
+            </Button>
+            <Button
+              variant="primary"
+              block
+              iconRight="arrow-right"
+              disabled={!host.trim() || !user.trim() || !pass}
+              onClick={() => {
+                onImportUri(sshUri);
+                onClose();
+              }}
+            >
+              Импортировать
+            </Button>
+          </div>
+        </div>
+      )}
+    </Modal>
   );
 }
