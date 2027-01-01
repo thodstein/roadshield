@@ -11,6 +11,13 @@ export type TunnelStatus = {
 
 export type HealthItem = { service: string; status: string; latency_ms: number; detail: string };
 export type ClaudeSafety = { safe: boolean; indicator: string; warning: string | null };
+export type MasqueStatus = {
+  enabled: boolean;
+  registered: boolean;
+  running: boolean;
+  port: number;
+  last_error: string | null;
+};
 export type AuditResult = {
   direct_ip: string | null;
   exit_ip: { ip: string; country: string | null; org: string | null } | null;
@@ -80,7 +87,7 @@ export type NetworkProfile = { key: string; best_channel: string; udp_blocked: b
 export type CustomServerNode = {
   id: string;
   name: string;
-  protocol: "vless_reality" | "vless_ws" | "hysteria2" | "tuic" | "trojan" | "shadowsocks" | "wireguard" | "socks5" | "http_proxy" | "ssh";
+  protocol: "vless_reality" | "vless_ws" | "hysteria2" | "tuic" | "trojan" | "shadowsocks" | "wireguard" | "socks5" | "http_proxy" | "ssh" | "anytls";
   server: string;
   port: number;
   enabled: boolean;
@@ -261,6 +268,7 @@ export type ProfileForm = {
   preferred_server_tag: string;
   transit_mode: boolean;
   cloudflare_free_mode: boolean;
+  warp_masque_enabled: boolean;
   bypass_ai_extended: boolean;
   bypass_dev_cloud: boolean;
   bypass_productivity: boolean;
@@ -370,6 +378,7 @@ export const initialProfile: ProfileForm = {
   preferred_server_tag: "",
   transit_mode: true,
   cloudflare_free_mode: false,
+  warp_masque_enabled: false,
   bypass_ai_extended: true,
   bypass_dev_cloud: true,
   bypass_productivity: true,

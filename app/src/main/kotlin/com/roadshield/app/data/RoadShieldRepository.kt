@@ -2,11 +2,16 @@ package com.roadshield.app.data
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.ContextCompat
+import com.roadshield.app.BuildConfig
+import com.roadshield.app.i18n.UiStrings
 import com.roadshield.app.runtime.ConnectionState
 import com.roadshield.app.runtime.VpnRuntime
 import com.roadshield.app.util.NetworkMonitor
+import com.roadshield.app.vpn.MasqueStatus
 import com.roadshield.app.vpn.RoadShieldVpnService
+import com.roadshield.app.vpn.UsqueMasqueSidecar
 import com.roadshield.core.health.AuditHttpClient
 import com.roadshield.core.health.ChannelHealer
 import com.roadshield.core.health.ClaudeSafetyResult
@@ -45,6 +50,7 @@ import com.roadshield.core.network.model.WarpConfig
 import com.roadshield.core.network.model.WorkerConfig
 import com.roadshield.core.network.pac.WindowsProxyCommand
 import com.roadshield.core.network.singbox.SingboxConfigGenerator
+import com.roadshield.core.storage.LogMasker
 import com.roadshield.core.storage.RingLogBuffer
 import com.roadshield.core.storage.SecretKeys
 import com.roadshield.core.storage.SecretStore
@@ -165,6 +171,13 @@ class RoadShieldRepository(
     private val quarantine = SmartQuarantine()
     private val networkProfiles = NetworkAwareProfiles()
     private val logBuffer = RingLogBuffer()
+    private val masqueSidecar =
+        UsqueMasqueSidecar(
+            context = context,
+            secretStore = secretStore,
+            log = { line -> log(line) },
+        )
+    val masqueStatus: StateFlow<MasqueStatus> = masqueSidecar.status
     private val syncNsd = SyncNsdManager(context)
     private val syncIdentityStore = SyncIdentityStore(secretStore)
     private val updateManager = UpdateManager(context)
@@ -496,6 +509,9 @@ class RoadShieldRepository(
         _networkProfileRecords.value = runCatching { networkProfiles.activeRecords() }.getOrDefault(emptyList())
         _lastSrsUpdate.value = runCatching { settingsStore.lastSrsUpdateEpochMs.first() }.getOrDefault(0L)
         _biometricLockEnabled.value = runCatching { settingsStore.biometricLockEnabled.first() }.getOrDefault(false)
+        UiStrings.apply(_profile.value.language)
+        masqueSidecar.refreshRegistered()
+        masqueSidecar.setEnabled(_profile.value.warpMasque.enabled)
         _trafficStats.value =
             runCatching {
                 if (trafficStatsFile.isFile) {
@@ -610,6 +626,67 @@ class RoadShieldRepository(
         _message.value = text
     }
 
+    /**
+     * P3.14: masked diagnostics export. Contains no secrets (profile is sanitized, logs pass
+     * through LogMasker) and can be shared by the user for troubleshooting.
+     */
+    fun buildDiagnosticsReport(): String {
+        val current = _profile.value
+        val safe = sanitize(current)
+        val masque = masqueSidecar.status.value
+        val sb = StringBuilder()
+        sb.appendLine("RoadShield diagnostics")
+        sb.appendLine("version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        sb.appendLine(
+            "device=${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+        )
+        sb.appendLine(
+            "state=${VpnRuntime.state.value}; channel=${VpnRuntime.activeChannel.value}; proxyPort=${VpnRuntime.activeProxyPort.value}",
+        )
+        sb.appendLine(
+            "routing=${current.routingMode}; preferred=${current.preferredServerTag}; " +
+                "servers=${current.customServers.size}; subscriptions=${current.subscriptionUrls.size}; mesh=${current.mesh.enabled}",
+        )
+        sb.appendLine(
+            "warp=${current.hasValidWarp()}; worker=${current.hasValidWorker()}; " +
+                "masque=${current.warpMasque.enabled}; masqueRegistered=${masque.registered}; " +
+                "masqueRunning=${masque.running}; masquePort=${masque.port}; masqueError=${masque.lastError ?: "-"}",
+        )
+        sb.appendLine(
+            "smartDns=${current.smartDns.dohHost}; fallbackDns=${current.fallbackDnsHost}; " +
+                "transit=${current.transitMode}; cloudflareFree=${current.cloudflareFreeMode}",
+        )
+        sb.appendLine(
+            "health=" +
+                _health.value.joinToString("; ") {
+                    "${it.service.key}:${it.status}:${it.latencyMs}ms:${it.httpStatus ?: "-"}"
+                },
+        )
+        sb.appendLine(
+            "claudeSafety=${_claudeSafety.value?.safe}:${_claudeSafety.value?.indicator}:${_claudeSafety.value?.claude?.latencyMs}ms",
+        )
+        _audit.value?.let { audit ->
+            sb.appendLine("audit=${audit.leakStatus}; exitIp=${audit.exitIp?.ip ?: "-"}; dns=${audit.dnsResolver ?: "-"}")
+        }
+        val meshStatus = _meshStatus.value
+        sb.appendLine(
+            "meshStatus=${meshStatus.phase}; active=${meshStatus.active}; tunnels=${meshStatus.totalTunnels}; " +
+                "live=${meshStatus.liveTunnels}; countries=${meshStatus.countries}; chains=${meshStatus.chainPaths}",
+        )
+        sb.appendLine("quarantine=${_quarantineEntries.value.size}")
+        sb.appendLine("servers:")
+        safe.customServers.forEach { node ->
+            sb.appendLine(
+                "  - ${node.name} ${node.protocol} ${node.server}:${node.port} enabled=${node.enabled} " +
+                    "verified=${node.verifiedHf}/${node.verifiedClaude}/${node.verifiedTelegram}/${node.verifiedYoutube} " +
+                    "latency=${node.lastLatencyMs}ms",
+            )
+        }
+        sb.appendLine("logs (last ${logBuffer.size()} lines):")
+        sb.appendLine(logBuffer.exportText())
+        return LogMasker.mask(sb.toString())
+    }
+
     fun testWorker() {
         val worker = _profile.value.worker
         val problems = worker.validate()
@@ -713,7 +790,7 @@ class RoadShieldRepository(
                         current.copy(preferredServerTag = selected.preferredTag)
                     else -> current
                 }
-            val effectiveProfile =
+            var effectiveProfile =
                 if (baseProfile.hotspotEnabled) {
                     val freeProxyPort =
                         withContext(Dispatchers.IO) {
@@ -738,6 +815,30 @@ class RoadShieldRepository(
                 _profile.value = effectiveProfile
                 runCatching { persist() }
             }
+            // P0.2: Cloudflare WARP MASQUE sidecar (usque) over TCP/443. The runtime SOCKS port
+            // is chosen on every connect and exists only in memory (never persisted).
+            val masqueWanted =
+                effectiveProfile.warpMasque.enabled &&
+                    effectiveProfile.routingMode != RoutingMode.DNS_ONLY
+            masqueSidecar.setEnabled(masqueWanted)
+            val masquePort =
+                if (masqueWanted) {
+                    val started = masqueSidecar.start()
+                    val port = started.getOrNull()
+                    if (port == null) {
+                        val message = started.exceptionOrNull()?.message ?: "WARP MASQUE не запущен"
+                        log("masque: $message")
+                        _message.value = message
+                    }
+                    port ?: 0
+                } else {
+                    masqueSidecar.stop()
+                    0
+                }
+            effectiveProfile =
+                effectiveProfile.copy(
+                    warpMasque = effectiveProfile.warpMasque.copy(socksPort = masquePort),
+                )
             val isMobileNet = networkMonitor.snapshot.value.transport == "mobile"
             val activeTp = effectiveProfile.effectiveTransportProfile(isMobileNet)
             log(
@@ -825,6 +926,26 @@ class RoadShieldRepository(
         preferWorkerImmediately: Boolean,
         quarantined: Set<String>,
     ): ConnectSelection {
+        // WARP MASQUE only profile: sidecar SOCKS5 is started on connect, no UDP probes needed.
+        if (
+            profile.warpMasque.enabled &&
+            !profile.hasValidWarp() &&
+            !profile.hasValidWorker() &&
+            profile.activeCustomServers().isEmpty()
+        ) {
+            return ConnectSelection(
+                label =
+                    if (profile.warpMasque.transport == "quic") {
+                        "WARP MASQUE (QUIC)"
+                    } else {
+                        "WARP MASQUE (TCP/443)"
+                    },
+                channel = OutboundChannel.PRIMARY_AUTO,
+                preferredTag = "",
+                latencyMs = null,
+                udpBlocked = false,
+            )
+        }
         val preferredCustom =
             profile.activeCustomServers().firstOrNull { it.outboundTag == profile.preferredServerTag }
         if (preferredCustom != null) {
@@ -1932,6 +2053,18 @@ class RoadShieldRepository(
         updateProfile { it.copy(darkTheme = enabled) }
     }
 
+    fun setUiLanguage(code: String) {
+        val language = UiStrings.normalize(code)
+        UiStrings.apply(language.code)
+        updateProfile { it.copy(language = language.code) }
+        _message.value =
+            if (language == UiStrings.Language.EN) {
+                "Interface language: English"
+            } else {
+                "Язык интерфейса: Русский"
+            }
+    }
+
     fun setTransitMode(enabled: Boolean) {
         updateProfile { it.copy(transitMode = enabled) }
         _message.value = if (enabled) "Режим поезда включён (переключение 45 с)" else "Режим поезда выключен (3 мин)"
@@ -1945,6 +2078,43 @@ class RoadShieldRepository(
             } else {
                 "Cloudflare/WARP возвращены в автопул"
             }
+    }
+
+    fun setWarpMasqueEnabled(enabled: Boolean) {
+        updateProfile(
+            if (enabled) {
+                "WARP MASQUE (TCP/443) включён"
+            } else {
+                "WARP MASQUE выключен"
+            },
+        ) {
+            it.copy(warpMasque = it.warpMasque.copy(enabled = enabled))
+        }
+        masqueSidecar.setEnabled(enabled)
+        if (!enabled) masqueSidecar.stop()
+    }
+
+    fun registerWarpMasque() {
+        scope.launch {
+            _busy.value = true
+            try {
+                val result = masqueSidecar.register()
+                if (result.isSuccess) {
+                    _message.value = "WARP MASQUE зарегистрирован (ключ в Android Keystore)"
+                    if (_profile.value.warpMasque.enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) {
+                        requestCleanReconnect()
+                    }
+                } else {
+                    _message.value = "WARP MASQUE: ${result.exceptionOrNull()?.message ?: "ошибка регистрации"}"
+                }
+            } finally {
+                _busy.value = false
+            }
+        }
+    }
+
+    fun stopMasqueSidecar() {
+        masqueSidecar.stopQuietly()
     }
 
     fun setBypassPack(
@@ -3480,7 +3650,7 @@ class RoadShieldRepository(
                 probeUdpWarp(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
             ServerProtocol.HYSTERIA2, ServerProtocol.TUIC ->
                 probeUdpQuic(node.server, node.port, timeoutMs).copy(tag = node.outboundTag)
-            ServerProtocol.TROJAN, ServerProtocol.VLESS_WS ->
+            ServerProtocol.TROJAN, ServerProtocol.VLESS_WS, ServerProtocol.ANYTLS ->
                 probeTlsHandshake(
                     host = node.server,
                     port = node.port,

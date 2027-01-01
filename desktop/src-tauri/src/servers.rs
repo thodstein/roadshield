@@ -25,6 +25,7 @@ pub enum ServerProtocol {
     Socks5,
     HttpProxy,
     Ssh,
+    Anytls,
 }
 
 impl ServerProtocol {
@@ -40,6 +41,7 @@ impl ServerProtocol {
             Self::Socks5 => "SOCKS5",
             Self::HttpProxy => "HTTP",
             Self::Ssh => "SSH",
+            Self::Anytls => "ANYTLS",
         }
     }
 }
@@ -244,6 +246,11 @@ impl CustomServerNode {
                     return Err("SSH user/password is empty".into());
                 }
             }
+            ServerProtocol::Anytls => {
+                if self.uuid_or_password.trim().is_empty() {
+                    return Err("AnyTLS password is empty".into());
+                }
+            }
         }
         Ok(())
     }
@@ -348,6 +355,15 @@ pub fn is_singbox_safe(node: &CustomServerNode) -> bool {
             is_valid_ws_path(&node.ws_path)
                 && !node.sni.chars().any(|c| c.is_whitespace())
                 && !node.ws_host.chars().any(|c| c.is_whitespace())
+        }
+        ServerProtocol::Anytls => {
+            !node.uuid_or_password.is_empty()
+                && !node
+                    .uuid_or_password
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+                && !node.sni.chars().any(|c| c.is_whitespace())
+                && !node.fingerprint.chars().any(|c| c.is_whitespace())
         }
         _ => true,
     }
@@ -851,6 +867,7 @@ pub fn is_dpi_resistant(protocol: &ServerProtocol) -> bool {
             | ServerProtocol::Wireguard
             | ServerProtocol::Trojan
             | ServerProtocol::Ssh
+            | ServerProtocol::Anytls
     )
 }
 
@@ -861,6 +878,7 @@ pub fn score_node(node: &CustomServerNode, rtt_ms: i64) -> u8 {
         ServerProtocol::Tuic => 42,
         ServerProtocol::Wireguard => 40,
         ServerProtocol::Ssh => 38,
+        ServerProtocol::Anytls => 44,
         ServerProtocol::Trojan => 34,
         ServerProtocol::HttpProxy => 28,
         ServerProtocol::VlessWs => 26,
@@ -1864,6 +1882,69 @@ pub fn parse_server_uri(raw: &str) -> Result<CustomServerNode, String> {
                 last_verified_ms: 0,
             }
         }
+        "anytls" => {
+            let (user, host_port) = main.split_once('@').ok_or("AnyTLS missing password@host")?;
+            let password = url_decode(user).trim().to_string();
+            if password.is_empty() {
+                return Err("AnyTLS password is empty".into());
+            }
+            let (host, port) = split_host_port_default(host_port, 443);
+            let name = if frag.is_empty() {
+                format!("AnyTLS {host}")
+            } else {
+                frag
+            };
+            let sni = params
+                .get("sni")
+                .or_else(|| params.get("peer"))
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
+            let region = infer_region(&format!("{name} {sni} {host}"));
+            CustomServerNode {
+                id: stable_id("anytls", &format!("{host}:{port}:{name}")),
+                name,
+                protocol: ServerProtocol::Anytls,
+                server: host,
+                port,
+                enabled: true,
+                region,
+                country_code: String::new(),
+                uuid_or_password: password,
+                sni,
+                flow: String::new(),
+                public_key: String::new(),
+                short_id: String::new(),
+                fingerprint: sanitize_utls_fingerprint(
+                    params.get("fp").map(String::as_str).unwrap_or("chrome"),
+                ),
+                ws_path: String::new(),
+                ws_host: String::new(),
+                obfs_type: String::new(),
+                obfs_password: String::new(),
+                grpc_service_name: String::new(),
+                http_upgrade: false,
+                congestion_control: String::new(),
+                ss_method: String::new(),
+                wg_private_key: String::new(),
+                wg_peer_public_key: String::new(),
+                wg_address_v4: String::new(),
+                wg_address_v6: String::new(),
+                wg_reserved: Vec::new(),
+                jc: None,
+                jmin: None,
+                jmax: None,
+                quality_score: 0,
+                verified_hf: false,
+                verified_claude: false,
+                verified_telegram: false,
+                verified_youtube: false,
+                last_latency_ms: -1,
+                source_feed: String::new(),
+                pinned: false,
+                last_verified_ms: 0,
+            }
+        }
         "ss" => {
             let (method, password, host, port) = if let Some((user, host_port)) =
                 main.split_once('@')
@@ -2497,7 +2578,10 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
     // strictly validated above are emitted, so one exotic feed node cannot poison the batch.
     if !matches!(
         node.protocol,
-        ServerProtocol::VlessReality | ServerProtocol::VlessWs | ServerProtocol::Trojan
+        ServerProtocol::VlessReality
+            | ServerProtocol::VlessWs
+            | ServerProtocol::Trojan
+            | ServerProtocol::Anytls
     ) {
         return None;
     }
@@ -2681,6 +2765,21 @@ fn build_ephemeral_probe_outbound(node: &CustomServerNode, tag: &str) -> Option<
                 "password": pass.trim(),
             }))
         }
+        ServerProtocol::Anytls => Some(json!({
+            "type": "anytls",
+            "tag": tag,
+            "server": node.server,
+            "server_port": node.port,
+            "password": node.uuid_or_password,
+            "idle_session_check_interval": "30s",
+            "idle_session_timeout": "30s",
+            "min_idle_session": 0,
+            "tls": {
+                "enabled": true,
+                "server_name": if node.sni.is_empty() { node.server.as_str() } else { node.sni.as_str() },
+                "utls": { "enabled": true, "fingerprint": sanitize_utls_fingerprint(&node.fingerprint) }
+            }
+        })),
     }
 }
 
@@ -3460,5 +3559,23 @@ mod tests {
         assert_eq!(out[2].server, "198.51.100.2");
         // Duplicate host:port entries from another feed are deduplicated.
         assert_eq!(out[3].server, "198.51.100.3");
+    }
+
+    #[test]
+    fn parses_anytls_uri_and_marks_it_dpi_resistant() {
+        let node = parse_server_uri(
+            "anytls://any-pass-123@198.51.100.88:443?sni=any.example.com&fp=firefox#NL%20AnyTLS",
+        )
+        .expect("anytls");
+        assert_eq!(node.protocol, ServerProtocol::Anytls);
+        assert_eq!(node.uuid_or_password, "any-pass-123");
+        assert_eq!(node.sni, "any.example.com");
+        assert_eq!(node.fingerprint, "chrome");
+        assert_eq!(node.region, "NL");
+        assert!(is_singbox_safe(&node));
+        assert!(is_dpi_resistant(&ServerProtocol::Anytls));
+        assert_eq!(ServerProtocol::Anytls.badge(), "ANYTLS");
+        let json = serde_json::to_value(&node).expect("serialize");
+        assert_eq!(json["protocol"], serde_json::json!("anytls"));
     }
 }

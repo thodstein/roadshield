@@ -124,8 +124,29 @@ class RoadShieldVpnService :
             ACTION_DISCONNECT -> handleDisconnect()
             ACTION_FIX -> handleFix()
             ACTION_RETEST_NODE -> handleRetestNode()
+            // Always-on VPN (P3.14): the system starts the service with the platform action
+            // (or a null intent after a sticky restart) and expects an active tunnel.
+            null, "android.net.VpnService" -> handleAlwaysOnStart()
         }
         return START_STICKY
+    }
+
+    /**
+     * Always-on VPN / sticky restart (P3.14): Android starts the service without ACTION_CONNECT,
+     * so ask the repository to prepare the runtime config and connect using the saved profile.
+     */
+    private fun handleAlwaysOnStart() {
+        if (serviceStopping) return
+        if (commandServer != null) return
+        if (VpnRuntime.state.value == ConnectionState.CONNECTED || VpnRuntime.state.value == ConnectionState.CONNECTING) return
+        scope.launch {
+            runCatching {
+                VpnRuntime.appendLog("vpn: always-on start requested")
+                repository.connect()
+            }.onFailure { err ->
+                VpnRuntime.appendLog("vpn: always-on start failed (${err.javaClass.simpleName})")
+            }
+        }
     }
 
     private fun handleConnect(intent: Intent) {
@@ -500,6 +521,7 @@ class RoadShieldVpnService :
         }
         pacServer?.stop()
         pacServer = null
+        repository.stopMasqueSidecar()
         runCatching { tunInterface?.close() }
         tunInterface = null
         VpnRuntime.setActiveChannel("")
@@ -513,6 +535,7 @@ class RoadShieldVpnService :
     private fun failAndStop(message: String) {
         serviceStopping = true
         lastConfigJson = null
+        repository.stopMasqueSidecar()
         VpnRuntime.appendLog("vpn: $message")
         VpnRuntime.setError(message)
         RoadShieldWidgetProvider.updateAll(this)
@@ -538,6 +561,7 @@ class RoadShieldVpnService :
         }
         pacServer?.stop()
         pacServer = null
+        repository.stopMasqueSidecar()
         runCatching { tunInterface?.close() }
         tunInterface = null
         if (VpnRuntime.state.value != ConnectionState.DISCONNECTED) {
@@ -1143,34 +1167,49 @@ class RoadShieldVpnService :
         val bandwidth = VpnRuntime.downloadBytes.value + VpnRuntime.uploadBytes.value
         val upRate = formatNotificationRate(VpnRuntime.uploadSpeedBps.value)
         val downRate = formatNotificationRate(VpnRuntime.downloadSpeedBps.value)
+        val translate: (String) -> String = {
+            com.roadshield.app.i18n.UiStrings
+                .translate(it)
+        }
+        val localizedTitle = translate(title)
+        val localizedText = translate(text)
         val statsText =
             if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-                val totalLabel = if (bandwidth >= 1024 * 1024) "%.1f МБ".format(bandwidth / (1024.0 * 1024.0)) else "${bandwidth / 1024} КБ"
-                "$text • ↑$upRate ↓$downRate • $totalLabel"
+                val totalLabel =
+                    translate(
+                        if (bandwidth >= 1024 * 1024) {
+                            "%.1f МБ".format(bandwidth / (1024.0 * 1024.0))
+                        } else {
+                            "${bandwidth / 1024} КБ"
+                        },
+                    )
+                "$localizedText • ↑$upRate ↓$downRate • $totalLabel"
             } else {
-                text
+                localizedText
             }
         return NotificationCompat
             .Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_shield)
-            .setContentTitle("RoadShield • $title")
+            .setContentTitle("RoadShield • $localizedTitle")
             .setContentText(statsText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(0, "Сменить узел", retest)
-            .addAction(0, "Починить", fix)
-            .addAction(0, "Отключить", disconnect)
+            .addAction(0, translate("Сменить узел"), retest)
+            .addAction(0, translate("Починить"), fix)
+            .addAction(0, translate("Отключить"), disconnect)
             .build()
     }
 
     private fun formatNotificationRate(bytesPerSec: Long): String =
-        when {
-            bytesPerSec >= 1024L * 1024L -> "%.1f МБ/с".format(bytesPerSec / (1024.0 * 1024.0))
-            bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} КБ/с"
-            else -> "$bytesPerSec Б/с"
-        }
+        com.roadshield.app.i18n.UiStrings.translate(
+            when {
+                bytesPerSec >= 1024L * 1024L -> "%.1f МБ/с".format(bytesPerSec / (1024.0 * 1024.0))
+                bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} КБ/с"
+                else -> "$bytesPerSec Б/с"
+            },
+        )
 
     private fun updateNotification(
         title: String,

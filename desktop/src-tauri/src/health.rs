@@ -111,19 +111,40 @@ pub fn diagnose_site(
     let d_ok = ok_code(d_code);
     let p_ok = ok_code(p_code);
     let (verdict, suggestion) = if proxy_port.is_none() && !d_ok {
-        ("Сайт не открывается напрямую", format!("Подключите VPN и добавьте {domain} в прокси"))
+        (
+            "Сайт не открывается напрямую",
+            format!("Подключите VPN и добавьте {domain} в прокси"),
+        )
     } else if p_ok && !d_ok && routed_outbound == "direct-out" {
-        ("Заблокирован напрямую, через VPN работает", format!("Добавьте {domain} в туннель (+ В туннель)"))
+        (
+            "Заблокирован напрямую, через VPN работает",
+            format!("Добавьте {domain} в туннель (+ В туннель)"),
+        )
     } else if !p_ok && d_ok && routed_outbound != "direct-out" {
-        ("Напрямую OK, через VPN ошибка", format!("Добавьте {domain} в Direct или смените узел"))
+        (
+            "Напрямую OK, через VPN ошибка",
+            format!("Добавьте {domain} в Direct или смените узел"),
+        )
     } else if !p_ok && !d_ok && proxy_port.is_some() {
-        ("Не отвечает ни напрямую, ни через VPN", "Смените узел, попробуйте MTU 1280, IPv4-only и блок QUIC".into())
+        (
+            "Не отвечает ни напрямую, ни через VPN",
+            "Смените узел, попробуйте MTU 1280, IPv4-only и блок QUIC".into(),
+        )
     } else if p_ok && p_lat > 1800 {
-        ("Медленно через VPN", "Попробуйте сменить узел, включить блок QUIC или DNS Smart DoT".into())
+        (
+            "Медленно через VPN",
+            "Попробуйте сменить узел, включить блок QUIC или DNS Smart DoT".into(),
+        )
     } else if p_ok {
-        ("Через VPN открывается", "Если висит в браузере — включите блок QUIC и MTU 1280".into())
+        (
+            "Через VPN открывается",
+            "Если висит в браузере — включите блок QUIC и MTU 1280".into(),
+        )
     } else {
-        ("Напрямую открывается", "Проверьте QUIC/IPv6 или поддомены API в сниффере".into())
+        (
+            "Напрямую открывается",
+            "Проверьте QUIC/IPv6 или поддомены API в сниффере".into(),
+        )
     };
     SiteTroubleshootResult {
         domain,
@@ -149,24 +170,22 @@ pub fn classify(
     error: Option<&str>,
 ) -> HealthItem {
     let (status, detail) = match (error, http_status) {
-        (Some(err), _) => (
-            HealthStatus::Red,
-            format!("ошибка сети: {err}"),
-        ),
-        (None, Some(code)) if code == 403 || code == 451 => (
-            HealthStatus::Red,
-            format!("HTTP {code} (геоблок/бан IP)"),
-        ),
+        (Some(err), _) => (HealthStatus::Red, format!("ошибка сети: {err}")),
+        (None, Some(code)) if code == 403 || code == 451 => {
+            (HealthStatus::Red, format!("HTTP {code} (геоблок/бан IP)"))
+        }
         (None, Some(code)) if latency_ms > SLOW_LATENCY_MS => (
             HealthStatus::Yellow,
             format!("высокая задержка {latency_ms} мс (HTTP {code})"),
         ),
         (None, Some(_)) if challenge => (HealthStatus::Yellow, "Cloudflare Challenge".to_string()),
-        (None, Some(code)) if matches!(code, 200 | 301 | 302 | 401) => (
-            HealthStatus::Green,
-            format!("HTTP {code}, {latency_ms} мс"),
+        (None, Some(code)) if matches!(code, 200 | 301 | 302 | 401) => {
+            (HealthStatus::Green, format!("HTTP {code}, {latency_ms} мс"))
+        }
+        (None, Some(code)) => (
+            HealthStatus::Yellow,
+            format!("подозрительный статус HTTP {code}"),
         ),
-        (None, Some(code)) => (HealthStatus::Yellow, format!("подозрительный статус HTTP {code}")),
         (None, None) => (HealthStatus::Red, "нет ответа".to_string()),
     };
     HealthItem {
@@ -183,7 +202,11 @@ pub fn classify(
     }
 }
 
-fn build_agent(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Result<ureq::Agent, String> {
+fn build_agent(
+    proxy_port: u16,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> Result<ureq::Agent, String> {
     let proxy_url = match (proxy_user, proxy_pass) {
         (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {
             format!("http://{user}:{pass}@127.0.0.1:{proxy_port}")
@@ -205,7 +228,11 @@ pub fn check_services(proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Vec
 }
 
 /// Parallel Traffic Light check through a specific local sing-box mixed port.
-pub fn check_services_on_port(proxy_port: u16, proxy_user: Option<&str>, proxy_pass: Option<&str>) -> Vec<HealthItem> {
+pub fn check_services_on_port(
+    proxy_port: u16,
+    proxy_user: Option<&str>,
+    proxy_pass: Option<&str>,
+) -> Vec<HealthItem> {
     let agent = match build_agent(proxy_port, proxy_user, proxy_pass) {
         Ok(agent) => agent,
         Err(err) => {
@@ -260,20 +287,52 @@ mod tests {
 
     #[test]
     fn classification_matches_tz() {
-        assert_eq!(classify("Claude", Some(200), 120, false, None).status, "GREEN");
-        assert_eq!(classify("Claude", Some(401), 120, false, None).status, "GREEN");
-        assert_eq!(classify("Claude", Some(302), 120, false, None).status, "GREEN");
-        assert_eq!(classify("Claude", Some(200), 1501, false, None).status, "YELLOW");
-        assert_eq!(classify("Claude", Some(503), 100, true, None).status, "YELLOW");
-        assert_eq!(classify("Claude", Some(403), 100, false, None).status, "RED");
-        assert_eq!(classify("Claude", Some(451), 100, false, None).status, "RED");
-        assert_eq!(classify("Telegram", None, 100, false, Some("timeout")).status, "RED");
-        assert_eq!(classify("ChatGPT", Some(503), 100, false, None).status, "YELLOW");
+        assert_eq!(
+            classify("Claude", Some(200), 120, false, None).status,
+            "GREEN"
+        );
+        assert_eq!(
+            classify("Claude", Some(401), 120, false, None).status,
+            "GREEN"
+        );
+        assert_eq!(
+            classify("Claude", Some(302), 120, false, None).status,
+            "GREEN"
+        );
+        assert_eq!(
+            classify("Claude", Some(200), 1501, false, None).status,
+            "YELLOW"
+        );
+        assert_eq!(
+            classify("Claude", Some(503), 100, true, None).status,
+            "YELLOW"
+        );
+        assert_eq!(
+            classify("Claude", Some(403), 100, false, None).status,
+            "RED"
+        );
+        assert_eq!(
+            classify("Claude", Some(451), 100, false, None).status,
+            "RED"
+        );
+        assert_eq!(
+            classify("Telegram", None, 100, false, Some("timeout")).status,
+            "RED"
+        );
+        assert_eq!(
+            classify("ChatGPT", Some(503), 100, false, None).status,
+            "YELLOW"
+        );
     }
 
     #[test]
     fn unreachable_proxy_reports_red_for_all_services() {
-        let results = check_services(Some("rsuser"), Some("wrong-password"));
+        // Use a freshly released ephemeral port so the test never depends on third-party
+        // proxies that may occupy the default 10808 port on the developer machine.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+        let closed_port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let results = check_services_on_port(closed_port, Some("rsuser"), Some("wrong-password"));
         assert_eq!(results.len(), 8);
         assert!(results.iter().all(|item| item.status == "RED"));
     }

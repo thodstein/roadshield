@@ -668,6 +668,12 @@ pub struct ProfileInput {
     pub transit_mode: bool,
     #[serde(default)]
     pub cloudflare_free_mode: bool,
+    /// Cloudflare WARP MASQUE sidecar (usque v5.0.0 over TCP/443); additive channel.
+    #[serde(default)]
+    pub warp_masque_enabled: bool,
+    /// Runtime-only usque SOCKS5 port (0 = not running); never persisted as a fixed port.
+    #[serde(default)]
+    pub warp_masque_port: u16,
     #[serde(default = "default_true")]
     pub bypass_ai_extended: bool,
     #[serde(default = "default_true")]
@@ -801,6 +807,8 @@ impl ProfileInput {
             preferred_server_tag: String::new(),
             transit_mode: false,
             cloudflare_free_mode: false,
+            warp_masque_enabled: false,
+            warp_masque_port: 0,
             bypass_ai_extended: true,
             bypass_dev_cloud: true,
             bypass_productivity: true,
@@ -879,6 +887,7 @@ impl ProfileInput {
         if !self.dns_only_mode
             && !self.has_valid_warp()
             && !self.has_valid_worker()
+            && !self.warp_masque_enabled
             && self.active_custom_servers().is_empty()
         {
             problems.push(
@@ -1758,6 +1767,33 @@ fn build_custom_outbound(node: &CustomServerNode, frag_preset: &str) -> Value {
             }
             Value::Object(obj)
         }
+        ServerProtocol::Anytls => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("anytls"));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("server".into(), json!(node.server));
+            obj.insert("server_port".into(), json!(node.port));
+            obj.insert("password".into(), json!(node.uuid_or_password));
+            obj.insert("idle_session_check_interval".into(), json!("30s"));
+            obj.insert("idle_session_timeout".into(), json!("30s"));
+            obj.insert("min_idle_session".into(), json!(0));
+            let mut tls = Map::new();
+            tls.insert("enabled".into(), json!(true));
+            tls.insert(
+                "server_name".into(),
+                json!(if node.sni.is_empty() {
+                    node.server.as_str()
+                } else {
+                    node.sni.as_str()
+                }),
+            );
+            tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
+            if frag_preset != "clean" {
+                apply_tls_fragment(&mut tls, frag_preset);
+            }
+            obj.insert("tls".into(), Value::Object(tls));
+            Value::Object(obj)
+        }
         ServerProtocol::Shadowsocks => json!({
             "type": "shadowsocks",
             "tag": tag,
@@ -2037,6 +2073,15 @@ pub fn generate_runtime_config_for_network(
         }
     }
     let cf_free_active = effective.cloudflare_free_mode && !custom_tags.is_empty();
+    // WARP MASQUE sidecar (usque socks on 127.0.0.1:<port>); excluded from auto pools in
+    // Cloudflare-free mode because MASQUE is a Cloudflare endpoint (kept in proxy_tags like WARP).
+    let masque_ok = effective.warp_masque_enabled && effective.warp_masque_port >= 1024;
+    if masque_ok {
+        proxy_tags.push("warp-masque-out".into());
+        if !cf_free_active {
+            non_worker_tags.push("warp-masque-out".into());
+        }
+    }
     if warp_ok {
         proxy_tags.push("warp-amnezia-out".into());
         if !cf_free_active {
@@ -2166,6 +2211,13 @@ pub fn generate_runtime_config_for_network(
             if rule.get("action").and_then(Value::as_str) == Some("sniff") {
                 rule["timeout"] = json!("100ms");
             }
+        }
+        // The bundled usque MASQUE sidecar runs as a child process and must reach the physical
+        // network directly; otherwise its TCP/443 connection to the MASQUE endpoint would be
+        // captured by the TUN again and loop back into sing-box.
+        let masque_direct = json!({ "process_name": ["usque.exe"], "outbound": "direct-out" });
+        if rules.first() != Some(&masque_direct) {
+            rules.insert(0, masque_direct);
         }
     }
 
@@ -2428,6 +2480,16 @@ pub fn generate_runtime_config_for_network(
             custom_outbound_by_tag.insert(tag.to_string(), outbound.clone());
         }
         outbounds.push(outbound);
+    }
+
+    if masque_ok {
+        outbounds.push(json!({
+            "type": "socks",
+            "tag": "warp-masque-out",
+            "server": "127.0.0.1",
+            "server_port": effective.warp_masque_port,
+            "version": "5"
+        }));
     }
 
     // ---- MeshVPN: entry -> exit chained clones, country groups, global mesh group ----
@@ -2857,6 +2919,8 @@ mod tests {
             preferred_server_tag: String::new(),
             transit_mode: false,
             cloudflare_free_mode: false,
+            warp_masque_enabled: false,
+            warp_masque_port: 0,
             bypass_ai_extended: true,
             bypass_dev_cloud: true,
             bypass_productivity: true,
@@ -3579,6 +3643,7 @@ mod tests {
             .filter(|r| r.get("domain_suffix") != Some(&json!(GOOGLE_AUTH_MEDIA_DOMAINS)))
             .filter(|r| r.get("protocol").and_then(Value::as_str) != Some("quic"))
             .filter(|r| r.get("rule_set") != Some(&json!(["rs-geoip-ru"])))
+            .filter(|r| r.get("process_name") != Some(&json!(["usque.exe"])))
             .map(|r| {
                 if r.get("action").and_then(Value::as_str) == Some("sniff") {
                     assert_eq!(r["timeout"], "100ms");
@@ -4096,5 +4161,197 @@ mod tests {
         assert_eq!(cfg["outbounds"][0]["tag"], "direct-out");
         crate::service::validate_config_text(&text)
             .expect("service validator must accept dns-only");
+    }
+
+    #[test]
+    fn runtime_config_supports_anytls_outbound() {
+        let node = crate::servers::parse_server_uri(
+            "anytls://any-pass-123@198.51.100.88:443?sni=any.example.com&fp=firefox#NL%20AnyTLS",
+        )
+        .expect("anytls node");
+        let mut p = test_profile();
+        p.custom_servers = vec![node];
+        let text = generate_runtime_config(&p).expect("anytls runtime config");
+        crate::service::validate_config_text(&text)
+            .expect("service validator must accept anytls outbound");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        let any = outbounds
+            .iter()
+            .find(|o| o["type"] == "anytls")
+            .expect("anytls outbound present");
+        assert_eq!(any["server"], json!("198.51.100.88"));
+        assert_eq!(any["server_port"], json!(443));
+        assert_eq!(any["password"], json!("any-pass-123"));
+        assert_eq!(any["tls"]["enabled"], json!(true));
+        assert_eq!(any["tls"]["server_name"], json!("any.example.com"));
+        assert_eq!(any["tls"]["utls"]["fingerprint"], json!("chrome"));
+        assert!(cfg["route"]["final"] == json!("primary-auto-out"));
+    }
+
+    #[test]
+    fn runtime_config_warp_masque_outbound_pools_and_invariants() {
+        let mut p = test_profile();
+        p.warp_masque_enabled = true;
+        p.warp_masque_port = 18123;
+
+        let text = generate_runtime_config(&p).expect("masque runtime config");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        let by_tag = |tag: &str| {
+            outbounds
+                .iter()
+                .find(|o| o["tag"] == tag)
+                .unwrap_or_else(|| panic!("missing {tag}"))
+        };
+
+        let masque = by_tag("warp-masque-out");
+        assert_eq!(masque["type"], json!("socks"));
+        assert_eq!(masque["server"], json!("127.0.0.1"));
+        assert_eq!(masque["server_port"], json!(18123));
+        assert_eq!(masque["version"], json!("5"));
+
+        let primary = by_tag("primary-auto-out");
+        let primary_members = primary["outbounds"].as_array().expect("primary members");
+        assert!(primary_members.iter().any(|v| v == "warp-masque-out"));
+        // MASQUE is inserted after custom tags and before the AmneziaWG WARP endpoint.
+        assert_eq!(primary_members[0], json!("warp-masque-out"));
+        assert_eq!(primary_members[1], json!("warp-amnezia-out"));
+
+        let non_worker = by_tag("non-worker-auto-out");
+        assert!(non_worker["outbounds"]
+            .as_array()
+            .expect("non-worker members")
+            .iter()
+            .any(|v| v == "warp-masque-out"));
+
+        let yt = by_tag("youtube-out");
+        let yt_members = yt["outbounds"].as_array().expect("youtube members");
+        assert!(yt_members.iter().any(|v| v == "warp-masque-out"));
+        assert!(yt_members.iter().all(
+            |v| v != "primary-auto-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")
+        ));
+        assert_eq!(yt["default"], json!("non-worker-auto-out"));
+
+        let claude = by_tag("claude-out");
+        let claude_members = claude["outbounds"].as_array().expect("claude members");
+        assert!(claude_members.iter().any(|v| v == "ai-leak-guard-block"));
+        assert!(claude_members.iter().all(|v| v != "direct-out"));
+
+        crate::service::validate_config_text(&text)
+            .expect("service validator must accept masque config");
+
+        // Disabled or port < 1024 -> no MASQUE outbound and no pool membership.
+        let mut off = test_profile();
+        off.warp_masque_enabled = false;
+        off.warp_masque_port = 18123;
+        let cfg_off: Value = serde_json::from_str(&generate_runtime_config(&off).unwrap()).unwrap();
+        assert!(cfg_off["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["tag"] != "warp-masque-out"));
+
+        let mut low = test_profile();
+        low.warp_masque_enabled = true;
+        low.warp_masque_port = 1023;
+        let cfg_low: Value = serde_json::from_str(&generate_runtime_config(&low).unwrap()).unwrap();
+        assert!(cfg_low["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["tag"] != "warp-masque-out"));
+
+        // The usque.exe sidecar must bypass the TUN loopback via a direct process rule.
+        let rules = cfg["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(rules[0]["process_name"], json!(["usque.exe"]));
+        assert_eq!(rules[0]["outbound"], json!("direct-out"));
+    }
+
+    #[test]
+    fn runtime_config_warp_masque_excluded_in_cloudflare_free_mode() {
+        let socks =
+            crate::servers::parse_server_uri("socks5://alice:s3cr3t@198.51.100.51:1080#FI%20SOCKS")
+                .expect("socks");
+        let mut p = test_profile();
+        p.custom_servers = vec![socks];
+        p.cloudflare_free_mode = true;
+        p.warp_masque_enabled = true;
+        p.warp_masque_port = 18123;
+
+        let text = generate_runtime_config(&p).expect("cf-free masque config");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        let primary = outbounds
+            .iter()
+            .find(|o| o["tag"] == "primary-auto-out")
+            .expect("primary");
+        assert!(primary["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v != "warp-masque-out" && v != "warp-amnezia-out"));
+        let yt = outbounds
+            .iter()
+            .find(|o| o["tag"] == "youtube-out")
+            .expect("youtube");
+        assert!(yt["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v != "warp-masque-out" && v != "warp-amnezia-out"));
+        if let Some(nwa) = outbounds.iter().find(|o| o["tag"] == "non-worker-auto-out") {
+            assert!(nwa["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v != "warp-masque-out"));
+        }
+        crate::service::validate_config_text(&text)
+            .expect("service validator must accept cf-free masque config");
+    }
+
+    #[test]
+    fn validate_for_runtime_accepts_masque_as_a_channel() {
+        let mut p = test_profile();
+        p.warp_private_key.clear();
+        p.warp_ipv6.clear();
+        p.worker_server.clear();
+        p.worker_uuid.clear();
+        p.worker_domain.clear();
+        p.proxy_ip.clear();
+        p.custom_servers.clear();
+        assert!(!p.validate_for_runtime().is_empty());
+
+        p.warp_masque_enabled = true;
+        assert!(p.validate_for_runtime().is_empty());
+
+        // Without a running sidecar port (< 1024) the generator still refuses to build an empty pool.
+        assert!(generate_runtime_config(&p).is_err());
+
+        // MASQUE-only runtime config is generated, keeps Claude fail-closed and passes validation.
+        p.warp_masque_port = 18123;
+        let text = generate_runtime_config(&p).expect("masque-only runtime config");
+        let cfg: Value = serde_json::from_str(&text).expect("json");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds");
+        assert!(outbounds.iter().any(|o| o["tag"] == "warp-masque-out"));
+        let claude = outbounds
+            .iter()
+            .find(|o| o["tag"] == "claude-out")
+            .expect("claude-out");
+        assert!(claude["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "ai-leak-guard-block"));
+        let yt = outbounds
+            .iter()
+            .find(|o| o["tag"] == "youtube-out")
+            .expect("youtube-out");
+        assert!(yt["outbounds"].as_array().unwrap().iter().all(
+            |v| v != "primary-auto-out" && !v.as_str().unwrap_or("").starts_with("cf-worker-")
+        ));
+        crate::service::validate_config_text(&text)
+            .expect("service validator must accept masque-only config");
     }
 }

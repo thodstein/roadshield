@@ -37,7 +37,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
+import com.roadshield.app.i18n.AppText as Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -133,6 +133,25 @@ fun ServersScreen(vm: RoadShieldViewModel) {
 
     var uriInput by remember { mutableStateOf("") }
     var customSubUrl by remember { mutableStateOf("") }
+    var panelBaseUrl by remember { mutableStateOf("") }
+    var panelToken by remember { mutableStateOf("") }
+    val panelBuiltUrl =
+        remember(panelBaseUrl, panelToken) {
+            val input = panelBaseUrl.trim()
+            if (input.isEmpty()) {
+                null
+            } else if (panelToken.isBlank()) {
+                com.roadshield.core.network.model.PanelSubscription
+                    .normalizeInput(input)
+                    ?.takeIf {
+                        com.roadshield.core.network.model.PanelSubscription
+                            .isSubscriptionUrl(it)
+                    }
+            } else {
+                com.roadshield.core.network.model.PanelSubscription
+                    .buildFromPanel(input, panelToken)
+            }
+        }
     var dpiResistantOnly by remember { mutableStateOf(true) }
     var selectedFeeds by remember {
         mutableStateOf(CleanServerCatalog.SUBSCRIPTION_SOURCES.map { it.id }.toSet())
@@ -383,6 +402,23 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                     )
                 },
                 onRemoveSubscription = { vm.removeSubscriptionUrl(it) },
+                panelBaseUrl = panelBaseUrl,
+                onPanelBaseUrlChange = { panelBaseUrl = it },
+                panelToken = panelToken,
+                onPanelTokenChange = { panelToken = it },
+                panelBuiltUrl = panelBuiltUrl,
+                onLoadPanelSubscription = {
+                    panelBuiltUrl?.let { url ->
+                        vm.addSubscriptionUrl(url)
+                        vm.discoverQualityServers(
+                            emptyList(),
+                            customSubUrl = url,
+                            dpiResistantOnly = dpiResistantOnly,
+                        )
+                        panelBaseUrl = ""
+                        panelToken = ""
+                    }
+                },
             )
         }
 
@@ -1109,13 +1145,19 @@ private fun ImportServersCard(
     onSaveSubscription: () -> Unit,
     onRefreshSubscription: (String) -> Unit,
     onRemoveSubscription: (String) -> Unit,
+    panelBaseUrl: String,
+    onPanelBaseUrlChange: (String) -> Unit,
+    panelToken: String,
+    onPanelTokenChange: (String) -> Unit,
+    panelBuiltUrl: String?,
+    onLoadPanelSubscription: () -> Unit,
 ) {
     val context = LocalContext.current
     RsCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp)) {
             RsSection(title = "Импорт серверов и подписок")
             Text(
-                "VLESS (Reality / WS / gRPC / HTTPUpgrade), Hysteria2, TUIC, Trojan, Shadowsocks, " +
+                "VLESS (Reality / WS / gRPC / HTTPUpgrade), Hysteria2, TUIC, Trojan, AnyTLS, Shadowsocks, " +
                     "WireGuard/AWG, SOCKS5, HTTP и SSH — по одной URI на строку.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1170,6 +1212,68 @@ private fun ImportServersCard(
                     onClick = onSaveSubscription,
                     modifier = Modifier.fillMaxWidth(),
                     loading = busy,
+                )
+            }
+            Spacer(Modifier.size(12.dp))
+            RsDivider()
+            Spacer(Modifier.size(8.dp))
+            Text(
+                "Мастер панели 3x-ui / Marzban / S-UI",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                "Укажите адрес панели (https://host:port) и токен подписки из панели — RoadShield " +
+                    "соберёт ссылку /sub/<token>, сохранит её в подписках и сразу запустит поиск серверов. " +
+                    "Можно вставить и готовую ссылку подписки без токена.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(8.dp))
+            RsField(
+                value = panelBaseUrl,
+                onValueChange = onPanelBaseUrlChange,
+                label = "Адрес панели или ссылка подписки",
+                placeholder = "https://panel.example.com:2053",
+            )
+            RsField(
+                value = panelToken,
+                onValueChange = onPanelTokenChange,
+                label = "Токен подписки (если известен)",
+                placeholder = "AbCd1234…",
+            )
+            if (panelBuiltUrl != null) {
+                val panelKind =
+                    com.roadshield.core.network.model.PanelSubscription
+                        .kindOf(panelBuiltUrl)
+                        .title
+                Text(
+                    "Панель: $panelKind",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    panelBuiltUrl,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = RsTokens.monoFont,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.size(8.dp))
+                RsPrimaryButton(
+                    text = "Сохранить и загрузить подписку",
+                    onClick = onLoadPanelSubscription,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    loading = busy,
+                )
+            } else if (panelBaseUrl.isNotBlank()) {
+                Text(
+                    "Нужен корректный https:// адрес панели и токен (4–128 символов) либо полная https-ссылка /sub/<token>.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
             if (subscriptionUrls.isNotEmpty()) {

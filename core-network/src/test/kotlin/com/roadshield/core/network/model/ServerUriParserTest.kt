@@ -600,4 +600,49 @@ class ServerUriParserTest {
             )
         assertEquals(listOf(good.id), profile.activeCustomServers().map { it.id })
     }
+
+    @Test
+    fun `parses anytls uri roundtrips share uri and emits native sing-box anytls outbound`() {
+        val parsed =
+            ServerUriParser
+                .parse("anytls://any-pass-123@198.51.100.88:443?sni=any.example.com&fp=firefox#NL%20AnyTLS")
+                .getOrThrow()
+        assertEquals(ServerProtocol.ANYTLS, parsed.protocol)
+        assertEquals("any-pass-123", parsed.uuidOrPassword)
+        assertEquals("any.example.com", parsed.sni)
+        assertEquals("chrome", parsed.fingerprint)
+        assertEquals("NL", parsed.region)
+        assertTrue(parsed.validate().isEmpty())
+        assertTrue(parsed.isSingboxSafe())
+        assertTrue(ServerQualityScorer.isDpiResistant(ServerProtocol.ANYTLS))
+        assertTrue(parsed.outboundTag.startsWith("custom-"))
+
+        val share = ServerUriParser.toShareUri(parsed)
+        assertTrue(share.startsWith("anytls://"))
+        val reparsed = ServerUriParser.parse(share).getOrThrow()
+        assertEquals(ServerProtocol.ANYTLS, reparsed.protocol)
+        assertEquals(parsed.server, reparsed.server)
+        assertEquals(parsed.port, reparsed.port)
+        assertEquals(parsed.uuidOrPassword, reparsed.uuidOrPassword)
+        assertEquals("any.example.com", reparsed.sni)
+
+        val profile =
+            RoadShieldProfile(
+                warp = WarpConfig(privateKey = "", ipv6Address = ""),
+                worker = WorkerConfig(),
+                clashApiSecret = "test-secret",
+                hotspot = HotspotConfig(password = "test-hotspot-pass"),
+                customServers = listOf(parsed),
+            )
+        val root = Json.parseToJsonElement(SingboxConfigGenerator().generateRuntime(profile)).jsonObject
+        val byTag = root["outbounds"]!!.jsonArray.map { it.jsonObject }.associateBy { it["tag"]!!.jsonPrimitive.content }
+        val any = byTag.getValue(parsed.outboundTag)
+        assertEquals("anytls", any["type"]!!.jsonPrimitive.content)
+        assertEquals("198.51.100.88", any["server"]!!.jsonPrimitive.content)
+        assertEquals(443, any["server_port"]!!.jsonPrimitive.content.toInt())
+        assertEquals("any-pass-123", any["password"]!!.jsonPrimitive.content)
+        val tls = any["tls"]!!.jsonObject
+        assertEquals("any.example.com", tls["server_name"]!!.jsonPrimitive.content)
+        assertEquals("chrome", tls["utls"]!!.jsonObject["fingerprint"]!!.jsonPrimitive.content)
+    }
 }

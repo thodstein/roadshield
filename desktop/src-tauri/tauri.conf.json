@@ -35,6 +35,7 @@
     "resources": {
       "binaries/rules/": "rules/",
       "binaries/wintun.dll": "wintun.dll",
+      "binaries/usque.exe": "usque.exe",
       "binaries/roadshield-core-service.exe": "roadshield-core-service.exe",
       "resources/roadshield-windows-proxy.ps1": "roadshield-windows-proxy.ps1",
       "resources/install-core-service.ps1": "install-core-service.ps1"

@@ -19,6 +19,7 @@ export const protocolBadge = (proto: CustomServerNode["protocol"]) => {
     case "socks5": return "SOCKS5";
     case "http_proxy": return "HTTP";
     case "ssh": return "SSH";
+    case "anytls": return "ANYTLS";
   }
 };
 
@@ -82,6 +83,8 @@ export const buildShareUri = (node: CustomServerNode): string => {
     }
     case "ssh":
       return `ssh://${node.uuid_or_password || ""}@${node.server}:${node.port}#${name}`;
+    case "anytls":
+      return `anytls://${encodeURIComponent(node.uuid_or_password || "")}@${node.server}:${node.port}?sni=${encodeURIComponent(node.sni || node.server)}&fp=${encodeURIComponent(node.fingerprint || "chrome")}#${name}`;
     default:
       return `${node.server}:${node.port}`;
   }
@@ -179,6 +182,7 @@ export const parseProfileJson = (raw: string, prev: ProfileForm): ProfileForm =>
     preferred_server_tag: String(parsed.preferred_server_tag ?? ""),
     transit_mode: Boolean(parsed.transit_mode ?? prev.transit_mode),
     cloudflare_free_mode: Boolean(parsed.cloudflare_free_mode ?? prev.cloudflare_free_mode),
+    warp_masque_enabled: Boolean(parsed.warp_masque_enabled ?? prev.warp_masque_enabled),
     bypass_ai_extended: Boolean(parsed.bypass_ai_extended ?? prev.bypass_ai_extended),
     bypass_dev_cloud: Boolean(parsed.bypass_dev_cloud ?? prev.bypass_dev_cloud),
     bypass_productivity: Boolean(parsed.bypass_productivity ?? prev.bypass_productivity),

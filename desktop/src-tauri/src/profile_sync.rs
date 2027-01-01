@@ -84,6 +84,7 @@ fn encode_custom_server_for_android(node: &crate::servers::CustomServerNode) -> 
         crate::servers::ServerProtocol::Socks5 => "SOCKS5",
         crate::servers::ServerProtocol::HttpProxy => "HTTP_PROXY",
         crate::servers::ServerProtocol::Ssh => "SSH",
+        crate::servers::ServerProtocol::Anytls => "ANYTLS",
     };
     json!({
         "id": node.id,
@@ -148,6 +149,7 @@ fn decode_custom_server_from_sync(val: &Value) -> Option<crate::servers::CustomS
         "SOCKS5" | "SOCKS" => crate::servers::ServerProtocol::Socks5,
         "HTTP_PROXY" | "HTTP" | "HTTPS" => crate::servers::ServerProtocol::HttpProxy,
         "SSH" => crate::servers::ServerProtocol::Ssh,
+        "ANYTLS" | "ANY_TLS" => crate::servers::ServerProtocol::Anytls,
         _ => return None,
     };
     let server = str_any("server", "server");
@@ -357,6 +359,7 @@ fn encode_values_with_networks(
             "ai_guard_gemini": profile.ai_guard_gemini,
             "transit_mode": profile.transit_mode,
             "cloudflare_free_mode": profile.cloudflare_free_mode,
+            "warp_masque_enabled": profile.warp_masque_enabled,
             "bypass_ai_extended": profile.bypass_ai_extended,
             "bypass_dev_cloud": profile.bypass_dev_cloud,
             "bypass_productivity": profile.bypass_productivity,
@@ -508,6 +511,7 @@ fn apply_routing(profile: &mut ProfileInput, value: &Value) -> bool {
         "ai_guard_gemini",
         "transit_mode",
         "cloudflare_free_mode",
+        "warp_masque_enabled",
         "bypass_ai_extended",
         "bypass_dev_cloud",
         "bypass_productivity",
@@ -528,6 +532,7 @@ fn apply_routing(profile: &mut ProfileInput, value: &Value) -> bool {
                 "ai_guard_gemini" => candidate.ai_guard_gemini = flag,
                 "transit_mode" => candidate.transit_mode = flag,
                 "cloudflare_free_mode" => candidate.cloudflare_free_mode = flag,
+                "warp_masque_enabled" => candidate.warp_masque_enabled = flag,
                 "bypass_ai_extended" => candidate.bypass_ai_extended = flag,
                 "bypass_dev_cloud" => candidate.bypass_dev_cloud = flag,
                 "bypass_productivity" => candidate.bypass_productivity = flag,
@@ -1138,5 +1143,25 @@ mod tests {
             merged.subscription_urls,
             vec!["https://example.com/sub.txt"]
         );
+    }
+
+    #[test]
+    fn warp_masque_enabled_flag_syncs_without_secrets() {
+        let mut p = sample_profile();
+        p.warp_masque_enabled = true;
+        let local = build_local_records(&p, &SyncMetaFile::default(), 7000);
+        let routing = local
+            .iter()
+            .find(|r| r.key == KEY_ROUTING)
+            .expect("routing record");
+        assert_eq!(routing.value["warp_masque_enabled"], json!(true));
+        assert!(routing.value.get("private_key").is_none());
+        assert!(routing.value.get("access_token").is_none());
+
+        let target = sample_profile();
+        assert!(!target.warp_masque_enabled);
+        let (merged, applied) = apply_records(&target, &local);
+        assert!(applied.contains(&KEY_ROUTING.to_string()));
+        assert!(merged.warp_masque_enabled);
     }
 }

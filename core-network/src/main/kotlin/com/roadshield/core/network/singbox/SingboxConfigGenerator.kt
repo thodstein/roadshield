@@ -16,6 +16,8 @@ import com.roadshield.core.network.model.ServiceDomains
 import com.roadshield.core.network.model.SmartDnsConfig
 import com.roadshield.core.network.model.TlsFragmentPreset
 import com.roadshield.core.network.model.TransportProfileSettings
+import com.roadshield.core.network.model.WARP_MASQUE_TAG
+import com.roadshield.core.network.model.WarpMasqueConfig
 import com.roadshield.core.network.model.WorkerConfig
 import com.roadshield.core.network.model.sanitizeUtlsFingerprint
 import kotlinx.serialization.json.Json
@@ -792,17 +794,21 @@ class SingboxConfigGenerator(
                     relayPresets.forEach { add(it.outboundTag) }
                 }
             val customNonWgTags = customServers.map { it.outboundTag }
+            val cfFreeActive = profile.cloudflareFreeMode && customNonWgTags.isNotEmpty()
+            val masqueTag = WARP_MASQUE_TAG
+            val hasMasque = profile.warpMasque.isActive
             val allProxyTags =
                 buildList {
                     addAll(customNonWgTags)
+                    if (hasMasque) add(masqueTag)
                     if (hasWarp) add(warpTag)
                     addAll(workerTags)
                 }
-            val cfFreeActive = profile.cloudflareFreeMode && customNonWgTags.isNotEmpty()
             val urltestBaseTags = if (cfFreeActive) customNonWgTags else allProxyTags
             val nonWorkerTags =
                 buildList {
                     addAll(customNonWgTags)
+                    if (!cfFreeActive && hasMasque) add(masqueTag)
                     if (!cfFreeActive && hasWarp) add(warpTag)
                 }
 
@@ -982,6 +988,7 @@ class SingboxConfigGenerator(
                     preferredTag != null && preferredTag in nonWorkerTags -> preferredTag
                     hasNonWorkerAuto -> nonWorkerAutoTag
                     hasWarp -> warpTag
+                    hasMasque -> masqueTag
                     customNonWgTags.isNotEmpty() -> customNonWgTags.first()
                     else -> directTag
                 }
@@ -1040,6 +1047,9 @@ class SingboxConfigGenerator(
 
             if (hasWarp) {
                 add(buildWarpOutbound(warpTag, profile))
+            }
+            if (hasMasque) {
+                add(buildMasqueOutbound(masqueTag, profile.warpMasque))
             }
             if (hasWorker) {
                 val backupList =
@@ -1165,6 +1175,18 @@ class SingboxConfigGenerator(
             put("h4", warp.preset.h4)
         }
     }
+
+    private fun buildMasqueOutbound(
+        tag: String,
+        masque: WarpMasqueConfig,
+    ): JsonObject =
+        buildJsonObject {
+            put("type", "socks")
+            put("tag", tag)
+            put("server", "127.0.0.1")
+            put("server_port", masque.socksPort)
+            put("version", "5")
+        }
 
     private fun buildWorkerOutbound(
         tag: String,
@@ -1338,6 +1360,30 @@ class SingboxConfigGenerator(
                                     put("Host", node.wsHost)
                                 }
                             }
+                        }
+                    }
+                }
+            ServerProtocol.ANYTLS ->
+                buildJsonObject {
+                    put("type", "anytls")
+                    put("tag", node.outboundTag)
+                    put("server", node.server)
+                    put("server_port", node.port)
+                    put("password", node.uuidOrPassword)
+                    put("idle_session_check_interval", "30s")
+                    put("idle_session_timeout", "30s")
+                    put("min_idle_session", 0)
+                    putJsonObject("tls") {
+                        put("enabled", true)
+                        put("server_name", node.sni.ifBlank { node.server })
+                        if (tlsFragment) {
+                            put("fragment", true)
+                            put("fragment_fallback_delay", if (recordFragment) "500ms" else "200ms")
+                            if (recordFragment) put("record_fragment", true)
+                        }
+                        putJsonObject("utls") {
+                            put("enabled", true)
+                            put("fingerprint", sanitizeUtlsFingerprint(node.fingerprint))
                         }
                     }
                 }

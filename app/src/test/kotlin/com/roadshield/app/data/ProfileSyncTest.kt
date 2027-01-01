@@ -280,4 +280,25 @@ class ProfileSyncTest {
         assertEquals(12, mesh.maxGlobalPaths)
         assertFalse(mesh.autoRefresh)
     }
+
+    @Test
+    fun `warp masque enabled flag roundtrips through routing sync without runtime port`() {
+        val source =
+            profile().copy(
+                warpMasque =
+                    com.roadshield.core.network.model
+                        .WarpMasqueConfig(enabled = true, socksPort = 18123),
+            )
+        val encoded = ProfileSyncCodec.encodeRecords(source, null)
+        val routing = encoded.getValue("routing").jsonObject
+        assertEquals("true", routing.getValue("warp_masque_enabled").jsonPrimitive.content)
+        val applied =
+            ProfileSyncCodec.applyRecords(
+                profile(),
+                mapOf("routing" to encoded.getValue("routing")),
+            )
+        assertTrue(applied.appliedKeys.contains("routing"))
+        assertTrue(applied.profile.warpMasque.enabled)
+        assertEquals(0, applied.profile.warpMasque.socksPort)
+    }
 }

@@ -252,6 +252,7 @@ object MeshGeo {
             ServerProtocol.VLESS_REALITY,
             ServerProtocol.VLESS_WS,
             ServerProtocol.TROJAN,
+            ServerProtocol.ANYTLS,
             ServerProtocol.SHADOWSOCKS,
             ServerProtocol.SOCKS5,
             ServerProtocol.HTTP_PROXY,

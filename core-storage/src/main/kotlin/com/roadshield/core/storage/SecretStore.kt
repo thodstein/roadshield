@@ -35,6 +35,7 @@ object SecretKeys {
     const val MANUAL_NODE_URI = "manual_node_uri"
     const val SYNC_IDENTITY_STATE = "sync_identity_state"
     const val CUSTOM_SERVERS_JSON = "custom_servers_json"
+    const val USQUE_CONFIG_JSON = "usque_config_json"
 }
 
 /**

@@ -23,6 +23,7 @@ import {
   type DesktopUpdateInfo,
   type HealthItem,
   type LiveConnection,
+  type MasqueStatus,
   type MeshOverview,
   type MeshSettings,
   type NetworkProfile,
@@ -116,6 +117,13 @@ export default function App() {
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateInfo | null>(null);
   const [showRelayWizard, setShowRelayWizard] = useState(false);
   const [killSwitchActive, setKillSwitchActive] = useState(false);
+  const [masqueStatus, setMasqueStatus] = useState<MasqueStatus>({
+    enabled: false,
+    registered: false,
+    running: false,
+    port: 0,
+    last_error: null,
+  });
   const [trafficStats, setTrafficStats] = useState<DailyTraffic[]>([]);
   const [speedtest, setSpeedtest] = useState<SpeedtestResult | null>(null);
   const [quickProbe, setQuickProbe] = useState<QuickProbeResult | null>(null);
@@ -167,6 +175,7 @@ export default function App() {
       setHelloLock(hLock);
       void invoke<WatchdogStatus>("get_watchdog_status").then(setWatchdog).catch(() => {});
       void invoke<boolean>("get_kill_switch_status").then(setKillSwitchActive).catch(() => {});
+      void invoke<MasqueStatus>("masque_status").then(setMasqueStatus).catch(() => {});
       void invoke<DailyTraffic[]>("get_traffic_stats").then(setTrafficStats).catch(() => {});
       void loadMeshOverview();
       try {
@@ -792,6 +801,23 @@ export default function App() {
               else setProfile(next);
             })
           }
+          onLoadPanelUrl={(url) =>
+            void run("Панель подписки", async () => {
+              if (!url.startsWith("https://") || url.includes(" ") || url.includes("?") || url.includes("#")) return;
+              const saved = { ...profile, subscription_urls: Array.from(new Set([...profile.subscription_urls, url])) };
+              setCustomSubUrl("");
+              const res = await invoke<{ nodes: CustomServerNode[]; verified_clean: number }>("discover_quality_servers", {
+                feedIds: [],
+                customUrl: url,
+                dpiResistantOnly: dpiOnly,
+                deepVerify: true,
+              });
+              const merged = [...saved.custom_servers.filter((o) => !res.nodes.some((n) => n.id === o.id)), ...res.nodes];
+              const next = { ...saved, custom_servers: merged };
+              if (profileSaved) await persistProfile(next, `Панель: +${res.nodes.length} живых`);
+              else setProfile(next);
+            })
+          }
           onRemoveSubUrl={(url) =>
             void run("Удаление подписки", async () => {
               const next = { ...profile, subscription_urls: profile.subscription_urls.filter((u) => u !== url) };
@@ -1074,6 +1100,12 @@ export default function App() {
           showLogs={showLogs}
           coreLogs={coreLogs}
           onRefreshLogs={() => void run("Логи ядра", async () => { setCoreLogs(await invoke<string[]>("get_core_logs")); setShowLogs(true); })}
+          onExportDiagnostics={() =>
+            void run("Экспорт диагностики", async () => {
+              const path = await invoke<string>("export_diagnostics");
+              pushToast(`Диагностика сохранена: ${path}`, "success");
+            })
+          }
           onClearQuarantine={() => void run("Карантин", async () => { pushToast(await invoke<string>("clear_quarantine"), "success"); setQuarantine([]); })}
           onClearNetProfiles={() => void run("Сети", async () => { await invoke("clear_network_profiles"); setNetProfiles([]); pushToast("Память сетей очищена", "info"); })}
           onNotify={(msg) => pushToast(msg, "info")}
@@ -1084,6 +1116,25 @@ export default function App() {
             void run("Kill Switch", async () => {
               pushToast(await invoke<string>("set_kill_switch_enabled", { enabled: next }), next ? "success" : "info");
               setKillSwitchActive(next);
+            })
+          }
+          masqueStatus={masqueStatus}
+          onToggleMasque={(next) =>
+            void run("WARP MASQUE", async () => {
+              const st = await invoke<MasqueStatus>("set_masque_enabled", { enabled: next });
+              setMasqueStatus(st);
+              setField("warp_masque_enabled", next);
+              pushToast(next ? "WARP MASQUE включён" : "WARP MASQUE выключен", next ? "success" : "info");
+            })
+          }
+          onRegisterMasque={() =>
+            void run("Регистрация MASQUE", async () => {
+              const st = await invoke<MasqueStatus>("register_masque");
+              setMasqueStatus(st);
+              pushToast(
+                st.registered ? "WARP MASQUE зарегистрирован" : "WARP MASQUE не зарегистрирован",
+                st.registered ? "success" : "error",
+              );
             })
           }
           trafficStats={trafficStats}

@@ -1,11 +1,12 @@
 import { renderQrSvg } from "../qr";
 import { TrafficStatsCard } from "./TrafficStatsCard";
 import { Icon } from "./icons";
-import { Button, Card, Field, IconButton, Segmented, ToggleRow, cx } from "./ui";
+import { Badge, Button, Card, Field, IconButton, Segmented, ToggleRow, cx } from "./ui";
 import type {
   CleanCatalog,
   DailyTraffic,
   DesktopUpdateInfo,
+  MasqueStatus,
   NetworkProfile,
   Preset,
   ProfileForm,
@@ -88,6 +89,7 @@ export function SettingsTab(props: {
   showLogs: boolean;
   coreLogs: string[];
   onRefreshLogs: () => void;
+  onExportDiagnostics: () => void;
   onClearQuarantine: () => void;
   onClearNetProfiles: () => void;
   onNotify: (msg: string) => void;
@@ -95,6 +97,9 @@ export function SettingsTab(props: {
   currentSsid?: string;
   killSwitchActive: boolean;
   onToggleKillSwitch: (next: boolean) => void;
+  masqueStatus: MasqueStatus;
+  onToggleMasque: (next: boolean) => void;
+  onRegisterMasque: () => void;
   trafficStats: DailyTraffic[];
   onResetTrafficStats: () => void;
 }) {
@@ -505,6 +510,42 @@ export function SettingsTab(props: {
               )}
             </div>
           </Card>
+
+          <Card
+            icon="globe"
+            title="WARP MASQUE (TCP/443)"
+            subtitle="usque sidecar · SOCKS5 через TCP/443 (HTTP/2)"
+            action={
+              <Button size="xs" variant="primary" icon="download" disabled={busy} onClick={props.onRegisterMasque}>
+                Зарегистрировать MASQUE
+              </Button>
+            }
+          >
+            <ToggleRow
+              title="WARP MASQUE"
+              subtitle="Добавляет канал warp-masque-out в авто-пул (исключается в режиме «Без Cloudflare»)"
+              checked={profile.warp_masque_enabled}
+              onChange={props.onToggleMasque}
+              disabled={busy}
+            />
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <Badge tone={props.masqueStatus.running ? "ok" : props.masqueStatus.registered ? "accent" : "neutral"}>
+                {props.masqueStatus.running
+                  ? `Запущен · 127.0.0.1:${props.masqueStatus.port}`
+                  : props.masqueStatus.registered
+                    ? "Зарегистрирован"
+                    : "Не зарегистрирован"}
+              </Badge>
+              <Badge tone={props.masqueStatus.enabled ? "accent" : "neutral"}>
+                {props.masqueStatus.enabled ? "Включён" : "Выключен"}
+              </Badge>
+            </div>
+            {props.masqueStatus.last_error && (
+              <p className="tnum mt-2 break-all rounded-lg bg-[rgb(var(--rs-elevated)/0.6)] px-2.5 py-1.5 font-mono text-[9.5px] text-[rgb(var(--rs-muted))]">
+                {props.masqueStatus.last_error}
+              </p>
+            )}
+          </Card>
         </div>
       </div>
 
@@ -673,6 +714,9 @@ export function SettingsTab(props: {
                   }}
                 >
                   Копировать логи
+                </Button>
+                <Button block size="sm" icon="terminal" onClick={props.onExportDiagnostics}>
+                  Экспорт диагностики (без секретов)
                 </Button>
               </div>
             ) : (

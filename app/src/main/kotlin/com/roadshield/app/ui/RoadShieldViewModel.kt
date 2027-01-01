@@ -62,6 +62,7 @@ class RoadShieldViewModel(
     val suggestFullTunnelWifi = repository.suggestFullTunnelWifi
     val syncPeers: StateFlow<List<SyncPeer>> = repository.syncPeers
     val meshStatus = repository.meshStatus
+    val masqueStatus = repository.masqueStatus
 
     val meshPlan: StateFlow<MeshPlan> =
         repository.profile
@@ -181,9 +182,17 @@ class RoadShieldViewModel(
 
     fun setDarkTheme(enabled: Boolean) = repository.setDarkTheme(enabled)
 
+    fun setUiLanguage(code: String) = repository.setUiLanguage(code)
+
     fun setTransitMode(enabled: Boolean) = repository.setTransitMode(enabled)
 
     fun setCloudflareFreeMode(enabled: Boolean) = repository.setCloudflareFreeMode(enabled)
+
+    fun setWarpMasqueEnabled(enabled: Boolean) = repository.setWarpMasqueEnabled(enabled)
+
+    fun registerWarpMasque() = repository.registerWarpMasque()
+
+    fun buildDiagnosticsReport(): String = repository.buildDiagnosticsReport()
 
     fun setBypassPack(
         pack: String,

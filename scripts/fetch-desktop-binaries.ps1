@@ -27,6 +27,9 @@ $wintunUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
 # Pinned hashes (reviewed): update together after verifying a new upstream release.
 $PinnedSingBoxSha256 = "0f1c55f13ca5b0e69c6a499612c6af343a7730f65ce2dcb92cb435e6548830b6"
 $PinnedWintunSha256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+$usqueUrl = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_windows_amd64.zip"
+$PinnedUsqueZipSha256 = "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3"
+$PinnedUsqueExeSha256 = "e4e2dad55da5527b40a726d7baa22684ceb389f25ad25a1987052b04703e59ff"
 
 function Download-File {
     param([string]$Uri, [string]$OutFile)
@@ -110,6 +113,41 @@ if ($Force -or -not (Test-Path $wintunDll)) {
         throw "Существующий wintun.dll не совпадает с закреплённым SHA-256 $PinnedWintunSha256 (получено $existingWintunHash)"
     }
     Write-Host "[skip] wintun.dll уже существует"
+}
+
+$usqueExe = Join-Path $dest "usque.exe"
+if ($Force -or -not (Test-Path $usqueExe)) {
+    $zipPath = Join-Path $env:TEMP "roadshield-usque.zip"
+    $extractDir = Join-Path $env:TEMP "roadshield-usque-extract"
+    Download-File -Uri $usqueUrl -OutFile $zipPath
+    $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+    if ($zipHash -ne $PinnedUsqueZipSha256) {
+        Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 usque zip не совпал с закреплённым $PinnedUsqueZipSha256 (получено $zipHash)"
+    }
+    if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    $found = Get-ChildItem -Path $extractDir -Recurse -Filter "usque.exe" | Select-Object -First 1
+    if (-not $found) {
+        Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+        throw "usque.exe не найден в архиве usque_5.0.0_windows_amd64.zip"
+    }
+    Copy-Item $found.FullName $usqueExe -Force
+    Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+    $usqueHash = (Get-FileHash $usqueExe -Algorithm SHA256).Hash.ToLower()
+    if ($usqueHash -ne $PinnedUsqueExeSha256) {
+        Remove-Item $usqueExe -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 usque.exe не совпал с закреплённым $PinnedUsqueExeSha256 (получено $usqueHash)"
+    }
+    Write-Host "[ok] usque.exe проверен по SHA-256 ($usqueHash)" -ForegroundColor Green
+} else {
+    $existingUsqueHash = (Get-FileHash $usqueExe -Algorithm SHA256).Hash.ToLower()
+    if ($existingUsqueHash -ne $PinnedUsqueExeSha256) {
+        throw "Существующий usque.exe не совпадает с закреплённым SHA-256 $PinnedUsqueExeSha256 (получено $existingUsqueHash)"
+    }
+    Write-Host "[skip] usque.exe уже существует (используйте -Force для обновления)"
 }
 
 $rulesSource = Join-Path $root "app\src\main\assets\rules"

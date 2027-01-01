@@ -17,6 +17,7 @@ enum class ServerProtocol(
     SOCKS5("SOCKS5 Proxy", "SOCKS5"),
     HTTP_PROXY("HTTPS / HTTP Proxy", "HTTP"),
     SSH("SSH Tunnel", "SSH"),
+    ANYTLS("AnyTLS", "ANYTLS"),
 }
 
 /**
@@ -229,6 +230,9 @@ data class CustomServerNode(
                     problems += "SSH credentials must be user:password"
                 }
             }
+            ServerProtocol.ANYTLS -> {
+                if (uuidOrPassword.isBlank()) problems += "AnyTLS password is empty"
+            }
         }
         return problems
     }
@@ -259,6 +263,10 @@ data class CustomServerNode(
                 isValidWsPath(wsPath) &&
                     sni.none { it.isWhitespace() } &&
                     wsHost.none { it.isWhitespace() }
+            ServerProtocol.ANYTLS ->
+                uuidOrPassword.none { it.isWhitespace() || it.code < 0x20 } &&
+                    sni.none { it.isWhitespace() } &&
+                    fingerprint.none { it.isWhitespace() }
             else -> true
         }
     }
@@ -391,6 +399,7 @@ object ServerQualityScorer {
                 ServerProtocol.WIREGUARD,
                 ServerProtocol.TROJAN,
                 ServerProtocol.SSH,
+                ServerProtocol.ANYTLS,
             )
 
     fun score(
@@ -404,6 +413,7 @@ object ServerQualityScorer {
                 ServerProtocol.TUIC -> 42
                 ServerProtocol.WIREGUARD -> 40
                 ServerProtocol.SSH -> 38
+                ServerProtocol.ANYTLS -> 44
                 ServerProtocol.TROJAN -> 34
                 ServerProtocol.HTTP_PROXY -> 28
                 ServerProtocol.VLESS_WS -> 26

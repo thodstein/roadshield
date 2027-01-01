@@ -10,6 +10,7 @@ import type {
   ServerPing,
 } from "../types";
 import { buildShareUri, customTag, protocolBadge, regionFlag, tierForScore } from "../utils";
+import { panelKindOf, resolvePanelUrl } from "../panelSubscription";
 import { Icon } from "./icons";
 import { Badge, Button, Card, EmptyState, IconButton, Modal, Segmented, Switch, cx } from "./ui";
 
@@ -64,6 +65,7 @@ export function ServersTab(props: {
   onRemoveServer: (id: string) => void;
   onImportUris: (overrideText?: string) => void;
   onSaveSubUrl: (url: string) => void;
+  onLoadPanelUrl: (url: string) => void;
   onRemoveSubUrl: (url: string) => void;
   onRefreshCustomSub: (url: string) => void;
   onOpenRelayWizard: () => void;
@@ -75,6 +77,9 @@ export function ServersTab(props: {
   const [sortBy, setSortBy] = useState<SortBy>("pinned");
   const [showWorkerDrawer, setShowWorkerDrawer] = useState(false);
   const [qrNode, setQrNode] = useState<CustomServerNode | null>(null);
+  const [panelBase, setPanelBase] = useState("");
+  const [panelToken, setPanelToken] = useState("");
+  const panelUrl = useMemo(() => resolvePanelUrl(panelBase, panelToken), [panelBase, panelToken]);
 
   const filteredServers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -177,6 +182,52 @@ export function ServersTab(props: {
             ))}
           </div>
         )}
+
+        <div className="mt-3 border-t border-[rgb(var(--rs-border))] pt-3">
+          <div className="text-[12px] font-semibold text-[rgb(var(--rs-text))]">Мастер панели 3x-ui / Marzban / S-UI</div>
+          <p className="t-sm t-muted">
+            Укажите адрес панели и токен подписки — RoadShield соберёт ссылку /sub/&lt;token&gt;, сохранит её в подписках и сразу запустит поиск серверов. Можно вставить и готовую ссылку подписки без токена.
+          </p>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            <input
+              value={panelBase}
+              onChange={(e) => setPanelBase(e.target.value)}
+              placeholder="https://panel.example.com:2053"
+              aria-label="Адрес панели или ссылка подписки"
+              className="input"
+            />
+            <input
+              value={panelToken}
+              onChange={(e) => setPanelToken(e.target.value)}
+              placeholder="Токен подписки (если известен)"
+              aria-label="Токен подписки"
+              className="input"
+            />
+          </div>
+          {panelUrl ? (
+            <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+              <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[rgb(var(--rs-muted))]">
+                {panelKindOf(panelUrl)} · {panelUrl}
+              </span>
+              <Button
+                size="md"
+                icon="plus"
+                disabled={busy}
+                onClick={() => {
+                  props.onLoadPanelUrl(panelUrl);
+                  setPanelBase("");
+                  setPanelToken("");
+                }}
+              >
+                Сохранить и загрузить
+              </Button>
+            </div>
+          ) : panelBase.trim() ? (
+            <p className="t-sm mt-2 text-rose-400">
+              Нужен корректный https:// адрес панели и токен (3–128 символов) либо полная https-ссылка /sub/&lt;token&gt;.
+            </p>
+          ) : null}
+        </div>
 
         <div className="mt-3 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
           <Button variant="primary" icon="search" loading={busy} onClick={props.onDiscover} className="col-span-2 sm:col-span-1 sm:flex-1">
@@ -367,7 +418,7 @@ export function ServersTab(props: {
             value={props.uriInput}
             onChange={(e) => props.setUriInput(e.target.value)}
             rows={3}
-            placeholder="vless://, hy2://, tuic://, trojan://, ss://, wg://, socks5://, ssh://"
+            placeholder="vless://, hy2://, tuic://, trojan://, anytls://, ss://, wg://, socks5://, ssh://"
             aria-label="URI сервера или подписки"
             className="input input-mono"
           />

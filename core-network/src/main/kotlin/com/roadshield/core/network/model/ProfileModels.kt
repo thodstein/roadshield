@@ -9,6 +9,8 @@ const val WARP_DEFAULT_ENDPOINT_PORT: Int = 2408
 const val CLASH_API_CONTROLLER: String = "127.0.0.1:9090"
 const val MIXED_INBOUND_PORT: Int = 10808
 const val PAC_SERVER_PORT: Int = 10809
+const val WARP_MASQUE_TAG: String = "warp-masque-out"
+const val WARP_MASQUE_HTTP2_SNI: String = "consumer-masque.cloudflareclient.com"
 
 enum class RoutingMode {
     /** "Только DNS (без VPN-туннеля)": hijacks DNS over DoH/DoT while keeping all traffic direct. */
@@ -101,6 +103,30 @@ data class WarpConfig(
         if (serverPort !in 1..65535) problems += "WARP server port is invalid"
         if (reserved.size != 3 || reserved.any { it !in 0..255 }) problems += "reserved must be 3 bytes"
         problems += preset.validate()
+        return problems
+    }
+}
+
+/**
+ * Cloudflare WARP over MASQUE via the bundled `usque` sidecar (SOCKS5 on loopback).
+ *
+ * [socksPort] is a runtime value chosen by the sidecar on every connect; 0 means the sidecar
+ * is not running and the `warp-masque-out` outbound is omitted from the sing-box config.
+ */
+@Serializable
+data class WarpMasqueConfig(
+    val enabled: Boolean = false,
+    val socksPort: Int = 0,
+    /** "http2" uses MASQUE over TCP/443 (works when UDP 2408/443 are blocked), "quic" uses HTTP/3. */
+    val transport: String = "http2",
+) {
+    val isActive: Boolean
+        get() = enabled && socksPort in 1024..65535
+
+    fun validate(): List<String> {
+        val problems = mutableListOf<String>()
+        if (transport != "http2" && transport != "quic") problems += "MASQUE transport must be http2 or quic"
+        if (socksPort != 0 && socksPort !in 1024..65535) problems += "MASQUE SOCKS port is invalid"
         return problems
     }
 }
@@ -346,6 +372,8 @@ data class RoadShieldProfile(
     val serviceNodeBindings: Map<String, String> = emptyMap(),
     /** Accent theme id ("sky", "emerald", "violet", "amber"). */
     val accentColor: String = "sky",
+    /** UI language code: "ru" (default) or "en" (P1.7 localization). */
+    val language: String = "ru",
     /** UI theme preference (dark mode by default per TZ §8). */
     val darkTheme: Boolean = true,
     /** Auto-connect VPN on device boot if VPN consent was already granted. */
@@ -360,6 +388,8 @@ data class RoadShieldProfile(
     val mobileProfile: TransportProfileSettings = TransportProfileSettings.defaultMobile(),
     /** MeshVPN SmartRoute settings (country exit groups + entry->exit chained paths). */
     val mesh: MeshSettings = MeshSettings(),
+    /** Cloudflare WARP MASQUE sidecar (usque) over TCP/443; runtime port is filled on connect. */
+    val warpMasque: WarpMasqueConfig = WarpMasqueConfig(),
 ) {
     fun effectiveTransportProfile(isMobileNetwork: Boolean): TransportProfileSettings {
         val useMobile =
@@ -388,8 +418,15 @@ data class RoadShieldProfile(
         if (clashApiSecret.isBlank()) problems += "Clash API secret is empty"
         if (hotspotEnabled) problems += hotspot.validate()
         if (smartDns.dohHost.isNotBlank()) problems += smartDns.validate()
-        if (routingMode != RoutingMode.DNS_ONLY && !hasValidWarp() && !hasValidWorker() && activeCustomServers().isEmpty()) {
-            problems += "Настройте хотя бы один канал (WARP, Cloudflare Worker или пользовательский сервер)"
+        problems += warpMasque.validate()
+        if (
+            routingMode != RoutingMode.DNS_ONLY &&
+            !hasValidWarp() &&
+            !hasValidWorker() &&
+            !warpMasque.enabled &&
+            activeCustomServers().isEmpty()
+        ) {
+            problems += "Настройте хотя бы один канал (WARP, Cloudflare Worker, WARP MASQUE или пользовательский сервер)"
         }
         if (youtubeChannel != OutboundChannel.WARP && youtubeChannel != OutboundChannel.DIRECT) {
             problems += "youtube-out must be WARP or DIRECT (never Cloudflare Worker)"
@@ -407,6 +444,7 @@ data class RoadShieldProfile(
         problems += worker.validate()
         problems += hotspot.validate()
         problems += smartDns.validate()
+        problems += warpMasque.validate()
         if (routingMode == RoutingMode.FULL_TUNNEL) {
             // FULL_TUNNEL routes everything not private via primary-auto-out; no extra constraint.
         }

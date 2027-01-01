@@ -22,6 +22,7 @@ object ServerUriParser {
                 "hysteria2", "hy2" -> parseHysteria2(trimmed)
                 "tuic" -> parseTuic(trimmed)
                 "trojan" -> parseTrojan(trimmed)
+                "anytls" -> parseAnyTls(trimmed)
                 "ss" -> parseShadowsocks(trimmed)
                 "wireguard", "wg" -> parseWireGuard(trimmed)
                 "socks5", "socks" -> parseSocks5(trimmed)
@@ -218,6 +219,29 @@ object ServerUriParser {
             fingerprint = sanitizeUtlsFingerprint(params["fp"].orEmpty().ifBlank { "chrome" }),
             wsPath = wsPath,
             wsHost = wsHost,
+        )
+    }
+
+    private fun parseAnyTls(raw: String): CustomServerNode {
+        val uri = parseGenericUri(raw)
+        val password = decode(uri.rawUserInfo.orEmpty()).trim()
+        require(password.isNotEmpty()) { "AnyTLS password is missing" }
+        val host = stripBrackets(requireHost(uri))
+        val port = if (uri.port > 0) uri.port else 443
+        val params = parseQuery(uri.rawQuery)
+        val sni = params["sni"].orEmpty().ifBlank { params["peer"].orEmpty() }.ifBlank { host }
+        val name = fragmentName(uri, "AnyTLS $host")
+        val id = stableId("anytls", "$host:$port:$name")
+        return CustomServerNode(
+            id = id,
+            name = name,
+            protocol = ServerProtocol.ANYTLS,
+            server = host,
+            port = port,
+            region = inferRegion("$name $sni $host"),
+            uuidOrPassword = password,
+            sni = sni,
+            fingerprint = sanitizeUtlsFingerprint(params["fp"].orEmpty().ifBlank { "chrome" }),
         )
     }
 
@@ -614,6 +638,14 @@ object ServerUriParser {
                         }
                     }.joinToString("&")
                 "trojan://${enc(node.uuidOrPassword)}@$host:${node.port}?$params#$frag"
+            }
+            ServerProtocol.ANYTLS -> {
+                val params =
+                    listOf(
+                        "sni=${enc(node.sni.ifBlank { node.server })}",
+                        "fp=${enc(sanitizeUtlsFingerprint(node.fingerprint))}",
+                    ).joinToString("&")
+                "anytls://${enc(node.uuidOrPassword)}@$host:${node.port}?$params#$frag"
             }
             ServerProtocol.SHADOWSOCKS -> {
                 val creds =

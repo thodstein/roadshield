@@ -40,7 +40,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -85,10 +84,10 @@ import com.roadshield.app.ui.components.RsToggleRow
 import com.roadshield.app.ui.components.RsTone
 import com.roadshield.app.ui.theme.RsCard
 import com.roadshield.app.ui.theme.RsTokens
-import com.roadshield.core.network.model.CleanServerCatalog
-import com.roadshield.core.network.model.RoadShieldDnsCatalog
 import com.roadshield.core.network.model.HotspotConfig
+import com.roadshield.core.network.model.RoadShieldDnsCatalog
 import kotlinx.coroutines.flow.first
+import com.roadshield.app.i18n.AppText as Text
 
 @Composable
 fun SettingsScreen(
@@ -108,6 +107,7 @@ fun SettingsScreen(
     val updateState by vm.updateState.collectAsState()
     val trafficStats by vm.trafficStats.collectAsState()
     val pendingPairing by vm.pendingPairing.collectAsState()
+    val masque by vm.masqueStatus.collectAsState()
     val context = LocalContext.current
 
     // ----- UI-only state (declared before any conditional return) ----------
@@ -239,6 +239,23 @@ fun SettingsScreen(
                             FilterChip(
                                 selected = profile.accentColor == id,
                                 onClick = { vm.setAccentColor(id) },
+                                label = { Text(label, fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                    Text(
+                        "Язык интерфейса",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf("ru" to "RU · Русский", "en" to "EN · English").forEach { (code, label) ->
+                            FilterChip(
+                                selected = profile.language.equals(code, ignoreCase = true),
+                                onClick = { vm.setUiLanguage(code) },
                                 label = { Text(label, fontSize = 11.sp) },
                             )
                         }
@@ -429,7 +446,8 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    RoadShieldDnsCatalog.allSmartDnsPresets()
+                    RoadShieldDnsCatalog
+                        .allSmartDnsPresets()
                         .firstOrNull { it.host.equals(smartDnsHost, ignoreCase = true) }
                         ?.let { preset ->
                             Text(
@@ -503,6 +521,55 @@ fun SettingsScreen(
                             )
                         }
                     }
+                }
+            }
+
+            RsCard(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SettingsCardHeader(
+                        title = "WARP MASQUE (TCP/443)",
+                        subtitle = "Cloudflare WARP через TCP 443, когда UDP 2408/443 заблокированы (usque)",
+                    )
+                    InsetGroup {
+                        RsToggleRow(
+                            title = "Использовать WARP MASQUE",
+                            subtitle = "Локальный SOCKS5-сайдкар usque → outbound warp-masque-out в общем автопуле",
+                            checked = profile.warpMasque.enabled,
+                            onCheckedChange = { vm.setWarpMasqueEnabled(it) },
+                        )
+                    }
+                    Text(
+                        when {
+                            masque.running ->
+                                "Сайдкар запущен на 127.0.0.1:${masque.port} (HTTP/2 поверх TCP 443)."
+                            masque.registered ->
+                                "Ключ MASQUE зарегистрирован и хранится в Android Keystore. Запустится при подключении."
+                            else ->
+                                "Регистрация не выполнена: нужна сеть с доступом к api.cloudflareclient.com."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    masque.lastError?.let { error ->
+                        Text(
+                            error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RsSecondaryButton(
+                            text = if (masque.registered) "Перерегистрировать" else "Зарегистрировать",
+                            onClick = { vm.registerWarpMasque() },
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Text(
+                        "usque v5.0.0 (MIT). Ключ ECDSA P-256 и токен доступа хранятся только в Keystore; открытый конфиг создаётся лишь на время работы сайдкара.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -867,6 +934,24 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    RsSecondaryButton(
+                        text = "Экспорт диагностики (без секретов)",
+                        onClick = {
+                            val report = vm.buildDiagnosticsReport()
+                            val send =
+                                android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(android.content.Intent.EXTRA_SUBJECT, "RoadShield diagnostics")
+                                    putExtra(android.content.Intent.EXTRA_TEXT, report)
+                                }
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent.createChooser(send, "Экспорт диагностики RoadShield"),
+                                )
+                            }.onFailure { vm.showMessage("Нет приложения для отправки диагностики") }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     RsGhostButton(
                         text = "Очистить логи",
                         onClick = { vm.clearLogs() },

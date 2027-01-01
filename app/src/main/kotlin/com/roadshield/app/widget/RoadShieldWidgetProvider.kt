@@ -60,21 +60,29 @@ class RoadShieldWidgetProvider : AppWidgetProvider() {
 
             val state = VpnRuntime.state.value
             val activeChannel = VpnRuntime.activeChannel.value
-            val (statusText, statusColor, buttonText) =
+            val translate: (String) -> String = {
+                com.roadshield.app.i18n.UiStrings
+                    .translate(it)
+            }
+            val (rawStatusText, statusColor, rawButtonText) =
                 when (state) {
                     ConnectionState.CONNECTED -> Triple("Подключено", Color.parseColor("#22C55E"), "Выкл")
                     ConnectionState.CONNECTING -> Triple("Подключение…", Color.parseColor("#F59E0B"), "Стоп")
                     ConnectionState.SEARCHING -> Triple("Поиск маршрута…", Color.parseColor("#F59E0B"), "Стоп")
                     ConnectionState.DISCONNECTED -> Triple("Отключено", Color.parseColor("#94A3B8"), "Вкл")
                 }
+            val statusText = translate(rawStatusText)
+            val buttonText = translate(rawButtonText)
             val channelText =
-                if (state == ConnectionState.CONNECTED && activeChannel.isNotBlank()) {
-                    activeChannel
-                } else if (state == ConnectionState.DISCONNECTED) {
-                    "Готов к подключению"
-                } else {
-                    "Определение канала…"
-                }
+                translate(
+                    if (state == ConnectionState.CONNECTED && activeChannel.isNotBlank()) {
+                        activeChannel
+                    } else if (state == ConnectionState.DISCONNECTED) {
+                        "Готов к подключению"
+                    } else {
+                        "Определение канала…"
+                    },
+                )
 
             val openAppIntent =
                 PendingIntent.getActivity(

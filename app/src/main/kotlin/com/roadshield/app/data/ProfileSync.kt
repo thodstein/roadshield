@@ -46,6 +46,7 @@ data class SyncRoutingSettings(
     val excluded_packages: List<String>? = null,
     val transit_mode: Boolean? = null,
     val cloudflare_free_mode: Boolean? = null,
+    val warp_masque_enabled: Boolean? = null,
     val bypass_ai_extended: Boolean? = null,
     val bypass_dev_cloud: Boolean? = null,
     val bypass_productivity: Boolean? = null,
@@ -164,6 +165,7 @@ object ProfileSyncCodec {
                 put("excluded_packages", buildJsonArray { profile.excludedPackages.forEach { add(JsonPrimitive(it)) } })
                 put("transit_mode", profile.transitMode)
                 put("cloudflare_free_mode", profile.cloudflareFreeMode)
+                put("warp_masque_enabled", profile.warpMasque.enabled)
                 put("bypass_ai_extended", profile.bypassAiExtended)
                 put("bypass_dev_cloud", profile.bypassDevCloud)
                 put("bypass_productivity", profile.bypassProductivity)
@@ -443,6 +445,10 @@ object ProfileSyncCodec {
                 }
                 settings.cloudflare_free_mode?.let {
                     candidate = candidate.copy(cloudflareFreeMode = it)
+                    provided++
+                }
+                settings.warp_masque_enabled?.let {
+                    candidate = candidate.copy(warpMasque = candidate.warpMasque.copy(enabled = it))
                     provided++
                 }
                 settings.bypass_ai_extended?.let {

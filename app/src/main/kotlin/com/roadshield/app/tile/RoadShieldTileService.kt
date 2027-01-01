@@ -59,12 +59,14 @@ class RoadShieldTileService : TileService() {
         tile.icon = Icon.createWithResource(this, R.drawable.ic_tile_shield)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle =
-                when (state) {
-                    ConnectionState.CONNECTED -> "Подключено"
-                    ConnectionState.CONNECTING -> "Подключение…"
-                    ConnectionState.SEARCHING -> "Поиск маршрута…"
-                    ConnectionState.DISCONNECTED -> "Отключено"
-                }
+                com.roadshield.app.i18n.UiStrings.translate(
+                    when (state) {
+                        ConnectionState.CONNECTED -> "Подключено"
+                        ConnectionState.CONNECTING -> "Подключение…"
+                        ConnectionState.SEARCHING -> "Поиск маршрута…"
+                        ConnectionState.DISCONNECTED -> "Отключено"
+                    },
+                )
         }
         tile.updateTile()
     }

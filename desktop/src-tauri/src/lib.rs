@@ -14,6 +14,7 @@ pub mod sync;
 pub mod sync_state;
 pub mod tls;
 pub mod updater;
+pub mod usque;
 pub mod warp;
 
 use config::ProfileInput;
@@ -164,6 +165,7 @@ pub struct SidecarState {
     kill_switch_active: AtomicBool,
     last_traffic_totals: Mutex<(u64, u64)>,
     registered_hotkey: Mutex<String>,
+    usque: Arc<crate::usque::UsqueState>,
 }
 
 impl Default for SidecarState {
@@ -186,6 +188,7 @@ impl Default for SidecarState {
             kill_switch_active: AtomicBool::new(false),
             last_traffic_totals: Mutex::new((0, 0)),
             registered_hotkey: Mutex::new(String::new()),
+            usque: Arc::new(crate::usque::UsqueState::default()),
         }
     }
 }
@@ -885,6 +888,50 @@ fn profile_configured() -> bool {
     profile_file().is_file()
 }
 
+#[tauri::command]
+fn masque_status(state: State<'_, SidecarState>) -> usque::MasqueStatus {
+    usque::masque_status(&state.usque)
+}
+
+#[tauri::command]
+async fn register_masque(state: State<'_, SidecarState>) -> Result<usque::MasqueStatus, String> {
+    let usque_state = Arc::clone(&state.usque);
+    let logs = Arc::clone(&state.logs);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = usque::register_usque(&usque_state);
+        match &result {
+            Ok(_) => push_local_log(&logs, "masque: регистрация usque завершена".into()),
+            Err(err) => push_local_log(&logs, format!("masque: регистрация не удалась: {err}")),
+        }
+        result
+    })
+    .await
+    .map_err(|e| format!("usque register failed: {e}"))?
+}
+
+#[tauri::command]
+fn set_masque_enabled(
+    state: State<'_, SidecarState>,
+    enabled: bool,
+) -> Result<usque::MasqueStatus, String> {
+    let raw = load_profile_raw()?;
+    let mut profile: ProfileInput =
+        serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
+    profile.warp_masque_enabled = enabled;
+    save_profile_raw(serde_json::to_string(&profile).map_err(|e| e.to_string())?)?;
+    if !enabled {
+        usque::stop_masque(&state.usque);
+    }
+    push_local_log(
+        &state.logs,
+        format!(
+            "masque: {}",
+            if enabled { "включён" } else { "выключен" }
+        ),
+    );
+    Ok(usque::masque_status(&state.usque))
+}
+
 const FAIL_CLOSED_PAC: &str =
     "function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:10808; SOCKS5 127.0.0.1:10808\"; }\n";
 
@@ -1060,7 +1107,7 @@ fn ensure_config_from_profile(state: &SidecarState) -> Result<(PathBuf, String),
     let profile: ProfileInput =
         serde_json::from_str(&raw).map_err(|e| format!("Профиль повреждён: {e}"))?;
     validate_real_profile(&profile)?;
-    let (effective, active_label) = if profile.dns_only_mode {
+    let (mut effective, active_label) = if profile.dns_only_mode {
         let host = if profile.smart_dns_host.trim().is_empty() {
             "dns.comss.one"
         } else {
@@ -1071,6 +1118,26 @@ fn ensure_config_from_profile(state: &SidecarState) -> Result<(PathBuf, String),
     } else {
         select_connect_channel(&profile)
     };
+    if effective.warp_masque_enabled && !effective.dns_only_mode {
+        match usque::ensure_masque_running(&state.usque) {
+            Some(port) => {
+                effective.warp_masque_port = port;
+                push_local_log(
+                    &state.logs,
+                    format!("masque: usque socks готов на 127.0.0.1:{port} (канал warp-masque-out)"),
+                );
+            }
+            None => {
+                effective.warp_masque_port = 0;
+                push_local_log(
+                    &state.logs,
+                    "masque: usque не запущен — подключение продолжается по другим каналам".into(),
+                );
+            }
+        }
+    } else {
+        effective.warp_masque_port = 0;
+    }
     let is_mobile = detect_is_mobile_network();
     let mut config_text = config::generate_runtime_config_for_network(&effective, is_mobile)?;
     // Automatically pick free local ports if 10808/9090 are occupied (e.g. by another proxy like xray).
@@ -1172,6 +1239,7 @@ fn stop_locked(guard: &mut Option<Child>, state: &SidecarState) -> Result<(), St
         *started = None;
     }
     let _ = std::fs::remove_file(generated_config_file());
+    crate::usque::stop_masque(&state.usque);
     Ok(())
 }
 
@@ -1197,6 +1265,7 @@ fn do_toggle(state: &SidecarState) -> Result<String, String> {
             if let Ok(mut lt) = state.last_traffic_totals.lock() {
                 *lt = (0, 0);
             }
+            crate::usque::stop_masque(&state.usque);
             update_tray_visual(state, "disconnected", "RoadShield — Отключено");
             return Ok("Туннель остановлен: RoadShieldCoreService".into());
         }
@@ -1876,7 +1945,11 @@ fn fix_connection(state: State<'_, SidecarState>) -> Result<String, String> {
 #[tauri::command]
 fn get_config_preview(profile: Option<ProfileInput>) -> Result<String, String> {
     let p = profile.unwrap_or_default();
-    if p.has_valid_warp() || p.has_valid_worker() || !p.active_custom_servers().is_empty() {
+    if p.has_valid_warp()
+        || p.has_valid_worker()
+        || p.warp_masque_enabled
+        || !p.active_custom_servers().is_empty()
+    {
         config::generate_runtime_config(&p)
     } else {
         let legacy = config::generate_config(&p)?;
@@ -3559,6 +3632,87 @@ fn get_core_logs(state: State<'_, SidecarState>) -> Vec<String> {
 }
 
 #[tauri::command]
+fn export_diagnostics(state: State<'_, SidecarState>) -> Result<String, String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("RoadShield Desktop diagnostics".to_string());
+    lines.push(format!("version={}", env!("CARGO_PKG_VERSION")));
+    lines.push(format!("os={} arch={}", std::env::consts::OS, std::env::consts::ARCH));
+    lines.push(format!("service_reachable={}", service_reply("PING").is_some()));
+    lines.push(format!(
+        "mixed_port={} clash_port={}",
+        state.mixed_port.load(Ordering::Relaxed),
+        state.clash_port.load(Ordering::Relaxed)
+    ));
+    if let Ok(raw) = load_profile_raw() {
+        if let Ok(p) = serde_json::from_str::<ProfileInput>(&raw) {
+            lines.push(format!(
+                "mode: full_tunnel={} dns_only={} smart_dns={} fallback_dns={}",
+                p.full_tunnel_mode, p.dns_only_mode, p.smart_dns_host, p.fallback_dns_host
+            ));
+            lines.push(format!(
+                "channels: warp={} worker={} masque_enabled={} custom_servers={} subscription_urls={}",
+                p.has_valid_warp(),
+                p.has_valid_worker(),
+                p.warp_masque_enabled,
+                p.active_custom_servers().len(),
+                p.subscription_urls.len()
+            ));
+            lines.push("servers:".to_string());
+            for node in &p.custom_servers {
+                lines.push(format!(
+                    "  - {} {:?} {}:{} enabled={} verified={}/{}/{}/{} latency={}ms",
+                    node.name,
+                    node.protocol,
+                    node.server,
+                    node.port,
+                    node.enabled,
+                    node.verified_hf,
+                    node.verified_claude,
+                    node.verified_telegram,
+                    node.verified_youtube,
+                    node.last_latency_ms
+                ));
+            }
+        }
+    }
+    let masque = usque::masque_status(&state.usque);
+    lines.push(format!(
+        "masque: running={} port={} registered={} error={}",
+        masque.running,
+        masque.port,
+        masque.registered,
+        masque.last_error.as_deref().unwrap_or("-")
+    ));
+    lines.push("logs:".to_string());
+    let mut logs: Vec<String> = Vec::new();
+    if let Some(Ok(value)) = service_reply("TUNNEL_LOGS") {
+        if let Some(arr) = value.get("logs").and_then(|v| v.as_array()) {
+            logs = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
+    }
+    if logs.is_empty() {
+        if let Ok(guard) = state.logs.lock() {
+            logs = guard.iter().cloned().collect();
+        }
+    }
+    for line in logs {
+        lines.push(service::mask_log_line(&line));
+    }
+    let dir = app_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("roadshield-diagnostics-{stamp}.txt"));
+    std::fs::write(&path, lines.join("\n")).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
 async fn update_srs(
     state: State<'_, SidecarState>,
     proxy_user: Option<String>,
@@ -4145,6 +4299,9 @@ pub fn run() {
             save_profile,
             load_profile,
             profile_configured,
+            masque_status,
+            register_masque,
+            set_masque_enabled,
             enable_hello_lock,
             disable_hello_lock,
             hello_lock_state,
@@ -4167,6 +4324,7 @@ pub fn run() {
             clear_network_profiles,
             add_custom_domain,
             get_core_logs,
+            export_diagnostics,
             get_current_network_info,
             get_clash_stats,
             list_running_processes,
