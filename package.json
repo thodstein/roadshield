@@ -8,6 +8,7 @@
     "verify:gates": "node scripts/vpn-gates.mjs",
     "test:toolkit": "node scripts/test-vpn-toolkit.mjs",
     "test:worker": "npm --prefix worker test",
+    "smoke:android": "node scripts/device-smoke.mjs",
     "typecheck": "npm --prefix worker run typecheck && npm --prefix desktop run typecheck && npm --prefix roadshield-worker/worker run typecheck",
     "verify": "npm run verify:actions && npm run verify:android-apis && npm run verify:gates && npm run test:toolkit && npm run test:worker && npm run typecheck"
   }

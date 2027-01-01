@@ -119,9 +119,18 @@
 ## 4. Что уже сделано по этому плану
 
 - [x] P0.1 Семантика режимов + Google-base правило (3.0.2, Android+Desktop, тесты 83 core-network + 112 Rust).
+- [x] P0.1 проверено вживую на Huawei HBN-LX9 (Full: 2ip.ru/ipify → exit IP; Smart: ipify → exit IP; Google/AI Studio в обоих режимах).
 - [x] Hotspot/PAC: чистый реконнект при переключении, сохранение фактических портов (10808/10809).
 - [x] Стабильность: ClashApiClient + ConnectionStabilityPolicy, живой watchdog (секрет из репозитория),
       live-repair селекторов, дебаунс смены сети, clean reconnect.
 - [x] DNS-каталог 34 эндпоинта (anti-DPI, privacy-флаги) в UI обоих платформ; trust-скоринг серверов.
 - [x] Редизайн Signal 3.0 Android+Desktop, Hotspot UI возвращён.
-- [ ] P0.2 usque MASQUE, P0.3 soak 15 мин, P0.4 device-smoke, P1.5 мастер приватного сервера, P1.7-9 и далее.
+- [x] P0.4 `scripts/device-smoke.mjs` (`npm run smoke:android`): версия, UI-статус, порты, PAC (без `dnsResolve`),
+      mixed-proxy 407, Google/AI Studio/ipify через туннель, новые краши.
+- [x] P1.9 `renovate.json` (npm/cargo/gradle/github-actions, pinDigests, lockFileMaintenance).
+- [x] P2.12 Desktop auto-update fallback: KV primary + GitHub Releases API fallback уже реализованы в `updater.rs`.
+- [ ] P0.3 soak 15 мин на устройстве (блокировался отвалом USB — повторить после переподключения).
+- [ ] P0.2 usque MASQUE (требует Go-сайдкар/`masque` outbound в libbox — отдельная веха с NDK/Go сборкой).
+- [ ] P1.5 мастер приватного сервера 3x-ui/Marzban/s-ui (API-панели, автоподписка).
+- [ ] P1.7 локализация RU/EN и профили подписок; P1.8 Maestro/Roborazzi скриншот-тесты; Detekt/Ktlint/Gitleaks в CI.
+- [ ] P2.10 AnyTLS/новые протоколы; P2.11 F-Droid/Obtainium; P3.13 донаты (нужны реальные платёжные ссылки).

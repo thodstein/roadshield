@@ -1,0 +1,28 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "rangeStrategy": "pin",
+  "lockFileMaintenance": {
+    "enabled": true
+  },
+  "schedule": ["before 5am on monday"],
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions",
+      "pinDigests": true
+    },
+    {
+      "matchManagers": ["gradle"],
+      "groupName": "android-gradle-deps"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "groupName": "rust-cargo-deps"
+    },
+    {
+      "matchManagers": ["npm"],
+      "groupName": "npm-deps"
+    }
+  ]
+}
