@@ -1,0 +1,19 @@
+appId: com.roadshield.app
+---
+- launchApp
+- tapOn:
+    text: "СТАРТ"
+    optional: true
+- extendedWaitUntil:
+    visible: "СТОП"
+    timeout: 60000
+- assertVisible: "Защищено"
+- tapOn: "DNS"
+- assertVisible: "Проверенные резолверы"
+- tapOn: "Серверы"
+- assertVisible: "Умный подбор"
+- tapOn: "Меш"
+- assertVisible: "MeshVPN"
+- tapOn: "Ещё"
+- tapOn: "Настройки"
+- assertVisible: "Раздача прокси (HTTP\\+SOCKS) для ноутбука"

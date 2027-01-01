@@ -1,0 +1,22 @@
+title = "RoadShield gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated outputs, vendored binaries and test fixtures are not secrets"
+paths = [
+  '''docs/''',
+  '''app/build/''',
+  '''desktop/src-tauri/target/''',
+  '''desktop/node_modules/''',
+  '''worker/node_modules/''',
+  '''app/libs/libbox.aar''',
+  '''app/src/test/''',
+  '''core-network/src/test/''',
+  '''worker/test/''',
+  '''scripts/device-smoke.mjs''',
+]
+regexes = [
+  '''sdns://[A-Za-z0-9_=-]+''',
+]
