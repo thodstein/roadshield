@@ -267,17 +267,29 @@ async function main() {
     let exitIp = "";
     for (const url of urls) {
       sh(serial, `am start -a android.intent.action.VIEW -d '${url}' -f 0x10000000`);
-      await new Promise((r) => setTimeout(r, url.includes("aistudio") ? 12000 : 10000));
-      const pageTexts = uiTexts(dumpUi(serial));
+      const expected = expectedTextsFor(url);
+      const deadline = Date.now() + 50000;
+      let pageTexts = [];
+      let matched = false;
+      let errorMarker = false;
+      while (Date.now() < deadline) {
+        await sleep(url.includes("api.ipify") ? 2500 : 4000);
+        pageTexts = uiTexts(dumpUi(serial));
+        errorMarker = pageTexts.some((t) => /не удалось открыть|нет подключения к интернету|err_connection|err_name_not_resolved|сайт недоступен/i.test(t));
+        if (url.includes("ipify")) {
+          matched = pageTexts.some((t) => /\b\d{1,3}(\.\d{1,3}){3}\b/.test(t));
+        } else {
+          matched = expected.some((token) => pageTexts.some((t) => t.includes(token)));
+        }
+        if (matched || errorMarker) break;
+      }
       if (url.includes("ipify")) {
         exitIp = (pageTexts.find((t) => /\b\d{1,3}(\.\d{1,3}){3}\b/.test(t)) || "").match(/\b\d{1,3}(\.\d{1,3}){3}\b/)?.[0] || "";
         record("api.ipify.org returns exit IP", Boolean(exitIp), exitIp || "IP не найден");
         continue;
       }
-      const expected = expectedTextsFor(url);
-      const errorMarker = pageTexts.some((t) => /не удалось открыть|нет подключения к интернету|err_connection|err_name_not_resolved|сайт недоступен/i.test(t));
-      const loaded = !errorMarker && expected.some((token) => pageTexts.some((t) => t.includes(token)));
-      record(`${url} loads via tunnel`, loaded, loaded ? "контент найден" : errorMarker ? "страница ошибки" : "контент не найден");
+      const loaded = matched && !errorMarker;
+      record(`${url} loads via tunnel`, loaded, loaded ? "контент найден" : errorMarker ? "страница ошибки" : "контент не найден за 50с");
     }
     if (exitIp) console.log(`exit IP: ${exitIp}`);
   }
