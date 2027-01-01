@@ -18,7 +18,7 @@ object PanelSubscription {
         UNKNOWN("Панель"),
     }
 
-    private val TOKEN_RE = Regex("^[A-Za-z0-9._~-]{4,128}$")
+    private val TOKEN_RE = Regex("^[A-Za-z0-9._~-]{3,128}$")
 
     /** Best-effort panel kind guess from the URL path or fragment markers. */
     fun kindOf(url: String): PanelKind {
