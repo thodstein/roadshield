@@ -619,3 +619,9 @@
 - **Факт (P1.9):** добавлен `renovate.json` (npm/cargo/gradle/github-actions, `pinDigests: true` для actions, `lockFileMaintenance`, расписание).
 - **Факт (план):** `docs/GITHUB-TOP-QUALITY-PLAN.md` обновлён статусами: выполнены P0.1 (живая проверка 3.0.2), P0.4-скрипт, P1.9-Renovate; отмечены открытые пункты (P0.2 usque MASQUE, P0.3 soak 15 мин, P1.5 мастер панели, P1.7 локализация/подписки, P1.8 Maestro/Roborazzi, P2.10/P2.11, P3.13 донаты).
 - **Ограничения:** живой прогон `device-smoke` и 15-минутный soak не выполнены — телефон отвалился от USB (adb devices пуст); требуется переподключение. P0.2 (usque MASQUE) требует Go-сайдкара/MASQUE-outbound в libbox; P1.5 требует API-интеграции с панелями; P3.13 — реальных платёжных ссылок.
+
+### 2027-01-01 — P1.6 DNS-синхронизатор и P2.11 дистрибуция
+
+- **Факт:** `scripts/sync-dns-resolvers.mjs` тянет `DNSCrypt/dnscrypt-resolvers/v3/public-resolvers.md` через GitHub API, декодирует DNS Stamp v1 (proto 1Б + props 8Б LE + LP addr + VLP hashes + LP hostname + LP path для DoH; DoH/DoT/DoQ) и пробивает каждый резолвер реальным DNS-запросом example.com A (DoH POST HTTP/2, DoT TLS:853, DoQ UDP/853). Прогон: 28 эндпоинтов декодировано, 16 живых (freedns.controld.com /uncensored /p0 127мс, 1.0.0.1 450мс, cloudflare-dns.com 783мс и др.) → отчёт `docs/DNS-CANDIDATES.md`. Приёмка: `node scripts/sync-dns-resolvers.mjs --limit 40`.
+- **Дистрибуция:** добавлены `fastlane/metadata/android/en-US/short_description.txt` и `full_description.txt`; Obtainium использует существующие GitHub Releases (workflow `RoadShield Release`).
+- **Грабли:** в DNS Stamp `props` — 8 байт little-endian, не varint (первая версия декодера из-за этого возвращала 0 эндпоинтов). GitHub API `contents` с base64 работает с этой сети, когда raw.githubusercontent.com недоступен.

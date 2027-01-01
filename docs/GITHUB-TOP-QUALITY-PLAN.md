@@ -131,6 +131,6 @@
 - [x] P2.12 Desktop auto-update fallback: KV primary + GitHub Releases API fallback уже реализованы в `updater.rs`.
 - [ ] P0.3 soak 15 мин на устройстве (блокировался отвалом USB — повторить после переподключения).
 - [ ] P0.2 usque MASQUE (требует Go-сайдкар/`masque` outbound в libbox — отдельная веха с NDK/Go сборкой).
-- [ ] P1.5 мастер приватного сервера 3x-ui/Marzban/s-ui (API-панели, автоподписка).
+- [x] P1.6 `scripts/sync-dns-resolvers.mjs` (DNSCrypt/dnscrypt-resolvers: декодер DNS Stamp DoH/DoT/DoQ + живые пробы, отчёт `docs/DNS-CANDIDATES.md`: 16 живых резолверов из 28) и `fastlane/metadata/android/en-US/*` (P2.11 частично: Obtainium/GitHub Releases, метаданные для F-Droid).\n- [ ] P1.5 мастер приватного сервера 3x-ui/Marzban/s-ui (API-панели, автоподписка).
 - [ ] P1.7 локализация RU/EN и профили подписок; P1.8 Maestro/Roborazzi скриншот-тесты; Detekt/Ktlint/Gitleaks в CI.
 - [ ] P2.10 AnyTLS/новые протоколы; P2.11 F-Droid/Obtainium; P3.13 донаты (нужны реальные платёжные ссылки).

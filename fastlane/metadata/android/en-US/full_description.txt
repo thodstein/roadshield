@@ -1,0 +1,12 @@
+RoadShield is a local-first VPN/proxy client for travel and restricted networks.
+
+Features:
+- Smart and Full Tunnel modes with per-app split tunneling (banks and local apps direct)
+- VLESS Reality, Hysteria2, TUIC, Trojan, Shadowsocks, WireGuard/AmneziaWG, SOCKS5, HTTP, SSH and subscription import
+- MeshVPN SmartRoute: destination-country exits and multi-hop chains
+- Encrypted DNS catalog (DoH/DoT/DoQ) with anti-DPI options
+- Service traffic light (Telegram, Claude, AI, YouTube, Hugging Face, Discord)
+- Hotspot Proxy Share for laptops: authenticated HTTP+SOCKS proxy and dynamic proxy.pac
+- Local-only data: secrets in Android Keystore, no telemetry, no analytics SDK
+
+No accounts. No ads. No tracking.

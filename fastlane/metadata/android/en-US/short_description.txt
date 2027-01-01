@@ -1,0 +1,1 @@
+Local-first VPN: smart routing, DNS, servers, no telemetry
