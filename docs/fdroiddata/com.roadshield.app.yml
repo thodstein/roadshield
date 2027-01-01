@@ -16,7 +16,7 @@ Repo: https://github.com/thodstein/roadshield.git
 Builds:
   - versionName: 3.1.0
     versionCode: 35
-    commit: 3c42d34da6c1ebc458b3e1499dc464da6a3f208d
+    commit: 97fad55795d4a2bd6818003993c6f882892da5f9
     output: app/build/outputs/apk/release/app-release-unsigned.apk
     prebuild:
       - bash scripts/build-usque-android.sh
