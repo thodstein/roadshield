@@ -82,6 +82,22 @@ object ServiceDomains {
             "youtubei.googleapis.com",
         )
 
+    /**
+     * Base Google services (Search, accounts, Play, static/API assets). They must never be
+     * captured by mesh geoip rules: public geo exits are frequently blocked or throttled by
+     * Google (observed live: google.com and aistudio.google.com stalled with mesh enabled).
+     * Full tunnel sends them through the verified primary pool; smart mode keeps them direct.
+     */
+    val GOOGLE_BASE: List<String> =
+        listOf(
+            "google.com",
+            "googleapis.com",
+            "gstatic.com",
+            "googleusercontent.com",
+            "gvt1.com",
+            "gvt2.com",
+        )
+
     val HUGGINGFACE_DOMAINS: List<String> =
         listOf(
             "huggingface.co",

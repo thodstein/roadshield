@@ -173,6 +173,7 @@ class RoadShieldRepository(
             .AtomicBoolean(false)
     private val discoveryMutex = kotlinx.coroutines.sync.Mutex()
     private val poolRecoveryMutex = kotlinx.coroutines.sync.Mutex()
+    private val configReconnectMutex = kotlinx.coroutines.sync.Mutex()
     private var lastPoolRecoveryMs = 0L
 
     private val _profile = MutableStateFlow(buildDefaultProfile())
@@ -731,6 +732,12 @@ class RoadShieldRepository(
                 } else {
                     baseProfile
                 }
+            // Persist dynamically chosen free hotspot ports so the UI, PAC URL and Windows
+            // proxy command always refer to the ports the service is actually listening on.
+            if (effectiveProfile.hotspot != baseProfile.hotspot) {
+                _profile.value = effectiveProfile
+                runCatching { persist() }
+            }
             val isMobileNet = networkMonitor.snapshot.value.transport == "mobile"
             val activeTp = effectiveProfile.effectiveTransportProfile(isMobileNet)
             log(
@@ -1159,6 +1166,23 @@ class RoadShieldRepository(
             kotlinx.coroutines.delay(350L)
         }
         connect()
+    }
+
+    /**
+     * Serialized clean reconnect for configuration changes (hotspot toggle, DNS, mesh, routing
+     * mode, node fallback). Tearing the old VpnService down first releases its TUN and local
+     * ports (so 10808/10809 are reused instead of drifting to 10818+) and avoids the in-place
+     * TUN reload that breaks the data plane on Huawei devices.
+     */
+    private fun requestCleanReconnect() {
+        scope.launch {
+            if (!configReconnectMutex.tryLock()) return@launch
+            try {
+                reconnectTunnelCleanly()
+            } finally {
+                configReconnectMutex.unlock()
+            }
+        }
     }
 
     /**
@@ -1646,7 +1670,7 @@ class RoadShieldRepository(
             }
         }
         if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-            connect()
+            requestCleanReconnect()
         }
     }
 
@@ -1670,7 +1694,7 @@ class RoadShieldRepository(
             it.copy(routingMode = RoutingMode.FULL_TUNNEL)
         }
         if (VpnRuntime.state.value == ConnectionState.CONNECTED) {
-            connect()
+            requestCleanReconnect()
         }
     }
 
@@ -2020,7 +2044,7 @@ class RoadShieldRepository(
                 )
         }
         publishMeshStatus()
-        if (enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) connect()
+        if (enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) requestCleanReconnect()
     }
 
     fun updateMeshSettings(transform: (com.roadshield.core.network.mesh.MeshSettings) -> com.roadshield.core.network.mesh.MeshSettings) {
@@ -2028,7 +2052,7 @@ class RoadShieldRepository(
             p.copy(mesh = transform(p.mesh))
         }
         publishMeshStatus()
-        if (_profile.value.mesh.enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) connect()
+        if (_profile.value.mesh.enabled && VpnRuntime.state.value == ConnectionState.CONNECTED) requestCleanReconnect()
     }
 
     fun publishMeshStatus(
@@ -2098,8 +2122,8 @@ class RoadShieldRepository(
                 if (_profile.value.mesh.enabled &&
                     VpnRuntime.state.value == ConnectionState.CONNECTED
                 ) {
-                    connect()
-                    kotlinx.coroutines.delay(2_500L)
+                    requestCleanReconnect()
+                    kotlinx.coroutines.delay(3_500L)
                 }
                 publishMeshStatus(
                     phase =
@@ -2673,7 +2697,7 @@ class RoadShieldRepository(
                 _message.value = "Переключено без обрыва: $display"
             } else {
                 _message.value = "Переподключение на: $display"
-                connect()
+                requestCleanReconnect()
             }
         }
     }
@@ -3666,7 +3690,7 @@ class RoadShieldRepository(
             it.copy(smartDns = smart)
         }
         if (connected) {
-            connect()
+            requestCleanReconnect()
         }
     }
 

@@ -7,7 +7,7 @@ on:
         description: "Release tag (must match app versionName, for example v2.6.0)"
         required: true
         type: string
-        default: "v2.6.0"
+        default: "v3.0.2"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false
@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid release tag: ${TAG} (expected e.g. v2.6.0)" >&2
+            echo "Invalid release tag: ${TAG} (expected e.g. v3.0.2)" >&2
             exit 1
           fi
           APP_VERSION=$(grep -E 'versionName[[:space:]]*=' app/build.gradle.kts | grep -oE '"[^"]+"' | head -n1 | tr -d '"')

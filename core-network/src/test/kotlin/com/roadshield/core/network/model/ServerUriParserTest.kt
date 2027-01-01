@@ -335,8 +335,13 @@ class ServerUriParserTest {
                     it["outbound"]?.jsonPrimitive?.content == "ai-general-out"
             },
         )
-        // Base Google services stay direct in smart mode.
-        assertTrue(rules.none { it["domain_suffix"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "google.com" } == true })
+        // Base Google services always use the verified primary pool (never direct or mesh).
+        assertTrue(
+            rules.any {
+                it["domain_suffix"]?.jsonArray?.any { d -> d.jsonPrimitive.content == "google.com" } == true &&
+                    it["outbound"]?.jsonPrimitive?.content == "primary-auto-out"
+            },
+        )
         assertTrue(CleanServerCatalog.SUBSCRIPTION_SOURCES.any { it.id == "igareck-white-cidr" })
         assertTrue(CleanServerCatalog.CLEAN_SMART_DNS_PRESETS.any { it.host == "dns.comss.one" })
     }

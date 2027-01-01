@@ -495,6 +495,18 @@ pub const DIRECT_RU_SERVICES: &[&str] = &[
     "rutube.ru",
 ];
 pub const DIRECT_TLDS: &[&str] = &[".ru", ".xn--p1ai", ".su", ".by"];
+
+/// Base Google services (Search, accounts, Play, static/API assets). Mesh geoip must never
+/// capture them: public country exits are frequently blocked by Google. Full tunnel routes
+/// them via the verified primary pool; smart mode keeps them direct.
+pub const GOOGLE_BASE_DOMAINS: &[&str] = &[
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "gvt1.com",
+    "gvt2.com",
+];
 /// IP/DNS audit endpoints must traverse the tunnel in Smart mode so the built-in Audit
 /// measures the real VPN exit IP and DNS resolver instead of reporting a false direct leak.
 pub const AUDIT_DOMAINS: &[&str] = &[
@@ -2096,8 +2108,7 @@ pub fn generate_runtime_config_for_network(
         .is_some_and(|plan| !plan.global_group_tags.is_empty());
     // Kotlin ruDirectEnabled = geoipRuDirect && (routingMode == SMART || meshActive).
     // DNS-only already returned above, so non-full-tunnel is the SMART equivalent.
-    let ru_direct_enabled =
-        effective.geoip_ru_direct && (!effective.full_tunnel_mode || mesh_active);
+    let ru_direct_enabled = effective.geoip_ru_direct && !effective.full_tunnel_mode;
 
     // Build via legacy generator using safe placeholders for disabled channels, then replace outbounds.
     let mut scaffold = effective.clone();
@@ -2619,7 +2630,17 @@ pub fn generate_runtime_config_for_network(
                 json!({ "protocol": "quic", "port": 443, "network": "udp", "action": "reject" }),
             );
         }
-        if let Some(direct_rule) = rules.iter_mut().find(|r| {
+        // Smart mode keeps RU/BY domains and local services direct; full tunnel routes them
+        // through the VPN so the exit IP changes everywhere.
+        if effective.full_tunnel_mode {
+            rules.retain(|r| {
+                !(r.get("outbound").and_then(Value::as_str) == Some("direct-out")
+                    && r.get("domain_suffix")
+                        .and_then(Value::as_array)
+                        .map(|d| d.iter().any(|v| v == ".ru"))
+                        .unwrap_or(false))
+            });
+        } else if let Some(direct_rule) = rules.iter_mut().find(|r| {
             r.get("outbound").and_then(Value::as_str) == Some("direct-out")
                 && r.get("domain_suffix").is_some()
         }) {
@@ -2724,6 +2745,10 @@ pub fn generate_runtime_config_for_network(
                 "outbound": "direct-out"
             }));
         }
+        // Base Google services always use the verified primary pool: public mesh geo exits
+        // are frequently blocked by Google and direct access is throttled in restricted
+        // regions. Specific rules above (AI, Auth, YouTube, HF, custom) still win.
+        rules.push(json!({ "domain_suffix": GOOGLE_BASE_DOMAINS, "outbound": primary_tag }));
         // MeshVPN SmartRoute: destination-country geoip -> that country's path group.
         if mesh_active {
             if let Some(plan) = mesh_plan.as_ref() {
@@ -2750,12 +2775,19 @@ pub fn generate_runtime_config_for_network(
             }
         }
     }
+    // Both VPN modes carry unmatched traffic through a proxy pool so the public IP always
+    // changes: full tunnel + mesh uses the global mesh pool, everything else uses the
+    // verified primary pool (smart mode only adds RU/local direct bypass rules).
+    if let Some(route) = value.get_mut("route").and_then(|r| r.as_object_mut()) {
+        if !effective.full_tunnel_mode {
+            route.insert("final".to_string(), json!(primary_tag));
+        }
+    }
     if mesh_active {
         if let Some(plan) = mesh_plan.as_ref() {
             if let Some(route) = value.get_mut("route").and_then(|r| r.as_object_mut()) {
-                // Smart mode keeps unmatched traffic on direct-out (same as non-mesh smart), so
-                // background apps cannot flood a single mesh node; full tunnel mode routes
-                // everything through the mesh pool.
+                // Full tunnel + mesh: destination-country SmartRoute exits with global mesh
+                // fallback. Smart mode keeps the verified primary pool as final.
                 if effective.full_tunnel_mode {
                     route.insert("final".to_string(), json!(crate::mesh::MESH_AUTO_TAG));
                 }
@@ -3118,9 +3150,10 @@ mod tests {
         assert_eq!(mesh_auto["type"], json!("urltest"));
         assert!(!mesh_auto["outbounds"].as_array().unwrap().is_empty());
 
-        // Smart mode: mesh geoip rules route matched destinations, unmatched stay direct so
-        // background apps cannot flood a single mesh node.
-        assert_eq!(root["route"]["final"], json!("direct-out"));
+        // Smart mode still changes the public IP: unmatched traffic uses the verified primary
+        // pool, mesh geoip rules route matched destinations via country exits and RU/local
+        // destinations keep direct bypass rules.
+        assert_eq!(root["route"]["final"], json!("primary-auto-out"));
 
         let rules = root["route"]["rules"].as_array().unwrap();
         let geo_rule = rules.iter().find(|r| {
@@ -3149,10 +3182,20 @@ mod tests {
         let full_root: Value = serde_json::from_str(&full_text).unwrap();
         let full_rules = full_root["route"]["rules"].as_array().unwrap();
         assert!(
-            full_rules
+            !full_rules
                 .iter()
                 .any(|r| r["rule_set"] == json!(["rs-geoip-ru"]) && r["outbound"] == "direct-out"),
-            "mesh must keep rs-geoip-ru direct rule in full tunnel"
+            "full tunnel + mesh must not bypass RU IPs to direct"
+        );
+        assert!(
+            !full_rules.iter().any(|r| {
+                r["outbound"] == "direct-out"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .map(|d| d.iter().any(|v| v == ".ru"))
+                        .unwrap_or(false)
+            }),
+            "full tunnel must not bypass .ru domains to direct"
         );
         assert_eq!(
             full_root["route"]["final"],
@@ -3163,7 +3206,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_mesh_disabled_emits_no_mesh_tags_and_keeps_legacy_final() {
+    fn runtime_config_mesh_disabled_emits_no_mesh_tags_and_uses_primary_final() {
         let mut p = test_profile();
         p.custom_servers = vec![mesh_test_node("de-one", "Germany", "DE", "5.6.7.8", 120)];
         p.mesh.enabled = false;
@@ -3180,8 +3223,97 @@ mod tests {
             !tags.iter().any(|t| t.starts_with("mesh-")),
             "unexpected mesh tags: {tags:?}"
         );
-        assert_eq!(root["route"]["final"], json!("direct-out"));
+        assert_eq!(root["route"]["final"], json!("primary-auto-out"));
         crate::service::validate_config_text(&text).expect("core-service accepts legacy config");
+    }
+
+    #[test]
+    fn runtime_config_google_base_precedes_mesh_geoip_in_full_and_smart() {
+        let mut p = test_profile();
+        p.custom_servers = vec![
+            mesh_test_node("de-fast", "Germany Frankfurt", "DE", "5.6.7.8", 120),
+            mesh_test_node("lv-one", "Latvia Riga", "LV", "31.58.46.233", 300),
+        ];
+        p.mesh.enabled = true;
+        p.mesh.max_paths_per_country = 3;
+        p.mesh.max_entries = 4;
+
+        // Smart + mesh: base Google stays direct, before the mesh geoip rules.
+        let smart_text = generate_runtime_config(&p).expect("smart mesh config");
+        let smart_root: Value = serde_json::from_str(&smart_text).unwrap();
+        let smart_rules = smart_root["route"]["rules"].as_array().unwrap();
+        let smart_google = smart_rules
+            .iter()
+            .position(|r| {
+                r["domain_suffix"]
+                    .as_array()
+                    .map(|d| d.iter().any(|v| v == "google.com"))
+                    .unwrap_or(false)
+            })
+            .expect("google base rule missing in smart mesh config");
+        assert_eq!(
+            smart_rules[smart_google]["outbound"],
+            json!("primary-auto-out")
+        );
+        let smart_geo = smart_rules
+            .iter()
+            .position(|r| {
+                r["rule_set"]
+                    .as_array()
+                    .map(|rs| rs.iter().any(|v| v == "rs-geoip-de"))
+                    .unwrap_or(false)
+            })
+            .expect("mesh geoip rule missing in smart config");
+        assert!(
+            smart_google < smart_geo,
+            "Google rule must precede mesh geoip in smart mode"
+        );
+
+        // Full tunnel + mesh: base Google uses the verified primary pool, not a geo exit.
+        p.full_tunnel_mode = true;
+        let full_text = generate_runtime_config(&p).expect("full mesh config");
+        let full_root: Value = serde_json::from_str(&full_text).unwrap();
+        let full_rules = full_root["route"]["rules"].as_array().unwrap();
+        let full_google = full_rules
+            .iter()
+            .position(|r| {
+                r["domain_suffix"]
+                    .as_array()
+                    .map(|d| d.iter().any(|v| v == "google.com"))
+                    .unwrap_or(false)
+            })
+            .expect("google base rule missing in full mesh config");
+        assert_eq!(
+            full_rules[full_google]["outbound"],
+            json!("primary-auto-out")
+        );
+        let full_geo = full_rules
+            .iter()
+            .position(|r| {
+                r["rule_set"]
+                    .as_array()
+                    .map(|rs| rs.iter().any(|v| v == "rs-geoip-de"))
+                    .unwrap_or(false)
+            })
+            .expect("mesh geoip rule missing in full config");
+        assert!(
+            full_google < full_geo,
+            "Google rule must precede mesh geoip in full tunnel"
+        );
+
+        // Priority of specific service rules above the base Google rule is preserved.
+        let ai_index = full_rules
+            .iter()
+            .position(|r| r["outbound"] == "ai-general-out")
+            .expect("AI rule missing");
+        let claude_index = full_rules
+            .iter()
+            .position(|r| r["outbound"] == "claude-out")
+            .expect("Claude rule missing");
+        assert!(ai_index < full_google);
+        assert!(claude_index < full_google);
+        crate::service::validate_config_text(&full_text)
+            .expect("core-service accepts full mesh config with google rule");
     }
 
     #[test]
@@ -3405,7 +3537,7 @@ mod tests {
             by_tag("primary-auto-out")["outbounds"],
             json!(["warp-amnezia-out", "cf-worker-vless-out"])
         );
-        assert_eq!(cfg["route"]["final"], "direct-out");
+        assert_eq!(cfg["route"]["final"], "primary-auto-out");
         assert_eq!(cfg["route"]["default_domain_resolver"], "dns-bootstrap");
         let expected_inbounds = {
             let mut inb = legacy["inbounds"].clone();
@@ -3442,6 +3574,7 @@ mod tests {
             .iter()
             .filter(|r| r.get("outbound").and_then(Value::as_str) != Some("huggingface-out"))
             .filter(|r| r.get("domain_suffix") != Some(&json!(AUDIT_DOMAINS)))
+            .filter(|r| r.get("domain_suffix") != Some(&json!(GOOGLE_BASE_DOMAINS)))
             .filter(|r| r.get("domain_suffix") != Some(&json!(ANTIGRAVITY_API_DOMAINS)))
             .filter(|r| r.get("domain_suffix") != Some(&json!(GOOGLE_AUTH_MEDIA_DOMAINS)))
             .filter(|r| r.get("protocol").and_then(Value::as_str) != Some("quic"))

@@ -509,12 +509,12 @@ class SingboxConfigGenerator(
             put(
                 "final",
                 when {
-                    // Smart mode keeps unmatched traffic direct (mesh geoip rules still route
-                    // matched destinations); only full tunnel routes everything via the mesh.
+                    // Full tunnel with MeshVPN SmartRoute: destination-country geo exits pick the route.
                     profile.routingMode == RoutingMode.FULL_TUNNEL && meshActive -> MeshSettings.MESH_AUTO_TAG
-                    profile.routingMode == RoutingMode.FULL_TUNNEL ->
-                        OutboundChannel.PRIMARY_AUTO.outboundTag
-                    else -> OutboundChannel.DIRECT.outboundTag
+                    // Both VPN modes carry unmatched traffic through the verified proxy pool so the
+                    // public IP always changes; Smart mode only adds direct bypasses below for
+                    // Russian/Belarusian domains and geoip RU.
+                    else -> OutboundChannel.PRIMARY_AUTO.outboundTag
                 },
             )
             putJsonArray("rules") {
@@ -554,14 +554,18 @@ class SingboxConfigGenerator(
                         },
                     )
                 }
-                add(
-                    buildJsonObject {
-                        putJsonArray("domain_suffix") {
-                            (ServiceDomains.DIRECT_TLDS + ServiceDomains.DIRECT_RU_SERVICES).forEach { add(it) }
-                        }
-                        put("outbound", "direct-out")
-                    },
-                )
+                // Smart mode keeps Russian/Belarusian domains and local services direct; full
+                // tunnel routes them through the VPN as well so the exit IP changes everywhere.
+                if (profile.routingMode == RoutingMode.SMART) {
+                    add(
+                        buildJsonObject {
+                            putJsonArray("domain_suffix") {
+                                (ServiceDomains.DIRECT_TLDS + ServiceDomains.DIRECT_RU_SERVICES).forEach { add(it) }
+                            }
+                            put("outbound", "direct-out")
+                        },
+                    )
+                }
                 add(
                     logicalRule(
                         outbound = "claude-out",
@@ -701,8 +705,7 @@ class SingboxConfigGenerator(
                     )
                 }
                 val ruDirectEnabled =
-                    profile.geoipRuDirect &&
-                        (profile.routingMode == RoutingMode.SMART || meshActive)
+                    profile.geoipRuDirect && profile.routingMode == RoutingMode.SMART
                 if (ruDirectEnabled) {
                     add(
                         buildJsonObject {
@@ -711,6 +714,16 @@ class SingboxConfigGenerator(
                         },
                     )
                 }
+                // Base Google services (Search, accounts, Play, static/API assets) always use
+                // the verified primary pool: public mesh geo exits are often blocked by Google
+                // and direct access is throttled in restricted regions. Specific rules above
+                // (Google AI, Auth, YouTube, HF, custom domains) still win over this rule.
+                add(
+                    buildJsonObject {
+                        putJsonArray("domain_suffix") { ServiceDomains.GOOGLE_BASE.forEach { add(it) } }
+                        put("outbound", OutboundChannel.PRIMARY_AUTO.outboundTag)
+                    },
+                )
                 // MeshVPN SmartRoute: destination-country geoip -> that country's path group.
                 if (meshActive) {
                     meshPlan!!.countryGroups.forEach { group ->
@@ -733,8 +746,7 @@ class SingboxConfigGenerator(
                     add(localRuleSet("rs-ads-block"))
                 }
                 val ruRuleSetEnabled =
-                    profile.geoipRuDirect &&
-                        (profile.routingMode == RoutingMode.SMART || meshActive)
+                    profile.geoipRuDirect && profile.routingMode == RoutingMode.SMART
                 if (ruRuleSetEnabled) {
                     add(localRuleSet("rs-geoip-ru"))
                 }

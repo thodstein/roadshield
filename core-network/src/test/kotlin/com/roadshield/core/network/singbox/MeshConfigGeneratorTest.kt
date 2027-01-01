@@ -115,8 +115,10 @@ class MeshConfigGeneratorTest {
         assertTrue(meshAuto["outbounds"]!!.jsonArray.isNotEmpty())
 
         val route = root["route"]!!.jsonObject
-        // Smart mode keeps unmatched traffic direct; mesh geoip rules still route matched sites.
-        assertEquals("direct-out", route["final"]!!.jsonPrimitive.content)
+        // Smart mode still changes the public IP: unmatched traffic uses the verified proxy
+        // pool, while mesh geoip rules route matched destinations via country exits and
+        // RU/local destinations keep their direct bypass rules.
+        assertEquals("primary-auto-out", route["final"]!!.jsonPrimitive.content)
         val fullRoot =
             Json
                 .parseToJsonElement(
@@ -145,7 +147,7 @@ class MeshConfigGeneratorTest {
     }
 
     @Test
-    fun `mesh disabled keeps legacy smart final and emits no mesh tags`() {
+    fun `mesh disabled smart mode still uses the verified pool final and emits no mesh tags`() {
         val root =
             Json
                 .parseToJsonElement(generator.generateRuntime(profile(meshEnabled = false)))
@@ -155,6 +157,6 @@ class MeshConfigGeneratorTest {
                 .jsonArray
                 .map { it.jsonObject["tag"]!!.jsonPrimitive.content }
         assertTrue(tags.none { it.startsWith("mesh-") })
-        assertEquals("direct-out", root["route"]!!.jsonObject["final"]!!.jsonPrimitive.content)
+        assertEquals("primary-auto-out", root["route"]!!.jsonObject["final"]!!.jsonPrimitive.content)
     }
 }
