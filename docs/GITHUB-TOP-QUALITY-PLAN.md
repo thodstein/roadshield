@@ -64,7 +64,6 @@
 | detekt/detekt + pinterest/ktlint                              |           7 160 / 6 812 | Apache-2.0 / MIT             | Kotlin     | Статический анализ и форматирование Kotlin                                                                   | P1        |
 | gitleaks/gitleaks + trufflesecurity/trufflehog                |         32 297 / 30 468 | MIT / AGPL-3.0               | Go         | Сканирование секретов в истории/коде (усиление `vpn_gates`)                                                  | P1        |
 | renovatebot/renovate                                          |                  23 696 | AGPL-3.0                     | TS         | Автообновление зависимостей и GitHub Actions (сейчас pinned вручную)                                         | P2        |
-| serverless-dns, liberapay/opencollective (донаты)             |                       — | —                            | —          | Внешние ссылки/QR «Поддержать проект» без SDK и телеметрии                                                   | P3        |
 
 Примечание: `square/mockwebserver` теперь часть `square/okhttp` (артефакт `com.squareup.okhttp3:mockwebserver`).
 
@@ -108,10 +107,7 @@
 12. **Desktop:** обновить NSIS/portable 3.0.x, добавить автообновление через GitHub Releases/KV (KV упал
     из-за Cloudflare — предусмотреть GitHub Releases fallback), E2E на Windows (WebView2/CDP).
 
-### P3 — будущие фичи (например, донаты)
 
-13. **Донаты без телеметрии:** раздел «Поддержать проект» — статические ссылки/QR на Boosty/DonationAlerts/
-    Tribute/Liberapay/GitHub Sponsors, крипто-адреса (TON/USDT/BTC) как build-time конфиг (не секреты).
     Никаких SDK и трекеров; всё открывается во внешнем браузере. Для сторов — IAP только при публикации в
     Google Play (в РФ альтернативы). Кнопка не должна влиять на VPN-функциональность.
 14. **Прочее:** Always-on/VPN-плитка как в tailscale-android, пер-приложенческий DNS, экспорт диагностики.
@@ -133,4 +129,3 @@
 - [ ] P0.2 usque MASQUE (требует Go-сайдкар/`masque` outbound в libbox — отдельная веха с NDK/Go сборкой).
 - [x] P1.6 `scripts/sync-dns-resolvers.mjs` (DNSCrypt/dnscrypt-resolvers: декодер DNS Stamp DoH/DoT/DoQ + живые пробы, отчёт `docs/DNS-CANDIDATES.md`: 16 живых резолверов из 28) и `fastlane/metadata/android/en-US/*` (P2.11 частично: Obtainium/GitHub Releases, метаданные для F-Droid).\n- [ ] P1.5 мастер приватного сервера 3x-ui/Marzban/s-ui (API-панели, автоподписка).
 - [ ] P1.7 локализация RU/EN и профили подписок; P1.8 Maestro/Roborazzi скриншот-тесты; Detekt/Ktlint/Gitleaks в CI.
-- [ ] P2.10 AnyTLS/новые протоколы; P2.11 F-Droid/Obtainium; P3.13 донаты (нужны реальные платёжные ссылки).
