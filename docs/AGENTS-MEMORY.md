@@ -637,3 +637,8 @@
 - **Факт:** исправлен баг классификации URL (`aistudio.google.com` содержит `google.com` → применялись маркеры Google; теперь проверка `//www.google.com`), добавлена пауза 15с перед дампом и расширенные маркеры. Живой прогон на Huawei HBN-LX9 (3.0.2, Full+Mesh): **SUMMARY: 12/12 checks passed** — package 3.0.2 (34), VPN подключён, версия в UI, mixed 10808, PAC 10809, PAC HTTP 200 (`FindProxyForURL`, без `dnsResolve(`, `PROXY_PORT=10808`), 407 без авторизации, google.com ✓, aistudio.google.com ✓, api.ipify.org → `77.42.8.97`, новых крашей нет.
 - **Запущен soak 15 мин** (`D:\tmp\soak302.log`, 15 итераций по 60с: pid/createTime/краши/порт 10808/сервис).
 - **Грабли:** зависший adb-демон выглядит как «телефон не подключён» — лечится `adb kill-server; adb start-server` (после этого устройство видно). URL-проверки в smoke требуют порядка проверок от частного к общему.
+
+### 2027-01-01 — P0.3 soak 15 минут на 3.0.2: PASS
+
+- **Факт:** soak на Huawei HBN-LX9 (3.0.2, Full + Mesh + Hotspot): 15 итераций по 60с (16:53:21–17:08:28). Все 15 минут: `pidSame=True` (процесс `10673` не менялся), `crash=0` (нет новых крашей `com.roadshield.app`), `port10808=1` (mixed слушает), `svc=8` (`RoadShieldVpnService` жив). `createTime` в `dumpsys activity services` отображается относительным временем и закономерно вырос с `-37m26s` до `-52m38s` (+15м) без сброса — рестарта сервиса не было. Лог `D:\tmp\soak302.log` (скрипт ошибочно помечал `ok=false` из-за сравнения относительного `createTime`; корректный критерий — постоянный PID + непрерывный рост относительного времени + crash=0 + порт).
+- **Итог P0:** P0.1 живая проверка 3.0.2 ✓, P0.3 soak 15 мин ✓, P0.4 device-smoke 12/12 ✓. P0.2 usque MASQUE остаётся отдельной вехой (Go-сайдкар + outbound в libbox).
