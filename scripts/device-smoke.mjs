@@ -180,7 +180,7 @@ function parseListeningPorts(netstat) {
 
 function expectedTextsFor(url) {
   if (url.includes("//www.google.com")) return ["КАРТИНКИ", "Картинки", "Images", "ВСЕ", "All", "Поиск", "Search"];
-  if (url.includes("aistudio.google.com")) return ["Gemini", "API", "Ключи", "Get started", "Get API key", "Sign in", "Войти", "Игровая площадка", "AI Studio", "Google AI"];
+  if (url.includes("aistudio.google.com")) return ["Gemini", "API", "Ключи", "Get started", "Get API key", "Sign in", "Войти", "Игровая площадка", "AI Studio", "Google AI", "последнюю версию", "установите приложение", "Обновить"];
   return [];
 }
 
