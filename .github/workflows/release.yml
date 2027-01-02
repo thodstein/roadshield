@@ -7,7 +7,7 @@ on:
         description: "Release tag (must match app versionName, for example v2.6.0)"
         required: true
         type: string
-        default: "v3.1.0"
+        default: "v3.1.1"
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: false

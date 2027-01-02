@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { applyLanguage, getLanguage, subscribeLanguage, type UiLanguage } from "../i18n";
 import { renderQrSvg } from "../qr";
 import { TrafficStatsCard } from "./TrafficStatsCard";
 import { Icon } from "./icons";
@@ -104,6 +106,8 @@ export function SettingsTab(props: {
   onResetTrafficStats: () => void;
 }) {
   const { profile, catalog, busy, smartDnsPings, watchdog, desktopUpdate } = props;
+  const [language, setLanguage] = useState<UiLanguage>(getLanguage());
+  useEffect(() => subscribeLanguage(setLanguage), []);
 
   const syncQrSvg = (() => {
     if (!props.showSyncQr || props.syncPin.length !== 6) return null;
@@ -147,6 +151,19 @@ export function SettingsTab(props: {
                 {item.label}
               </button>
             ))}
+          </div>
+
+          <div className="mt-3">
+            <div className="mb-1.5 text-[11px] font-semibold text-[rgb(var(--rs-muted))]">Язык интерфейса</div>
+            <Segmented<UiLanguage>
+              ariaLabel="Язык интерфейса"
+              value={language}
+              onChange={applyLanguage}
+              options={[
+                { value: "ru", label: "RU · Русский" },
+                { value: "en", label: "EN · English" },
+              ]}
+            />
           </div>
 
           <div className="mt-3 flex gap-2">

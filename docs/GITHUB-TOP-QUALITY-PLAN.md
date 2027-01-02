@@ -125,7 +125,15 @@
       mixed-proxy 407, Google/AI Studio/ipify через туннель, новые краши.
 - [x] P1.9 `renovate.json` (npm/cargo/gradle/github-actions, pinDigests, lockFileMaintenance).
 - [x] P2.12 Desktop auto-update fallback: KV primary + GitHub Releases API fallback уже реализованы в `updater.rs`.
-- [ ] P0.3 soak 15 мин на устройстве (блокировался отвалом USB — повторить после переподключения).
-- [ ] P0.2 usque MASQUE (требует Go-сайдкар/`masque` outbound в libbox — отдельная веха с NDK/Go сборкой).
-- [x] P1.6 `scripts/sync-dns-resolvers.mjs` (DNSCrypt/dnscrypt-resolvers: декодер DNS Stamp DoH/DoT/DoQ + живые пробы, отчёт `docs/DNS-CANDIDATES.md`: 16 живых резолверов из 28) и `fastlane/metadata/android/en-US/*` (P2.11 частично: Obtainium/GitHub Releases, метаданные для F-Droid).\n- [ ] P1.5 мастер приватного сервера 3x-ui/Marzban/s-ui (API-панели, автоподписка).
-- [ ] P1.7 локализация RU/EN и профили подписок; P1.8 Maestro/Roborazzi скриншот-тесты; Detekt/Ktlint/Gitleaks в CI.
+- [x] P0.3 soak 15 мин на Huawei HBN-LX9 (3.0.2): процесс/PID стабилен, crash=0, порт 10808 слушает, сервис жив.
+- [x] P0.2 usque MASQUE stage 2 (3.1.0): Android `libusque.so` + `UsqueMasqueSidecar`, Desktop `usque.rs`/`usque.exe`,
+      outbound `warp-masque-out`, валидаторы, UI, sync-флаг, тесты; регистрация usque проверена на PC, MASQUE data-plane
+      на текущей сети блокируется (внешний сетевой блокер).
+- [x] P1.5 мастер панели 3x-ui/Marzban/S-UI (3.1.0): `PanelSubscription` + Android/Desktop UI и автоподписка.
+- [x] P1.7 локализация RU/EN: Android (3.1.0, 794 строки, `AppText`/`UiStrings`) и Desktop (3.1.1, DOM-слой `i18n.ts`,
+      976 строк, переключатель в настройках, `scripts/gen-desktop-i18n.mjs`).
+- [x] P1.8 Maestro flow + Roborazzi screenshot-тесты; P1.9 Detekt/Ktlint/Gitleaks/Renovate в CI.
+- [x] P2.10 AnyTLS (Android+Desktop+core-service+sync); серверные скрипты Hysteria2 и AmneziaWG (`scripts/deploy-independent-relay/`).
+- [x] P2.11 F-Droid: MIT LICENSE, fastlane metadata/changelog/screenshots, рецепт `docs/fdroiddata/com.roadshield.app.yml`,
+      исходные скрипты сборки libbox/usque; GitHub Release v3.1.0/v3.1.1 + Obtainium.
+- [x] P3.14 Always-on VPN (Android) и экспорт маскированной диагностики (Android+Desktop).

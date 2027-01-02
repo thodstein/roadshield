@@ -1,3 +1,4 @@
+import { translateUi } from "./i18n";
 import {
   defaultMeshSettings,
   type CustomServerNode,
@@ -90,18 +91,25 @@ export const buildShareUri = (node: CustomServerNode): string => {
   }
 };
 
-export const formatRate = (bps: number) => {
-  if (bps < 1024) return `${Math.round(bps)} Б/с`;
-  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} КБ/с`;
-  return `${(bps / (1024 * 1024)).toFixed(2)} МБ/с`;
-};
+export const formatRate = (bps: number) =>
+  translateUi(
+    bps < 1024
+      ? `${Math.round(bps)} Б/с`
+      : bps < 1024 * 1024
+        ? `${(bps / 1024).toFixed(1)} КБ/с`
+        : `${(bps / (1024 * 1024)).toFixed(2)} МБ/с`,
+  );
 
-export const formatBytes = (bytes: number) => {
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
-};
+export const formatBytes = (bytes: number) =>
+  translateUi(
+    bytes < 1024
+      ? `${bytes} Б`
+      : bytes < 1024 * 1024
+        ? `${(bytes / 1024).toFixed(1)} КБ`
+        : bytes < 1024 * 1024 * 1024
+          ? `${(bytes / (1024 * 1024)).toFixed(1)} МБ`
+          : `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`,
+  );
 
 export const tierForScore = (score: number) => (score >= 80 ? "S" : score >= 62 ? "A" : score >= 45 ? "B" : "C");
 

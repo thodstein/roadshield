@@ -1,0 +1,5 @@
+RoadShield 3.1.1 (versionCode 36)
+- Desktop RU/EN interface localization with a live language switch
+- Hysteria2 and AmneziaWG self-hosted server setup scripts
+- Quality and release pipeline updates
+- Includes all 3.1.0 features: WARP MASQUE (usque), panel wizard, AnyTLS, diagnostics export, Always-on VPN
