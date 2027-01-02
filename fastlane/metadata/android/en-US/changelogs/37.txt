@@ -1,0 +1,5 @@
+RoadShield 3.1.2 (versionCode 37)
+- Permanent catalog of 20 VPN cities/locations with country and regional fallback binding
+- One-tap location selection using the fastest verified node for that country
+- Location grid shows live latency, exact/regional match and node-picking state
+- Includes all 3.1.1 features and live tunnel fixes

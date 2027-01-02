@@ -37,7 +37,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import com.roadshield.app.i18n.AppText as Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -60,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.roadshield.app.ui.RoadShieldViewModel
+import com.roadshield.app.ui.components.LocationsCard
 import com.roadshield.app.ui.components.QrCodeCard
 import com.roadshield.app.ui.components.RsBadge
 import com.roadshield.app.ui.components.RsDivider
@@ -80,6 +80,8 @@ import com.roadshield.core.network.model.OutboundChannel
 import com.roadshield.core.network.model.ServerProtocol
 import com.roadshield.core.network.model.ServerQualityScorer
 import com.roadshield.core.network.model.ServerUriParser
+import com.roadshield.core.network.model.VpnLocationCatalog
+import com.roadshield.app.i18n.AppText as Text
 
 // ---------------------------------------------------------------------------
 // Локальные утилиты отображения
@@ -205,6 +207,16 @@ fun ServersScreen(vm: RoadShieldViewModel) {
     val reachableNodes =
         profile.customServers.count { pings[it.outboundTag]?.reachable == true }
 
+    val locationStatuses =
+        remember(profile.customServers, pings) {
+            VpnLocationCatalog.resolve(profile.customServers) { node ->
+                pings[node.outboundTag]
+                    ?.latencyMs
+                    ?.takeIf { it >= 0 }
+                    ?: node.lastLatencyMs.takeIf { it > 0 }
+            }
+        }
+
     val copyToClipboard: (String, String) -> Unit = { value, label ->
         val cm = context.getSystemService(android.content.ClipboardManager::class.java)
         cm?.setPrimaryClip(android.content.ClipData.newPlainText(label, value))
@@ -274,6 +286,23 @@ fun ServersScreen(vm: RoadShieldViewModel) {
                 onProtoChange = { protoFilter = it },
                 sortMode = sortMode,
                 onSortChange = { sortMode = it },
+            )
+        }
+
+        item(key = "servers-locations") {
+            LocationsCard(
+                locations = locationStatuses,
+                selectedTag = profile.preferredServerTag,
+                busy = busy,
+                onSelect = { vm.selectPreferredServer(it) },
+                onRefresh = {
+                    vm.discoverQualityServers(
+                        feedIds = selectedFeeds.toList(),
+                        customSubUrl = customSubUrl,
+                        dpiResistantOnly = dpiResistantOnly,
+                        maxKeep = 20,
+                    )
+                },
             )
         }
 
